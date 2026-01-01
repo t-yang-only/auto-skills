@@ -1,0 +1,57 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# Environments
+venv/
+.venv/
+env/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Private Evolution Vault (双轨隔离区：存放用户私人习惯、私有凭据、自孵化技能与Obsidian同步数据)
+# 确保上游公开库拉取更新 (git pull) 时绝对不覆盖、不冲突、不泄露用户的私人进化内容！
+.evolution/
+# 分发快照（六根链接共用；含指回 .evolution 的链接，绝不能提交）
+.dist/
+
+*.private.*
+.sendkey
+
+# 第三方 vendored 运行时（100x-engineer-skill，MIT，约 1.6MB）
+# 不提交的理由：它是别人仓库的副本，版权与升级都归上游；本仓库只保留适配层
+# （tools/100x*/SKILL.md 与 tools/registry.json 条目）。
+# 放在 tools/100x/ 内部而不是 tools/ 顶层：tool_onboarder 的 scan_dir 会把
+# tools/ 下每个子目录都登记成技能（无 SKILL.md 时描述写成「目录 xxx」），
+# 而 _test_registry 的占位守卫恰好禁止「目录 」开头的条目——放顶层必冲突。
+# 注意：build_dist() 用的是自己的黑名单而不是本文件，所以它照常分发到各 harness 根；
+# 想在本机重建这份副本，按 tools/100x/engineer-skill/UPSTREAM.md 重新拉取上游。
+tools/100x/engineer-skill/
+
+
+config/gateway.token
+
+# 数据库凭据（公开仓库，凭据绝不入库）
+config/db.password
+config/gateway.url
+
+# nm-skills 运行时台账（各 Agent 的认领/工作日志，属本地协作状态，不进版本库）
+agent_word/
+
+# 变异测试缓存（*.py[cod] 匹配不到 .mutpyc，曾漏进 git）
+*.mutpyc
+*.bak-*
