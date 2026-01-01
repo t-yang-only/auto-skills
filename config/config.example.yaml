@@ -1,0 +1,117 @@
+# ==============================================================================
+# auto-skills 统一全局配置文件 (v3.0 旗舰版范本)
+# ==============================================================================
+
+version: "3.0.0"
+is_configured: false
+
+database:
+  enabled: null
+  # type 三选一：mysql / sqlite / disabled。
+  #   mysql    —— 需要 host/port/dbname/user + 密码（见下方密码三选一）
+  #   sqlite   —— 本地单文件，路径写 sqlite_path；无需任何服务端
+  #   disabled —— 完全关掉落库（连 get_db_connection 都会拒绝，不会偷偷写 sqlite）
+  type: "mysql"
+  host: ""
+  port: 3306
+  dbname: "auto_skills"
+  user: ""
+  password: ""
+  # 密码三级解析，优先级 password_env > password_file > password。
+  # 推荐 password_file：把真值放在私有层（如 .evolution/secrets/db.password），
+  # 这里只写文件名。范本刻意留空——真实值绝不能进受版本控制的文件。
+  password_env: ""
+  password_file: ""
+  # type=sqlite 时生效；mysql 下忽略
+  sqlite_path: ""
+
+  # 分项开关：默认全部开启。未列出的项按开启处理（向后兼容）。
+  # 关掉某一项只影响那一条流，其余照常落库。
+  streams:
+    task_claim: true            # nm_tasks —— 任务认领
+    task_done: true             # nm_work_logs —— 任务完成
+    tool_trace: true            # tool_execution_traces —— 工具链轨迹
+    router_audit: true          # router_audit_logs —— 路由审计
+    skill_registry: true        # skill_registry —— 技能台账
+    academic_references: true   # academic_references —— 学术参考
+
+  retention_days: 30
+  auto_cleanup_expired_traces: true
+
+  # 容错层：数据库连不上时的自动预案（三层 = 熔断器 + 本地暂存 + 自动补传）
+  # 状态全部落盘在 .evolution/ 下（每次调用都是新进程，内存态无效）。
+  failover:
+    enabled: true
+    # 熔断是必需项不是可选项：库不可达时单次落库要干等 8s TCP 超时，
+    # 连续失败到阈值即打开熔断，此后直接快速失败（实测 8.11s → 0.03s）。
+    breaker_threshold: 3
+    breaker_cooldown_seconds: 120
+    spool_enabled: true
+    spool_max_records: 2000
+    spool_max_age_days: 7
+    replay_batch: 50
+    replay_interval_seconds: 60
+    max_attempts: 5
+    # 熔断首次打开时是否推送通知（复用 notifications.serverchan_sendkey）
+    notify_on_breaker: false
+
+notifications:
+  # 总开关：**只有显式写 false 才会静默**。
+  #   null / 不写 / true  → 照常按各渠道自己的开关通知
+  #   false               → 全局静默，notify_push 一条都不发（也不报错）
+  # 刻意不设计成「必须显式 true 才发」：老配置里这个键从没被读过，
+  # 若默认改成关，升级后所有安装会突然收不到通知且毫无提示。
+  enabled: null
+  # ⚠️ 各渠道的**凭据与启停状态不在本文件** —— 它们在私有层
+  #    `.evolution/secrets/notify_channels.json`（随私人库做多端同步）。
+  #    改渠道用 CLI 最稳：python scripts/notify_push.py --config-set <渠道> <参数>
+  #    本段只保留「总开关 enabled」与「渠道筛选 channels」两项。
+  #
+  #    曾经存在过的 wecom_webhook / feishu_webhook / dingtalk_webhook /
+  #    dingtalk_secret / pushplus_token / telegram_bot_token /
+  #    telegram_chat_id / bark_url 共 8 个键 **没有任何代码读它们**
+  #    （notify_push.load_channels_config 只读 notify_channels.json 与旧 .sendkey 文件），
+  #    已在 2026-10-02 删除 —— 往那些键里填值是发不出消息的。
+  # 只通知哪些渠道（留空 = 用 notify_channels.json 里各渠道自己的 enabled）。
+  # 写法：列表 [serverchan, feishu] 或逗号串 "serverchan,feishu"。
+  # 命令行 --channel X 永远优先于这里。
+  channels: []
+  serverchan_sendkey: ""
+
+nm_skills:
+  always_enable_project_ledger: null
+  auto_claim_before_edit: null
+  auto_check_file_conflicts: null
+  auto_clean_stale_locks: null
+
+persona:
+  talk_like_girlfriend:
+    default_enabled: null
+    kb_sync_traits: null
+    traits_cache_file: ".evolution/profile/persona_girlfriend.json"
+
+evolution_vault:
+  private_git_remote: ""
+  custom_skills_dir: ".evolution/custom_skills"
+
+agent_connections:
+  connected_agents: []
+
+# 远端主机自愈通道（scripts/hk_channel.py）：直连优先、跳板兜底。
+# ⚠️ 真实别名属本机信息，只写进私有层（.evolution/config.yaml），不要写在这里。
+# 未配置时的行为：通道会去连占位符名字，必然失败 —— 请至少配 direct_host。
+hk_channel:
+  direct_host: ""      # 直连的 SSH 别名（如 ~/.ssh/config 里的 Host 名）
+  jump_host: ""        # 备用跳板别名（直连不通时用；可留空）
+
+# AOCI-CODE 全局认知地图与规模感知 (scripts/aoci_cognition.py)
+# 当项目代码规模达到阈值时，自动向 Agent 提供全局认知地图建立与治理建议。
+cognition:
+  mode: "advisory"     # 运行模式: advisory (建议模式，默认) | auto (自动建档) | off (关闭)
+  thresholds:
+    source_files: 40   # 触发认知建立的有效源码文件数门槛
+    code_lines: 4000   # 触发认知建立的代码行数门槛
+    source_bytes: 1048576 # 触发认知建立的源码字节门槛 (1MB)
+    min_files_for_bytes: 20 # 配合体积门槛的最小源码文件数
+  scope:
+    extra_source_extensions: [] # 附加受管扩展名 (如 [".sol", ".cairo"])
