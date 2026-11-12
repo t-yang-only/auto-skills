@@ -257,9 +257,13 @@ python scripts/auto_router.py --mode full "重构用户认证微服务并编写 
 
 ## 🐬 数据库存储、工具链自动落库与经验挖掘 (MySQL 8.4 Dedicated Sub-Account)
 
-支持连接远程/内网 MySQL 8.4 数据库，配备权限最小化专用子账户，实现全链路操作无感落库与经验闭环：
+> **默认关闭**：`database.enabled: false`。开箱即用状态**不会**连库、不会向任何数据库
+> 上传数据。需要多 Agent 台账 / 审计留痕 / 经验挖掘时，在 `.evolution/config.yaml`
+> 把 `database.enabled` 改成 `true`，或只打开需要的 `streams` 分项。
+
+需要落库时，支持连接远程/内网 MySQL 8.4 数据库，配备权限最小化专用子账户，实现全链路操作无感落库与经验闭环：
 - **权限安全隔离**：配置专用子账户（`auto_agent`），仅被赋予 `SELECT, INSERT, UPDATE, DELETE` 权限，杜绝 DROP/ALTER 等误操作或注入风险，防止权限污染；
-- **全链路自动落库**：任务认领 (`nm_tasks`)、工作完成与日志 (`nm_work_logs`)、工具链调用轨迹 (`tool_execution_traces`)、技能资产台账 (`skill_registry`)、路由器审计 (`router_audit_logs`)、参考文献定义 (`academic_references`) 全自动异步持久化。工具链轨迹在 `auto_router.py` 每次路由、`nm_register.py` 每次认领/完成时自动写入；其他工具调用用 `auto_router.py trace <工具名> "<做了什么>"` 显式记录。落库失败写 `.evolution/db_sync_errors.log`，不再静默吞掉；
+- **全链路自动落库**（仅 `database.enabled: true` 时）：任务认领 (`nm_tasks`)、工作完成与日志 (`nm_work_logs`)、工具链调用轨迹 (`tool_execution_traces`)、技能资产台账 (`skill_registry`)、路由器审计 (`router_audit_logs`)、参考文献定义 (`academic_references`) 全自动异步持久化。工具链轨迹在 `auto_router.py` 每次路由、`nm_register.py` 每次认领/完成时自动写入；其他工具调用用 `auto_router.py trace <工具名> "<做了什么>"` 显式记录。落库失败写 `.evolution/db_sync_errors.log`，不再静默吞掉；
 - **30天滚动清理机制**：自动定期清理超过 30 天的调用轨迹，保持云端存储的高性能与轻量化；
 - **历史经验挖掘**：遇到类似技术报错或协作冲突时，从历史数据库中自动检索曾调用过的工具链与避坑经验（`lessons_learned`），杜绝重复踩坑。
 

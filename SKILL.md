@@ -231,9 +231,14 @@ python scripts/auto_router.py --mode fast "修复 auth.py 中的 SyntaxError"
 
 ## 6. 数据库存储、工具链自动落库与经验挖掘 (MySQL 8.4)
 
-支持 MySQL 8.4 云端/内网数据库与 SQLite 本地双模：
+> **默认关闭**：`database.enabled: false`。本 Skill 默认**不会**连库、不会向任何
+> 数据库上传数据——省掉跨境网络往返（单条 1.3~3 秒），也不会让测试数据混进生产库。
+> 需要多 Agent 台账 / 审计留痕 / 经验挖掘时，在 `.evolution/config.yaml` 把
+> `database.enabled` 改成 `true`，或只打开需要的 `streams` 分项。
+
+需要落库时支持 MySQL 8.4 云端/内网数据库与 SQLite 本地双模：
 - **专用权限最小化子账户**：日常工具链落库采用只具备 `SELECT, INSERT, UPDATE, DELETE` 权限的专用子账户（如 `auto_agent`），彻底杜绝 DROP/ALTER 等高危系统权限污染；
-- **全链路自动落库**：任务认领 (`nm_tasks`)、工作完成与日志 (`nm_work_logs`)、工具链调用轨迹 (`tool_execution_traces`)、技能资产台账 (`skill_registry`)、路由器审计 (`router_audit_logs`)、参考文献定义 (`academic_references`) 全部无感自动写入。工具链轨迹的**自动触发点**（诚实边界：能自动拦的是本 Skill 自己的执行链，"任意 harness 里每一次 Read/Bash 调用"需要 harness 级钩子，不在本 Skill 能力内）：
+- **全链路自动落库**（仅 `database.enabled: true` 时）：任务认领 (`nm_tasks`)、工作完成与日志 (`nm_work_logs`)、工具链调用轨迹 (`tool_execution_traces`)、技能资产台账 (`skill_registry`)、路由器审计 (`router_audit_logs`)、参考文献定义 (`academic_references`) 全部无感自动写入。工具链轨迹的**自动触发点**（诚实边界：能自动拦的是本 Skill 自己的执行链，"任意 harness 里每一次 Read/Bash 调用"需要 harness 级钩子，不在本 Skill 能力内）：
   - `auto_router.py <任意查询>` -> `route_dispatch` 轨迹（stage=pre-flight，含 tier 与流水线摘要）
   - `nm_register.py claim` / `done` -> `claim` / `done` 轨迹（stage=coordination）
   - 其余工具调用显式记录：`auto_router.py trace <工具名> "<做了什么>" [--action] [--stage] [--status FAILED --error "..."] [--duration-ms N]`
