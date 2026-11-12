@@ -101,16 +101,6 @@ database:
     # 熔断打开时推送告警（复用 notifications.serverchan_sendkey；留空则不推）
     notify_on_breaker: false
 
-agent_gateway:
-  # Agent 网关（意见请求 / 知识库只读 / 事件上报）
-  enabled: true
-  url: https://your-gateway.example.com
-  # 令牌从文件读，绝不写进本文件（本 skill 是 git 仓库，会被推送）
-  token_file: .evolution/secrets/gateway.token
-  timeout_seconds: 30
-  # 提问时的默认紧急度：normal / high
-  default_urgency: normal
-
 cognition:
   mode: "advisory"
   thresholds:

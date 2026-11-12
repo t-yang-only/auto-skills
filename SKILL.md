@@ -6,7 +6,7 @@ description: >
   严格单调防撞编号、实时任务看板 (board) 与工作日志自动归档，根除多 Agent 并发抢跑同一任务、序号同号冲突与文件覆盖痛点。
   自洽收拢 44 个顶流通用工作流技能，打通 SDLC 全生命周期：前置自愈 -> 系统认知 -> 需求施压 -> 设计门禁 ->
   TDD/YAGNI 实施 -> 根因调试 -> 5 轴代码严审 -> 安全防线 -> 端到端验证 -> 交付收尾与记忆归档；
-  含技能多根寻址、Fast-Path 三档路由、MySQL/SQLite 全链路落库、多渠道通知与意见请求通道。完整成员清单见正文第 1 节。
+  含技能多根寻址、Fast-Path 三档路由、MySQL/SQLite 全链路落库、多渠道通知与本地知识库（多库注册 + 检索）。完整成员清单见正文第 1 节。
   当用户提到 auto-skills、nm-skills、牛马skills、工作登记、任务认领、排他锁、agent_word、多Agent协作、防止重复做任务时使用。
 metadata:
   short-description: 全能旗舰级 AI 研发全生命周期与多 Agent 协同排他台账总控中枢 (v3.0 深度融合 nm-skills)
@@ -53,7 +53,7 @@ auto-skills/
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
 │   ├── init_evolution_vault.py # 个人私有双轨进化仓库初始化向导
 │   ├── tool_onboarder.py   # 新技能自动接入、元数据萃取与注册台账维护
-│   ├── opinion_request.py  # 意见请求通道客户端（向人提问 / 取回结论）
+│   ├── knowledge_base.py   # 本地知识库注册表与检索（多库定义 / 关键词检索）
 │   ├── sync_skill_counts.py# 文档技能计数自动同步（13 个锚点）
 │   ├── _test_registry.py   # 回归：台账 / 计数 / 占位 / 树成员一致性
 │   ├── _test_failover.py   # 回归：落库容错三层（熔断 / 暂存 / 补传）
@@ -74,6 +74,7 @@ auto-skills/
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
+│   ├── _test_knowledge_base.py # 回归：知识库注册表（增删切换 / 检索命中 / 路径校验 / 单库迁移）
 │   └── _test_hk_link_live.py # 本地节点链路自检单测（mock pm2 与 gateway）
 ├── tools/                  # 内部完全自洽收拢的 44 大核心通用工具集
 │   ├── using-superpowers/  # 【流程基座】动手前技能全盘扫描（绝对第0步）
@@ -258,6 +259,7 @@ python scripts/auto_router.py exp --top-tools
 
 - **多渠道消息聚合广播** (`scripts/notify_push.py`)：支持配置 Server酱 Turbo (微信)、企业微信、飞书、钉钉 (带签名)、PushPlus、Telegram、Bark、自定义 Webhook，任务完成或 Git 提交时并行广播；
 - **Obsidian 本地/在线知识库双模桥梁** (`scripts/obsidian_bridge.py`)：支持配置在线端点与访问密钥（均可留空），首次运行自动探测本地/在线环境并决定最优同步方式；
+- **本地知识库注册表与检索** (`scripts/knowledge_base.py`)：可定义多个本地知识库（Obsidian vault / markdown 目录 / llm-wiki），按关键词检索并给出 `文件:行号`；
 - **双轨私有进化区** (`.evolution/`)：独立 Git 仓库保护个人偏好与敏感凭据，上游主库更新时零覆盖、零污染。
 
 ### 7.1 完成任务后必须主动通知（不要等人来问）
@@ -358,88 +360,43 @@ notifications:
 > 这与知识库既有的分层**同源**：那里也是「根目录只放人看的、`Agent/` 放 AI 看的」。
 > 不是新造一套规矩，是把同一条原则用到通知上。
 
+### 7.5 本地知识库：可以定义多个，并且查得出来
 
----
-
-## 8. 意见请求（Agent 向人提问的唯一通道）
-
-**当 Agent 走到必须由人拍板的岔路时，不要自己替人决定，也不要只是把问题打印在对话里等人看见**——
-用本 skill 提供的通道开一张单子：人会在他自己的知识库里看到，答复后 Hermes 会通知回你。
-
-### 8.1 什么时候必须提问
-
-- 两条路都合理，但选了就不好回头（改架构、删数据、换渠道、对外发布）
-- 需要人的价值取舍（省钱 vs 稳妥、快 vs 全）
-- 涉及外部副作用且没有明确授权（装软件、花钱、发消息、改生产配置）
-- 信息不足且只有人手里有（某个口令、某个业务口径）
-
-**不需要提问**：能从代码/文档/知识库查到答案的，自己查；实现细节，自己定。
-
-### 8.2 怎么提问
+`obsidian_bridge.py` 管的是「导入/导出技能笔记」；**检索**归 `knowledge_base.py`。
+两者共用同一个默认库路径，互不冲突。
 
 ```bash
-python scripts/opinion_request.py ask \
-  --title "一句话问题" \
-  --question "具体问什么，要能独立看懂" \
-  --context "背景：我在做什么、卡在哪、为什么必须你拍板" \
-  --option "A:做什么、代价、后果" \
-  --option "B:做什么、代价、后果" \
-  [--project D:\foo] [--harness codex] [--session xxx] [--urgency high]
+# 看有哪些库、路径是否可用（status 会逐库报告 markdown 文件数）
+python scripts/knowledge_base.py list
+python scripts/knowledge_base.py status
+
+# 定义一个本地库（Obsidian vault / 任意 markdown 目录 / llm-wiki 结构都可以）
+python scripts/knowledge_base.py add main "<你的知识库目录>"
+python scripts/knowledge_base.py add notes "<另一个目录>" --type markdown --desc "读书笔记"
+
+# 切换默认库 / 移除（移除只从注册表里摘掉，磁盘文件一个不动）
+python scripts/knowledge_base.py use notes
+python scripts/knowledge_base.py remove notes
+
+# 检索：字面关键词、不区分大小写，命中给 文件:行号
+python scripts/knowledge_base.py search "关键词"
+python scripts/knowledge_base.py search "关键词" --kb notes --limit 30
+python scripts/knowledge_base.py files --kb notes
 ```
 
-- **选项给 2–5 个**，每个都要能独立看懂；也可以让人不选、直接写意见。
-- **一张单子只问一件事。**
+三条要知道的：
 
-### 8.3 身份是硬要求（不要跳过）
+1. **库定义存在 `.evolution/knowledge_bases.json`**（私有层，且已被 `.gitignore`
+   排除）——记录的是本机磁盘路径，跨端同步只会互相覆盖。
+2. **老安装不用重配**：首次运行时会把 `obsidian_bridge` 已配好的 `vault_path`
+   自动收编为默认库 `main`。
+3. **路径不存在会被直接拒绝**（add 时非零退出）。这是刻意的：静默接受一个坏
+   路径，后果是检索永远返回 0 条，使用者会读成「知识库里没有」而不是「路径配
+   错了」——本项目反复踩过「配置写了不生效却不报错」这一类。
 
-脚本会自动采集 `harness / session / project` 三项，采集不到会**直接报错要求你显式传入**。
-这三项决定 Hermes 事后能不能找回你——**没有它们的单子等于白问**。
+检索默认跳过 `.git` / `.obsidian` / `node_modules` 等目录：那些不是知识内容，
+扫进去只会让检索变慢、把噪声混进结果。
 
-```bash
-python scripts/opinion_request.py whoami    # 先看自动采到了什么
-```
-
-支持的自动探测来源：`AGW_HARNESS` / `DSH_SESSION_ID` / `CLAUDE_*` / `CODEX_*` / `CURSOR_*` / `GEMINI_*` / `PI_*` / `GROK_*` / `HERMES_HOME`。
-
-### 8.4 身份前缀（写进知识库的硬规定）
-
-**凡是 Agent 写进知识库的任何文字，首行必须是身份行**：
-
-```
-[HARNESS <harness> | session=<会话ID> | project=<项目文件夹>]
-```
-
-本脚本已自动带上。手工写时也必须遵守。
-
-> **不带这个前缀的文字 = 人写的。** Agent 永远不要伪造或省略它——
-> 否则 Hermes 会把人工回复误判成 Agent 消息，或者反过来，
-> 导致「人已经选好了却没人去划掉选项」这种事故。
-
-### 8.5 取回答复
-
-```bash
-python scripts/opinion_request.py list            # 有无新答复
-python scripts/opinion_request.py check <单号>     # 看某张单子的结论
-```
-
-拿到答复后**按结论执行**，并在知识库对应位置收尾（划掉待办、更新页面）。
-
-### 8.6 允许做什么、不允许做什么
-
-网关按令牌分级，`agent` 令牌的权限是：
-
-| 能力 | 允许 |
-|---|---|
-| 读知识库（增量识别用 `?since=` 游标） | ✅ 全域只读 |
-| 新建意见请求单 | ✅ 仅 `意见请求/待回答/` |
-| 写自己的登记文件 | ✅ 仅 `意见请求/agent登记/<你的harness>.md` |
-| 改已存在的意见请求单 | ❌ |
-| 写 `随心记/` `日记/` `知识/` `index.md` | ❌ **用户的书写区，Agent 不得触碰** |
-| 写 `意见请求/索引.md` `已回答/` `说明.md` | ❌ 那是 Hermes 的地盘 |
-| 读 `_知识库访问指南.md` 等含密钥的文件 | ❌ |
-| 写知识库任何其他位置 | ❌ |
-
-**除 Hermes 外，任何 Agent 都不能写用户的书写区。** 这是刻意设计，不要试图绕过。
 
 ---
 
@@ -564,7 +521,7 @@ python scripts/wizard_setup.py --deploy
 | `.evolution` | Junction → 真源 | 让运行时状态（配置覆盖层/暂存/熔断/私有技能/**凭据**）六根共用一份，而不是各看各的 |
 
 **凭据（2026-10-02 改）：放私有层 `.evolution/secrets/`，快照里不再放任何副本或硬链接。**
-`db_sync.py` / `opinion_request.py` 用 `SKILL_ROOT/.evolution/secrets/...` 解析，经上面
+`db_sync.py` 用 `SKILL_ROOT/.evolution/secrets/...` 解析，经上面
 那个 Junction 指回真源，于是「每个根都读得到，但磁盘上只有一份」。早前是「硬链接进
 快照」，那也做到了只有一份数据，但会在 `config/` 下多出七个名字、且让人误以为凭据
 属于分发内容；现在只有一个位置，并随私人库做多端同步。

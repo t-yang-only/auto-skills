@@ -31,10 +31,10 @@ git_push_notify.py[CG5S]: F:实现 git_push_notify.py 核心逻辑 | R:- | A:- |
 hk_channel.py[CG5S]: F:实现 hk_channel.py 核心逻辑 | R:- | A:- | S:-
 hk_link_live.py[CG5S]: F:实现 hk_link_live.py 核心逻辑 | R:- | A:- | S:-
 init_evolution_vault.py[CG5S]: F:实现 init_evolution_vault.py 核心逻辑 | R:- | A:- | S:-
+knowledge_base.py[CG5S]: F:实现 knowledge_base.py 核心逻辑 | R:- | A:- | S:-
 nm_register.py[CG5S]: F:实现 nm_register.py 核心逻辑 | R:- | A:- | S:-
 notify_push.py[CG5S]: F:实现 notify_push.py 核心逻辑 | R:- | A:- | S:-
 obsidian_bridge.py[CG5S]: F:实现 obsidian_bridge.py 核心逻辑 | R:- | A:- | S:-
-opinion_request.py[CG5S]: F:实现 opinion_request.py 核心逻辑 | R:- | A:- | S:-
 pull_persona_traits.py[CG5S]: F:实现 pull_persona_traits.py 核心逻辑 | R:- | A:- | S:-
 sync_evolution.py[CG5S]: F:实现 sync_evolution.py 核心逻辑 | R:- | A:- | S:-
 sync_skill_counts.py[CG5S]: F:实现 sync_skill_counts.py 核心逻辑 | R:- | A:- | S:-

@@ -58,7 +58,7 @@ auto-skills/
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
 │   ├── init_evolution_vault.py # 个人私有双轨进化仓库初始化向导
 │   ├── tool_onboarder.py   # 新技能自动接入、元数据萃取与注册台账维护
-│   ├── opinion_request.py  # 意见请求通道客户端（向人提问 / 取回结论）
+│   ├── knowledge_base.py   # 本地知识库注册表与检索（多库定义 / 关键词检索）
 │   ├── sync_skill_counts.py# 文档技能计数自动同步（13 个锚点）
 │   ├── _test_registry.py   # 回归：台账 / 计数 / 占位 / 树成员一致性
 │   ├── _test_failover.py   # 回归：落库容错三层（熔断 / 暂存 / 补传）
@@ -79,6 +79,7 @@ auto-skills/
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
+│   ├── _test_knowledge_base.py # 回归：知识库注册表（增删切换 / 检索命中 / 路径校验 / 单库迁移）
 │   └── _test_hk_link_live.py # 本地节点链路自检单测（mock pm2 与 gateway）
 ├── tools/                  # 内部收拢的 44 大核心专业工具集
 │   ├── using-superpowers/  # 【流程基座】动手前技能全盘扫描（第0步）
@@ -229,8 +230,8 @@ python scripts/wizard_setup.py --unlink          # 退回独立副本
 > 改真源即刻全生效，不会留下带旧密码的副本。
 >
 > ⚠️ 凭据在链接路径下**仍是可读的**（`SKILL_ROOT/.evolution/secrets/` 经 Junction
-> 指回真源）——这是设计使然：从链接根跑 `db_sync` / `opinion_request` 必须读得到，
-> 否则落库与意见请求两条链路都会失效。**安全边界是文件权限（0600）与「只有一份」，
+> 指回真源）——这是设计使然：从链接根跑 `db_sync` 必须读得到，
+> 否则落库链路会失效。**安全边界是文件权限（0600）与「只有一份」，
 > 不是「链接路径读不到」**，不要按后者设想防护。
 >
 > （2026-10-02 变更：凭据从 `config/` 移到私有层 `.evolution/secrets/`，
@@ -316,6 +317,23 @@ python scripts/auto_router.py exp --top-tools
   # 清空在线配置回退至纯本地
   python scripts/obsidian_bridge.py --clear-online
   ```
+3. **本地知识库：可定义多个，并且查得出来** (`scripts/knowledge_base.py`)：
+   - 每个库有自己的名字、路径、类型（`obsidian` / `markdown` / `llm-wiki`）与只读标记；
+   - 检索走字面关键词（不区分大小写），命中直接给 `文件:行号`，跳过 `.git` / `.obsidian` / `node_modules`；
+   - 库定义存 `.evolution/knowledge_bases.json`（私有层，已被 `.gitignore` 排除：路径是本机信息）；
+   - **老安装不用重配**：首次运行自动把 `obsidian_bridge` 的 `vault_path` 收编为默认库 `main`。
+   ```bash
+   # 定义 / 查看 / 切换
+   python scripts/knowledge_base.py add notes "<另一个知识库目录>" --type markdown --desc "读书笔记"
+   python scripts/knowledge_base.py list
+   python scripts/knowledge_base.py use notes
+
+   # 检查路径是否可用 + 每库 markdown 文件数
+   python scripts/knowledge_base.py status
+
+   # 检索（给文件:行号）
+   python scripts/knowledge_base.py search "关键词" --limit 30
+   ```
 
 ---
 
