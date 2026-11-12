@@ -774,12 +774,15 @@ def main():
     try:
         import db_sync as _ds
         _probe = "T-ROUTE-TRACE-PROBE"
-        def _count(sql):
+        def _scalar(sql, args=None):
             try:
                 _c = _ds.get_db_connection()
                 try:
                     _cur = _c.cursor()
-                    _cur.execute(sql)
+                    if args:
+                        _cur.execute(sql, args)
+                    else:
+                        _cur.execute(sql)
                     _n = _cur.fetchone()[0]
                     _cur.close()
                     return _n
@@ -788,8 +791,8 @@ def main():
             except Exception:
                 return None
 
-        _before_a = _count("SELECT COUNT(*) FROM router_audit_logs")
-        _before_t = _count("SELECT COUNT(*) FROM tool_execution_traces")
+        _before_a = _scalar("SELECT COUNT(*) FROM router_audit_logs")
+        _before_t = _scalar("SELECT COUNT(*) FROM tool_execution_traces")
         if _before_a is None or _before_t is None:
             # 连不上库时不算失败（可能是离线环境），但要显式说明跳过了
             check("路由留痕写入验证（数据库不可达，已跳过）", True, "")
@@ -801,14 +804,49 @@ def main():
             _sp2.run([sys.executable, _router2, "route", _probe],
                      capture_output=True, text=True, encoding="utf-8",
                      errors="replace", env=_env2, timeout=180)
-            _after_a = _count("SELECT COUNT(*) FROM router_audit_logs")
-            _after_t = _count("SELECT COUNT(*) FROM tool_execution_traces")
+            _after_a = _scalar("SELECT COUNT(*) FROM router_audit_logs")
+            _after_t = _scalar("SELECT COUNT(*) FROM tool_execution_traces")
             check("route 写入 router_audit_logs",
                   _after_a is not None and _after_a > _before_a,
                   "行数 %s → %s" % (_before_a, _after_a))
             check("route 写入 tool_execution_traces",
                   _after_t is not None and _after_t > _before_t,
                   "行数 %s → %s" % (_before_t, _after_t))
+
+            # ── 自清理（2026-11-12 加）──
+            # 这个探针原先每跑一次回归就往生产库留一行，历史累积了
+            # 207 行 T-ROUTE-TRACE-PROBE —— 与本轮刚清理的 494 条 nm_tasks
+            # 探针是同一类问题：**验证过写入能力之后不收拾现场**。
+            # 判据是「删完残留为 0」，不是「发过 DELETE」：
+            # 静默失败的 DELETE 和没删一样坏，只看前者等于自己骗自己。
+            _del_err = ""
+            try:
+                _c = _ds.get_db_connection()
+                try:
+                    _cur = _c.cursor()
+                    _cur.execute("DELETE FROM router_audit_logs WHERE query_text=%s", (_probe,))
+                    _cur.execute(
+                        "DELETE FROM tool_execution_traces "
+                        "WHERE user_query LIKE %s OR tool_name LIKE %s",
+                        (_probe + "%", _probe + "%"))
+                    try:
+                        _c.commit()
+                    except Exception:
+                        pass
+                    _cur.close()
+                finally:
+                    _c.close()
+            except Exception as e:
+                _del_err = "%s: %s" % (type(e).__name__, e)
+            _left_a = _scalar("SELECT COUNT(*) FROM router_audit_logs WHERE query_text=%s",
+                              (_probe,))
+            _left_t = _scalar(
+                "SELECT COUNT(*) FROM tool_execution_traces "
+                "WHERE user_query LIKE %s OR tool_name LIKE %s",
+                (_probe + "%", _probe + "%"))
+            check("探针行已自清理（两张表残留均为 0）",
+                  _del_err == "" and _left_a == 0 and _left_t == 0,
+                  _del_err or ("残留 audit=%s traces=%s" % (_left_a, _left_t)))
     except Exception as e:
         check("路由留痕写入验证", False, "无法导入 db_sync: %s" % e)
 
