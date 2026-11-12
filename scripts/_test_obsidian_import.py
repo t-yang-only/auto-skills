@@ -19,6 +19,7 @@
 """
 import importlib.util
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -162,6 +163,31 @@ def main():
         out, _ = _capture(lambda: ob.import_skills_from_obsidian(str(vault)))
         check("无候选笔记时给出「未发现标记」而非失败",
               "未发现" in out and "FAIL" not in out, out[-160:])
+
+    # ---- 6. 操作日志必须真的记下来（wiring 不能只是「看起来接上了」）----
+    # 判据是「隔离日志目录里出现一条 skill.download，且带来源与条数」。
+    # 没有这条断言时，删掉 record() 那几行、或把环境变量名写错，
+    # 上面 5 组用例照样全绿——这是个只有本段能拦住的洞。
+    ob = _load()
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, _ = _setup(ob, tmp, {"audit-ready.md": "#skill\n可用的技能笔记\n"})
+        _capture(lambda: ob.import_skills_from_obsidian(str(vault)))
+        jdir = os.environ.get("AUTO_SKILLS_JOURNAL_DIR", "")
+        got = []
+        if jdir and pathlib.Path(jdir).exists():
+            for f in pathlib.Path(jdir).glob("*.jsonl"):
+                for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
+                    try:
+                        o = json.loads(ln)
+                    except Exception:
+                        continue
+                    if o.get("event") == "skill.download" and o.get("source") == "obsidian-vault":
+                        got.append(o)
+        check("操作日志记下了 skill.download（导入路径的 wiring 真的通）",
+              bool(got), "隔离日志目录 %r 里没有 skill.download" % (jdir,))
+        check("日志带来源目录与导入条数",
+              bool(got) and int(got[-1].get("imported") or 0) >= 1 and "vault" in got[-1],
+              json.dumps(got[-1], ensure_ascii=False)[:160] if got else "无记录")
 
     print()
     total = len(PASS) + len(FAIL)
