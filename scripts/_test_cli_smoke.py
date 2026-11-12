@@ -26,6 +26,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from _test_isolation import isolate_database
+
 SCRIPT = Path(__file__).resolve().parent / "nm_register.py"
 PASS, FAIL = [], []
 
@@ -48,6 +50,10 @@ def main():
         print("  [SKIP] 找不到 %s" % SCRIPT)
         print("\nRESULT: SKIP (1/1)")
         return 0
+
+    # 隔离：claim/renew/release 都会落库，必须写临时库而不是生产库。
+    # run() 起的子进程继承本进程环境变量，一处设置即可覆盖全部调用。
+    isolate_database("cli-smoke")
 
     with tempfile.TemporaryDirectory() as tmp:
         # 装置：先认领一个任务，后续子命令才有东西可操作

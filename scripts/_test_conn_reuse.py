@@ -25,6 +25,8 @@ import importlib.util
 import pathlib
 import sys
 
+from _test_isolation import isolate_database
+
 SCRIPT = pathlib.Path(__file__).resolve().parent / "db_sync.py"
 PASS, FAIL = [], []
 
@@ -42,6 +44,11 @@ def check(name, ok, detail=""):
 
 
 def main():
+    # 隔离：本测试真的会调 record_tool_trace_db 验连接复用，写临时库。
+    # 必须在载入 db_sync 之前设置，后面的 is_db_enabled /
+    # _get_db_connection_raw 才会看到隔离后的配置，而不是去连生产库探活。
+    isolate_database("conn-reuse")
+
     spec = importlib.util.spec_from_file_location("db_sync", SCRIPT)
     ds = importlib.util.module_from_spec(spec)
     try:

@@ -64,8 +64,30 @@ STREAM_TABLES = {
 }
 
 
+# 测试隔离闸门：测试脚本设这个环境变量指向一个临时 SQLite 文件后，本进程
+# 及其子进程的全部落库都改写到该文件，绝不触碰生产库。
+ISOLATE_ENV = "AUTO_SKILLS_DB_ISOLATE"
+
+
 def db_config() -> Dict[str, Any]:
-    """当前 database 配置段（永远返回 dict）"""
+    """当前 database 配置段（永远返回 dict）。
+
+    测试隔离：环境变量 AUTO_SKILLS_DB_ISOLATE 指向一个 SQLite 文件时，配置被
+    进程内覆写成该文件（enabled 强制 True、六条流全开）。failover 不覆盖，
+    保持默认开启——否则「写库失败进本地暂存」这类能力在回归里就测不到了。
+
+    为什么用环境变量而不是「临时改 database.enabled」：改生产配置文件有一旦测试
+    中途崩溃就把落库**静默关掉**的风险，而环境变量只作用于本进程及其子进程，
+    进程结束即失效，不残留、不改任何配置文件。
+    """
+    iso = os.environ.get(ISOLATE_ENV, "").strip()
+    if iso:
+        return {
+            "enabled": True,
+            "type": "sqlite",
+            "sqlite_path": iso,
+            "streams": {},
+        }
     cfg = config_manager.get_value("database", {}) or {}
     return cfg if isinstance(cfg, dict) else {}
 
@@ -142,7 +164,7 @@ def _get_db_connection_raw(timeout: int = 8):
             "数据库已关闭（database.enabled=false 或 database.type=disabled）。"
             "调用方应先判断 is_stream_enabled()，不要直接连库。"
         )
-    db_cfg = config_manager.get_value("database", {})
+    db_cfg = db_config()
     db_type = db_cfg.get("type", "mysql").lower()
 
     if db_type == "mysql":
@@ -191,12 +213,50 @@ def _get_db_connection_raw(timeout: int = 8):
     else:
         # SQLite 备用模式（database.type: sqlite）
         import sqlite3
+
+        class _CursorCtx:
+            """让 sqlite3.Cursor 支持 `with conn.cursor() as cur:`。
+
+            全库的落库代码都按 pymysql 的上下文管理器写法写，而 sqlite3 的
+            Cursor 没有 __enter__/__exit__ —— 不垫这一层，切到 sqlite 后每条
+            落库都会以 TypeError 收场并被 except 吞掉，表现为「配了 sqlite
+            却一行都没写」。这里只补协议，不碰 SQL 方言。
+            """
+            __slots__ = ("_c",)
+
+            def __init__(self, c):
+                self._c = c
+
+            def __enter__(self):
+                return self._c
+
+            def __exit__(self, exc_type, exc, tb):
+                self._c.close()
+                return False
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        class _SqliteConnection(sqlite3.Connection):
+            def cursor(self, *args, **kwargs):
+                return _CursorCtx(super().cursor(*args, **kwargs))
+
+            def ping(self, reconnect=True):
+                """接口对齐：pymysql 有 ping()，sqlite3 没有。
+
+                连接池闲置超过 30s 会调它探活（_POOL_IDLE_PING_AFTER 分支），
+                --doctor 的自检也依赖同一套接口。不给这个方法，切到 sqlite 后
+                这些路径会以 AttributeError 收场。本地文件库不存在「连接被
+                服务端断开」，no-op 即可。
+                """
+                return None
+
         custom = str(db_cfg.get("sqlite_path") or "").strip()
         sqlite_file = Path(custom) if custom else (SKILL_ROOT / ".evolution" / "auto_skills.db")
         if not sqlite_file.is_absolute():
             sqlite_file = SKILL_ROOT / sqlite_file
         sqlite_file.parent.mkdir(parents=True, exist_ok=True)
-        return sqlite3.connect(str(sqlite_file))
+        return sqlite3.connect(str(sqlite_file), factory=_SqliteConnection)
 
 
 def init_database_tables():
@@ -543,13 +603,13 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
     ~300ms；而"清理过期行"是维护动作，按小时做一次完全够用。
     节流状态写在 .evolution/db_cleanup.json（每次调用都是新进程，内存态无效）。
     """
-    if not config_manager.get_value("database.enabled", True):
+    if not is_db_enabled():
         return 0
 
     _now = time.time()
     if not force:
         try:
-            _st = SKILL_ROOT / ".evolution" / "db_cleanup.json"
+            _st = _state_dir() / "db_cleanup.json"
             if _st.exists():
                 _last = float(json.loads(_st.read_text(encoding="utf-8")).get("last_run", 0))
                 if _now - _last < 3600:
@@ -817,16 +877,30 @@ def _evolution_dir() -> Path:
     return d
 
 
+def _state_dir() -> Path:
+    """运行期状态目录（熔断健康 + 暂存队列 + 死信）。
+
+    测试隔离时改到隔离文件旁边的 state/：库隔离了但状态仍写进工作区
+    .evolution/ 的话，跑一轮回归就会留下暂存行与熔断记录，隔离不彻底。
+    """
+    iso = os.environ.get(ISOLATE_ENV, "").strip()
+    if iso:
+        d = Path(iso).parent / "state"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    return _evolution_dir()
+
+
 def _health_file() -> Path:
-    return _evolution_dir() / "db_health.json"
+    return _state_dir() / "db_health.json"
 
 
 def _spool_file() -> Path:
-    return _evolution_dir() / "db_spool" / "pending.jsonl"
+    return _state_dir() / "db_spool" / "pending.jsonl"
 
 
 def _dead_file() -> Path:
-    return _evolution_dir() / "db_spool" / "dead.jsonl"
+    return _state_dir() / "db_spool" / "dead.jsonl"
 
 
 def _load_health() -> Dict[str, Any]:

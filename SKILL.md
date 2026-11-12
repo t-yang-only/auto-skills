@@ -71,6 +71,7 @@ auto-skills/
 │   ├── _test_mutex_guards.py # 回归：FileMutex 互斥守卫（活着的持有者不被抢 / 释放不误删他人锁 / 变异检查）
 │   ├── _test_concurrent_claim.py # 回归：真实并发互斥（8 进程同时认领：同任务恰好 1 个成功 / 不同任务编号两两不同）
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 两分支）
+│   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
@@ -231,10 +232,13 @@ python scripts/auto_router.py --mode fast "修复 auth.py 中的 SyntaxError"
 
 ## 6. 数据库存储、工具链自动落库与经验挖掘 (MySQL 8.4)
 
-> **默认关闭**：`database.enabled: false`。本 Skill 默认**不会**连库、不会向任何
-> 数据库上传数据——省掉跨境网络往返（单条 1.3~3 秒），也不会让测试数据混进生产库。
-> 需要多 Agent 台账 / 审计留痕 / 经验挖掘时，在 `.evolution/config.yaml` 把
-> `database.enabled` 改成 `true`，或只打开需要的 `streams` 分项。
+> **默认开启**：`database.enabled: true`。多 Agent 台账 / 审计留痕 / 经验挖掘开箱即用。
+> 想彻底不发数据时，在 `.evolution/config.yaml` 把 `database.enabled` 改成 `false`，
+> 或只关掉不需要的 `streams` 分项。
+>
+> **回归不污染生产库**：测试脚本通过 `_test_isolation.py` 设置 `AUTO_SKILLS_DB_ISOLATE`，
+> 把落库重定向到进程内的临时 SQLite（暂存与熔断状态一并隔离），进程结束即失效，
+> 不改任何配置文件——因此不存在「测试崩了把生产落库静默关掉」的残留风险。
 
 需要落库时支持 MySQL 8.4 云端/内网数据库与 SQLite 本地双模：
 - **专用权限最小化子账户**：日常工具链落库采用只具备 `SELECT, INSERT, UPDATE, DELETE` 权限的专用子账户（如 `auto_agent`），彻底杜绝 DROP/ALTER 等高危系统权限污染；

@@ -22,10 +22,10 @@ FileMutex 本地全绿不代表并发安全 —— 2026-10-02 就发现它有两
 判据只要求「恰好 1 个」「两两不同」，不要求具体编号值 ——
 编号值随历史记录变化，写进判据必然漂。
 
-⚠️ 副作用说明：claim 路径内含 best-effort 落库，因此本测试会向 MySQL
-写入若干可识别的探针行（task_id 形如 T-CONC-PROBE-*）。这是刻意选择：
-本可以临时关掉 database.enabled 来避免，但那样一旦测试中途崩溃就会把
-生产落库**静默关掉**——风险远大于几条可识别的探针行。
+隔离说明：claim 路径内含 best-effort 落库，本测试会产生探针行（task_id 形如
+T-CONC-PROBE-*），但它们写进的是进程内临时 SQLite（见 _test_isolation.py），
+不碰生产库。曾经的顾虑是「临时改 database.enabled 会因测试崩溃把生产落库静默
+关掉」，环境变量方案绕开了它：只作用于本进程及其子进程，崩溃即失效、不改配置。
 """
 import os
 import re
@@ -34,6 +34,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from _test_isolation import isolate_database
 
 SCRIPT = Path(__file__).resolve().parent / "nm_register.py"
 N_PROCS = 8                      # 并发进程数；太少不足以暴露竞争
@@ -63,6 +65,9 @@ def spawn_all(cmds):
 
 
 def main():
+    # 隔离：claim 路径内含落库，探针行写临时库，不污染生产表。
+    isolate_database("concurrent-claim")
+
     stamp = str(int(time.time()))
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
