@@ -239,13 +239,17 @@ def main():
     ROOT = pathlib.Path(__file__).resolve().parent.parent
     evo = ROOT / ".evolution"
     RUNTIME = ("db_spool", "db_health.json", "db_cleanup.json",
-               "db_sync_errors.log", "journal", "archive",
+               "db_sync_errors.log", "archive",
                "hk-channel-state.json")
+    # journal/ 是唯一的例外，且是**成对**的约束（见下面的两条断言）：
+    # 它必须能被同步（否则跨端查不到「什么时候拉过、装了什么技能」），
+    # 又必须每台机器只写自己的 ops-<主机名>.jsonl（否则同一个文件被多端
+    # 追加会在 git 里打架）。只断言「忽略」→ 历史查不到；只断言「同步」→ 多端冲突。
     SECRET_REL = ("secrets/notify_channels.json", "secrets/db.password")
     # **声明允许被同步的路径**（白名单）。实际跟踪面必须完全落在这里面。
     ALLOW = ("config.yaml", "README.md", ".gitignore",
              "custom_skills/", "obsidian_sync/", "profile/", "secrets/",
-             "handoffs/")
+             "handoffs/", "journal/")
 
     if not (evo / ".git").exists():
         print("  [SKIP] 私有库未初始化（新装默认状态）—— 私有层断言不具判别力")
@@ -265,6 +269,22 @@ def main():
                    if (evo / s).exists() and _ignored(s)]
         check("私有库的 secrets/ 未被排除（凭据必须能同步出去）",
               not sec_bad, sec_bad)
+
+        # ── journal/ 的一机一文件契约（2026-11-12 起）──
+        # 操作日志（拉取 / 技能下载 / 上传 / 记忆）要跨端可查，所以不能再整目录忽略；
+        # 但同一个 jsonl 被多端追加必然在 git 里冲突，因此文件名必须带主机名。
+        def _ok_journal_name(n):
+            return n.startswith("ops-") and n.endswith(".jsonl")
+
+        check("私有库不忽略 journal/（否则跨端查不到操作历史）",
+              not _ignored("journal/ops-probe.jsonl"), "journal/ops-probe.jsonl")
+        jdir = evo / "journal"
+        bad_shape = [p.name for p in jdir.glob("*")
+                     if p.is_file() and not _ok_journal_name(p.name)] if jdir.exists() else []
+        check("journal/ 只放一机一文件的 ops-<主机>.jsonl（防多端追加冲突）",
+              not bad_shape, bad_shape)
+        check("变异：非一机一文件形状被判否（判据不恒绿）",
+              not _ok_journal_name("sync.log"), "sync.log")
 
         # 变异：_ignored 必须真的有判别力。README.md 是被跟踪的普通文件，
         # 它**不该**被判为忽略；若 _ignored 恒真，这条会红。

@@ -152,7 +152,7 @@
     },
     "nm-skills": {
       "name": "nm-skills",
-      "description": "多 Agent 原子任务认领、互斥排他锁与台账协调引擎 (v2.0 升级版)。在项目根目录自动建立并维护 agent_word/。 核心解决：多 Agent 并发同步时抢跑同一任务的竞争冲突 (Race Condition)、同号序号冲突及文件覆盖。 提供原子任务认领 (claim)、租约排他锁 (Lease with TTL)、文件防撞检查、状态看板 (board) 与完成归档 (done)。 当用户要求 NM skills、牛马技能、工作登记、Agent 台账、多 Agent 协作排他锁、防重复任务或跨客户端同步时使用。",
+      "description": "多 Agent 原子任务认领、互斥排他锁与台账协调引擎 (v2.1)。在项目根目录自动建立并维护 agent_word/。 核心解决：多 Agent 并发同步时抢跑同一任务的竞争冲突 (Race Condition)、同号序号冲突及文件覆盖。 提供原子任务认领 (claim)、租约排他锁 (Lease with TTL)、文件防撞检查 (check-file)、 状态看板 (board)、租约续期 (renew) 与完成归档 (done)。 当用户要求 NM skills、牛马技能、工作登记、Agent 台账、多 Agent 协作排他锁、防重复任务或跨客户端同步时使用。",
       "category": "handoff",
       "path": "tools/nm-skills",
       "has_skill_md": true

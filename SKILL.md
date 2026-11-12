@@ -47,7 +47,8 @@ auto-skills/
 │   ├── wizard_setup.py     # 首次调用配置向导与跨 Agent 自动连接引擎
 │   ├── pull_persona_traits.py # 从知识库自适应拉取女友人格定义与温情特性
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
-│   ├── sync_evolution.py   # 用户个人私有 Git 仓库一键同步与推送引擎
+│   ├── sync_evolution.py   # 用户个人私有 Git 仓库一键同步与推送引擎（--pull 拉取 / 默认推送）
+│   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 Server酱/企微/飞书/钉钉等8大渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -72,6 +73,7 @@ auto-skills/
 │   ├── _test_concurrent_claim.py # 回归：真实并发互斥（8 进程同时认领：同任务恰好 1 个成功 / 不同任务编号两两不同）
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
+│   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
@@ -81,7 +83,7 @@ auto-skills/
 │   ├── using-superpowers/  # 【流程基座】动手前技能全盘扫描（绝对第0步）
 │   ├── skills-manager-cli/ # 【环境管理】驱动 skm 完成跨环境软链接修复与纳管
 │   ├── codex-memory-guard/ # 【记忆守护】跨轮任务边界防护与关键记忆写入守卫
-│   ├── nm-skills/          # 【协同防撞】多 Agent 原子任务排他认领、防同号冲突与工作台账 (v2.0)
+│   ├── nm-skills/          # 【协同防撞】多 Agent 原子任务排他认领、防同号冲突与工作台账 (v2.1)
 │   ├── find-skills/        # 【技能获取】通过 npx skills 即时检索安装
 │   ├── skill-discovery/    # 【技能评估】社区开源技能深度对比与选型
 │   ├── skillnet/           # 【技能供应链】从项目代码/文档/日志沉淀提炼技能
@@ -406,6 +408,52 @@ python scripts/knowledge_base.py files --kb notes
 检索默认跳过 `.git` / `.obsidian` / `node_modules` 等目录：那些不是知识内容，
 扫进去只会让检索变慢、把噪声混进结果。
 
+
+---
+
+## 8. 私有库双向同步与操作日志 (Private Sync & Op Journal)
+
+### 8.1 两个方向，别只记住一个
+
+| 命令 | 方向 | 什么时候跑 |
+|---|---|---|
+| `python scripts/auto_router.py pull-private` | 私有库 → 本机 | 换机器、别端推了新技能、想回收配置 |
+| `python scripts/auto_router.py sync-private` | 本机 → 私有库 | 装完技能、改完配置、想留档 |
+
+等价的直呼写法：`python scripts/sync_evolution.py --pull` 与 `python scripts/sync_evolution.py -m "..."`。
+
+`--pull` 用的是 `git pull --rebase --autostash`：本地有未提交改动时不会因为「工作区不干净」被拒绝，
+多端同步才可能无人值守。原来只有推送方向，等于「技能只出不进」，另一台机器装的东西本机永远看不到。
+
+### 8.2 操作日志：四类动作都有地方可查
+
+日志落在 **`.evolution/journal/ops-<主机名>.jsonl`**（追加写，一行一条 JSON）。
+
+为什么按主机名分文件：私有库是跨端同步的，同一个日志文件被多台机器同时追加会在 git 里制造冲突；
+按主机名分开后，「多端历史都能查」与「单端只追加」两件事同时成立。也正因如此，
+`journal/` **不在** `.evolution/.gitignore` 里（其余运行时状态仍然排除）。
+
+```bash
+python scripts/auto_router.py journal --tail 20       # 最近 20 条
+python scripts/auto_router.py journal --stats         # 按事件名聚合
+python scripts/auto_router.py journal --grep 私有库    # 关键字检索（含全部字段）
+python scripts/auto_router.py journal --note "结论：xxx" --tags 约定,踩坑   # 记一条记忆
+```
+
+| 事件 | 何时自动写入 | 关键字段 |
+|---|---|---|
+| `repo.pull` | 每次 `--pull` | `ok` `before` `after` `files` `error` |
+| `repo.push` | 每次私有同步（无论有无改动） | `ok` `commit` `files` `pushed` `message` |
+| `skill.download` | `tool_onboarder` 收拢外部技能 / `obsidian_bridge` 从知识库导入 | `skill` `source` `path` / `imported` `failed` |
+| `memory` | `journal --note` | `text` `tags` `source` |
+
+三条纪律（都踩过才写下来的）：
+
+1. **日志写失败不影响主流程** —— `record()` 内部吞异常并返回 `False`，调用方不必包 `try`。
+   一条记录没有一次同步重要。
+2. **绝不记凭据** —— 只写 commit sha、路径、条数这类结构事实。
+3. **失败也要记** —— `ok=False` + `error` 比「什么都没有」有用：「今天没同步」与
+   「同步失败了」事后必须能分清，这正是原先只 print 一行的问题所在。
 
 ---
 

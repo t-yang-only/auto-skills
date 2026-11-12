@@ -331,6 +331,23 @@ metadata:
               f"（原因见上）", file=sys.stderr)
     else:
         print(f"[OK] 知识库中未发现带 #skill / #agent-skill 标记的笔记，无需导入。")
+
+    # 操作日志：知识库导入是「技能下载」的第二条来源（第一条是 tool_onboarder 收拢外部目录）。
+    # 记 skips/failed 的数量，而不是只记成功 —— 「导入 0 个」到底是知识库里没有，
+    # 还是全部解析失败，事后必须能从日志里分清。
+    try:
+        from op_journal import record as _journal_record
+        _journal_record(
+            "skill.download",
+            skill=(",".join(sorted(set(imported))) or None),
+            source="obsidian-vault",
+            vault=str(target_vault),
+            imported=len(set(imported)),
+            failed=len(failed),
+            collisions=len(collisions),
+        )
+    except Exception:
+        pass
     return imported
 
 

@@ -760,6 +760,28 @@ def main():
             print(f"[ERROR] 调用私有同步模块失败: {e}")
             sys.exit(1)
 
+    # 4.1 从私有库拉取 (pull-private / private-pull)
+    # 与 sync-private 是同一模块的两个方向：一个是把本机改动传上去，一个是把别端改动取回来。
+    if len(sys.argv) > 1 and sys.argv[1] in ("pull-private", "private-pull"):
+        try:
+            import sync_evolution
+            sys.argv.pop(1)
+            sys.argv.insert(1, "--pull")
+            return sync_evolution.main()
+        except Exception as e:
+            print(f"[ERROR] 调用私有拉取失败: {e}")
+            sys.exit(1)
+
+    # 4.2 操作日志 (journal / oplog)：拉取、下载、上传、记忆四类动作的查看入口
+    if len(sys.argv) > 1 and sys.argv[1] in ("journal", "oplog"):
+        try:
+            import op_journal
+            sys.argv.pop(1)
+            return op_journal.main()
+        except Exception as e:
+            print(f"[ERROR] 调用操作日志模块失败: {e}")
+            sys.exit(1)
+
     # 5. 检测是否为技能自安装/纳管子命令 (install-skill / onboard-skill)
     if len(sys.argv) > 1 and sys.argv[1] in ("install-skill", "onboard-skill"):
         try:

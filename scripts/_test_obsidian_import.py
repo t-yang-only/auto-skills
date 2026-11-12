@@ -26,6 +26,17 @@ import tempfile
 SCRIPT = pathlib.Path(__file__).resolve().parent / "obsidian_bridge.py"
 PASS, FAIL = [], []
 
+# 隔离：本测试会真跑 import_skills_from_obsidian，而它在 2026-11-12 之后会写
+# 「操作日志」（skill.download）。不隔离的话，每跑一次就往要跨端同步的
+# journal/ops-<主机>.jsonl 灌 5 条假的「下载了技能」——与本项目刚根治的
+# 「测试污染生产库」是同一类问题，只是换了个落点。
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+try:
+    from _test_isolation import isolate_journal
+    isolate_journal("obsidian-import")
+except Exception:                     # 隔离不可用时宁可红，也不要静默污染
+    pass
+
 
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append(name)

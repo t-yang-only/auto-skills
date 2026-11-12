@@ -213,7 +213,8 @@ def add_external_tool(
         target_dir = CUSTOM_SKILLS_DIR / name
         scope_desc = "用户私有进化区 (.evolution/custom_skills/)"
 
-    if target_dir.exists():
+    overwritten = target_dir.exists()
+    if overwritten:
         print(f"[!] 目标已存在，正在覆盖更新: {target_dir}")
         shutil.rmtree(target_dir, ignore_errors=True)
 
@@ -229,6 +230,21 @@ def add_external_tool(
     # 刷新台账
     scan_and_refresh_all()
     print(f"[OK] 技能【{name}】已成功归类并登记入库！")
+
+    # 操作日志：记「下载/纳管了什么、从哪来、到哪去」——这一条是「技能从哪来」的唯一记录，
+    # 台账 registry.json 只记最终态，看不出是本地写的还是从外部收拢来的。
+    try:
+        from op_journal import record as _journal_record
+        _journal_record(
+            "skill.download",
+            skill=name,
+            source=str(src),
+            target=("tools" if target == "public" else "custom_skills"),
+            path=str(target_dir),
+            overwritten=overwritten,
+        )
+    except Exception:
+        pass
 
     # 若为用户私有技能，自动触发个人私有 Git 仓库提交与推送！
     if target == "custom" and auto_push_private:

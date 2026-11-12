@@ -52,7 +52,8 @@ auto-skills/
 │   ├── wizard_setup.py     # 首次调用配置向导与跨 Agent 自动连接集成器
 │   ├── pull_persona_traits.py # 从知识库自适应拉取女友人格定义与温情特性
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
-│   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎
+│   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎（--pull 拉取 / 默认推送）
+│   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 8 大主流推送渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -77,6 +78,7 @@ auto-skills/
 │   ├── _test_concurrent_claim.py # 回归：真实并发互斥（8 进程同时认领：同任务恰好 1 个成功 / 不同任务全部成功且编号两两不同）
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 冲突与非冲突两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
+│   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
@@ -343,6 +345,48 @@ python scripts/auto_router.py exp --top-tools
    # 检索（给文件:行号）
    python scripts/knowledge_base.py search "关键词" --limit 30
    ```
+
+---
+
+## 🔄 私有库双向同步与操作日志 (Private Sync & Op Journal)
+
+### 两个方向
+
+```bash
+# 私有库 → 本机（换机器 / 别端推了新技能 / 回收配置）
+python scripts/auto_router.py pull-private
+
+# 本机 → 私有库（默认方向；装完技能、改完配置后留档）
+python scripts/auto_router.py sync-private -m "feat: 新增某技能"
+```
+
+`--pull` 用 `git pull --rebase --autostash`，本地有未提交改动时也照样能拉，
+多端同步不必先手工 stash。
+
+### 操作日志：拉取 / 下载 / 上传 / 记忆都有记录
+
+落盘位置 **`.evolution/journal/ops-<主机名>.jsonl`**（一行一条 JSON，追加写）：
+
+| 事件 | 谁写 | 记了什么 |
+|---|---|---|
+| `repo.pull` | `sync_evolution.py --pull` | 前后 commit、涉及文件数、失败原因 |
+| `repo.push` | `sync_evolution.py`（每次同步） | commit sha、改动文件数、是否真的推上去了 |
+| `skill.download` | `tool_onboarder.py` / `obsidian_bridge.py` | 技能名、来源路径、装到哪、是否覆盖 |
+| `memory` | `journal --note` | 结论 / 标签 / 来源 |
+
+```bash
+python scripts/auto_router.py journal --tail 20     # 最近 20 条
+python scripts/auto_router.py journal --stats       # 按事件名聚合
+python scripts/auto_router.py journal --grep 技能    # 关键字检索
+python scripts/auto_router.py journal --note "某个结论" --tags 约定
+```
+
+三个设计取舍：
+
+- **每台机器一个日志文件**：私有库跨端同步，同一个文件被多端追加会在 git 里冲突；
+  按主机名分文件后多端历史都能查、又只在本地追加。所以 `journal/` 不在私有库的 `.gitignore` 里。
+- **日志失败不影响主流程**：`record()` 吞异常返回 `False`，一条记录没有一次同步重要。
+- **失败也记**：`ok=False` + `error` 让「没同步」和「同步失败」事后能分清。
 
 ---
 
