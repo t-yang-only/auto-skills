@@ -95,7 +95,14 @@ def parse_skill_metadata(skill_md_path: Path) -> Dict[str, str]:
                     k, v = line.split(":", 1)
                     k = k.strip()
                     v = v.strip().strip('"').strip("'")
-                    if v in (">", "|", ""):
+                    # YAML 块标量指示符不止 `>` 与 `|`：`>-`（folded + strip）、
+                    # `|+`（literal + keep）、`>-2`（带缩进指示）都是合法写法。
+                    # 旧判据 `v in (">", "|", "")` 只认裸符号，于是 `description: >-`
+                    # 会整段被跳过多行收集，description 退化成字面量 ">-"——丢掉了
+                    # 全部触发条件（实测 100x / 100x-judge / 100x-solo 三个技能
+                    # 在台账里就是这个值，而 description 是 agent 判断"何时加载"的
+                    # 唯一依据，退化成 ">-" 等于让技能不可被发现）。
+                    if v == "" or re.fullmatch(r"[>|][+-]?\d*", v):
                         desc_parts = []
                         j = i + 1
                         while j < len(lines) and (lines[j].startswith("  ") or lines[j].strip() == ""):

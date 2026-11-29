@@ -1,12 +1,12 @@
-# auto-skills 44 大核心成员能力映射矩阵 (Capability Map v2.6)
+# auto-skills 50 大核心成员能力映射矩阵 (Capability Map v2.6)
 
-> auto-skills 采用母 Skill 架构，内部 `tools/` 完整收拢 44 个顶尖高星通用成员技能。
+> auto-skills 采用母 Skill 架构，内部 `tools/` 完整收拢 50 个顶尖高星通用成员技能。
 > 具备 6 级多根自适应寻址机制，兼顾本地独立自洽与系统级跨环境调用。
 > 本表的权威数据源是 `tools/registry.json`（由 `scripts/tool_onboarder.py --scan` 生成）。
 
 ---
 
-## 1. 44 大成员能力全景矩阵
+## 1. 50 大成员能力全景矩阵
 
 | 序号 | 成员 Skill | 生命周期阶段 | 核心定位与职责 |
 |---|---|---|---|
@@ -54,6 +54,12 @@
 | 42 | `retro` | `verify` | **复盘**：从会话倒推环境改进点；机械性违规建检查，判断题才写标准 |
 | 43 | `investigation-first` | `understand` | **调查**：先出「事实/推断/未知」三栏再下判断；走马观花不算调查，调查有预算 |
 | 44 | `contradiction-analysis` | `understand` | **矛盾**：主要矛盾只能有一个；因果/根源/阶段三检验判定，并列监控转化风险 |
+| 45 | `100x` | `implement` | **原型流水线**：一句话→经形式验证(verify/ledger.tsv)、截图取证与第二模型评审的原型；`100x finish` 拒绝无证据的完成声明 |
+| 46 | `100x-judge` | `verify` | **第二模型评审**：换一个模型只问「能上线吗，别客气」，逐条 triage（accept/reject/defer 均须带可核对证据） |
+| 47 | `100x-solo` | `implement` | **单模型全流程**：禁子代理与第二模型，以成文自我挑战代替评审，报告必须声明「没有第二个模型看过」 |
+| 48 | `executing-plans` | `implement` | **计划执行**：本会话按顺序实施，适用于选了内联执行或无子代理工具 |
+| 49 | `dispatching-parallel-agents` | `implement` | **并行分派**：2+ 互不依赖、无共享状态的任务并行分给多个代理 |
+| 50 | `subagent-driven-development` | `implement` | **子代理开发**：子代理承接计划里的独立任务，逐项验收 |
 
 ---
 

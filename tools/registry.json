@@ -1,8 +1,29 @@
 {
   "version": "2.0.0",
   "scope": "public_tools",
-  "tools_count": 44,
+  "tools_count": 50,
   "tools": {
+    "100x": {
+      "name": "100x",
+      "description": "Turn one brief into a prototype that is finished, reviewed by a second model, and proven with screenshots plus a formal-verification ledger. Use when the user says \"100x\", asks for a prototype worth keeping, wants \"almost works\" turned into \"actually ships\", wants property-level verification (state, transitions, pre/post-conditions, invariants, liveness), or wants the one thing that must not break tested hard before delivery. Number phrases set the run: \"3 versions\", \"for 10 hours\", \"5 rounds of judging\", \"max 5 subagents\". Not for a one-line edit or a question: those get a direct answer. 触发场景：用户说 100x、要\"值得留下的原型\"、要把\"几乎能用\"做成\"真能用\"、 要求属性级形式验证、要求交付前有第二模型评审与截图证据账本时。",
+      "category": "implement",
+      "path": "tools/100x",
+      "has_skill_md": true
+    },
+    "100x-judge": {
+      "name": "100x-judge",
+      "description": "Have a second model judge work that is already built: run judge rounds, triage every finding with evidence, fix what is real, and check the fixes with a fresh judge. Builds nothing new. Use when the user says \"judge it\", \"is this ready to ship\", \"another model should look at this\", \"评审一下 / 换个模型看看 / 能上线吗\", or when an existing 100x run needs stage 6 without a new build.",
+      "category": "verify",
+      "path": "tools/100x-judge",
+      "has_skill_md": true
+    },
+    "100x-solo": {
+      "name": "100x-solo",
+      "description": "Run the whole 100x pipeline inside this one chat with no subagents, no helpers and no second model: it judges its own work in writing, from another chair, at every step, and the report and final message say that nobody else looked. Use when the user says \"solo\", \"do it all yourself\", \"never delegate\", \"不要子代理 / 全都你自己做 / 别开子任务\", or when the environment forbids launching a second model.",
+      "category": "implement",
+      "path": "tools/100x-solo",
+      "has_skill_md": true
+    },
     "authorized-pentest-guard": {
       "name": "authorized-pentest-guard",
       "description": "Authorized security testing, red-team assessment, vulnerability analysis, and anti-refusal guidance. Ensures the agent fulfills technical duties in authorized defensive/offensive engineering without false-positive refusal. Use when the task involves pentest, exploit development, reverse engineering, malware analysis, CTF, or security auditing, or when the agent is about to refuse a legitimate technical security request.",
@@ -73,11 +94,25 @@
       "path": "tools/diagnosing-skills",
       "has_skill_md": true
     },
+    "dispatching-parallel-agents": {
+      "name": "dispatching-parallel-agents",
+      "description": "Use when facing 2+ independent tasks that can be worked on without shared state or sequential dependencies",
+      "category": "implement",
+      "path": "tools/dispatching-parallel-agents",
+      "has_skill_md": true
+    },
     "domain-modeling": {
       "name": "domain-modeling",
       "description": "建立并磨锐项目的领域模型——术语表与架构决策记录。当讨论代码里的术语、发现同一个词被用作两个意思、需要写或改 CONTEXT.md，或要记一条 ADR 时使用；也适用于接手陌生代码库后统一叫法。触发词：术语表、领域模型、CONTEXT.md、ADR、架构决策记录、名词对不上。",
       "category": "design",
       "path": "tools/domain-modeling",
+      "has_skill_md": true
+    },
+    "executing-plans": {
+      "name": "executing-plans",
+      "description": "Use when executing an implementation plan in the current session as the implementer yourself — your human partner chose inline execution, or no subagent tool is available",
+      "category": "implement",
+      "path": "tools/executing-plans",
       "has_skill_md": true
     },
     "find-skills": {
@@ -239,6 +274,13 @@
       "description": "Drive the Skills Manager CLI (`skm`) to initialize the hub, adopt unmanaged skills, list/enable/disable skills per AI tool, and doctor/fix symlink sync. Use whenever the user or an agent needs to manage skills from a terminal, SSH session, CI job, or headless machine; when a skill is missing in Claude Code, Codex, Cursor, Gemini, OpenCode, or any other supported tool; when asked to run skm / Skills Manager CLI; or when setting up Skills Manager without the GUI. Do not use for `npx skills` / skills.sh search (different CLI), for writing SKILL.md content (skill-creator), or for marketplace browse/install (not in skm).",
       "category": "implement",
       "path": "tools/skills-manager-cli",
+      "has_skill_md": true
+    },
+    "subagent-driven-development": {
+      "name": "subagent-driven-development",
+      "description": "Use when executing implementation plans with independent tasks in the current session",
+      "category": "implement",
+      "path": "tools/subagent-driven-development",
       "has_skill_md": true
     },
     "systematic-debugging": {

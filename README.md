@@ -1,11 +1,11 @@
 # auto-skills ⚡🤖
 > **Next-Gen AI Development Workflow Orchestrator, Multi-Skill Router & Multi-Agent Coordination Hub (v3.0 Flagship)**  
-> 全能旗舰级 AI 研发与多 Agent 协同总控中枢：深度融合多 Agent 牛马协同台账 (nm-skills v2.0)，自洽收拢 44 大顶流核心技能，提供排他防撞、自适应多根寻址与 SDLC 阶段感知流水线。
+> 全能旗舰级 AI 研发与多 Agent 协同总控中枢：深度融合多 Agent 牛马协同台账 (nm-skills v2.0)，自洽收拢 50 大顶流核心技能，提供排他防撞、自适应多根寻址与 SDLC 阶段感知流水线。
 
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Agent Skills Ready](https://img.shields.io/badge/Agent%20Skills-Standard-green.svg)](https://agentskills.io/)
-[![Zero Missing Members](https://img.shields.io/badge/Members-44%20Self--Contained-brightgreen.svg)]()
+[![Zero Missing Members](https://img.shields.io/badge/Members-50%20Self--Contained-brightgreen.svg)]()
 [![Multi-Agent Mutual Exclusion](https://img.shields.io/badge/Coordination-Atomic%20Lease%20Lock-brightgreen.svg)]()
 [![Full SDLC Pipeline](https://img.shields.io/badge/SDLC-Preflight%E2%86%92Design%E2%86%92TDD%E2%86%92Review%E2%86%92Closeout-blue.svg)]()
 
@@ -21,11 +21,11 @@
 
 **auto-skills v3.0** 专为解决全流程治理与多 Agent 协同而生：
 - **深度融合 nm-skills 牛马协同台账**：原生搭载分布式原子任务认领 (`claim`)、租约排他锁 (`Lease with TTL`)、严格单调递增编号分配器与实时看板 (`board`)，彻底根除任务冲突；
-- **自洽收拢 44 个高星通用技能**：你只需输入任务意图，调度引擎将自动为你生成端到端的执行流水线，并严格保证各阶段的硬门禁！
+- **自洽收拢 50 个高星通用技能**：你只需输入任务意图，调度引擎将自动为你生成端到端的执行流水线，并严格保证各阶段的硬门禁！
 
 ---
 
-## 🏗️ 架构与 44 大内置成员 (Architecture & Tools)
+## 🏗️ 架构与 50 大内置成员 (Architecture & Tools)
 
 auto-skills 内部收拢所有成员，100% 自洽且支持多根自适应寻址：
 
@@ -54,6 +54,7 @@ auto-skills/
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
+│   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 8 大主流推送渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -79,12 +80,13 @@ auto-skills/
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 冲突与非冲突两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 同步开关默认关）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
 │   ├── _test_knowledge_base.py # 回归：知识库注册表（增删切换 / 检索命中 / 路径校验 / 单库迁移）
 │   └── _test_hk_link_live.py # 本地节点链路自检单测（mock pm2 与 gateway）
-├── tools/                  # 内部收拢的 44 大核心专业工具集
+├── tools/                  # 内部收拢的 50 大核心专业工具集
 │   ├── using-superpowers/  # 【流程基座】动手前技能全盘扫描（第0步）
 │   ├── skills-manager-cli/ # 【环境管理】驱动 skm 完成跨环境软链接修复与纳管
 │   ├── codex-memory-guard/ # 【记忆守护】跨轮任务边界防护与关键记忆写入守卫
@@ -96,6 +98,12 @@ auto-skills/
 │   ├── grill-me/           # 【需求施压】苏格拉底式极限压力质询与漏洞排查
 │   ├── brainstorming/      # 【设计门禁】意图->需求->方案硬门禁对话（未获批不实施）
 │   ├── markdown-viewer/    # 【架构图表】Mermaid时序图/流程图、Vega数据图表可视化
+│   ├── 100x/               # 【原型流水线】一句话->经形式验证/截图取证/第二模型评审的原型 (8阶段+finish硬门禁)
+│   ├── 100x-judge/         # 【第二模型评审】评审轮+逐条triage+复评，不新建
+│   ├── 100x-solo/          # 【单模型全流程】禁子代理/第二模型，成文自我挑战代替评审
+│   ├── executing-plans/      # 【计划执行】本会话按计划顺序实施；无子代理工具时的落地方式
+│   ├── dispatching-parallel-agents/ # 【并行分派】2+ 互不依赖任务并行派给多代理
+│   ├── subagent-driven-development/ # 【子代理开发】子代理承接计划里的独立任务并逐项验收
 │   ├── test-driven-development/# 【测试驱动】TDD 红绿重构铁律：先写失败测试再编码
 │   ├── ponytail/           # 【极简编码】YAGNI原则、标准库优先、无谓依赖消除
 │   ├── cli-creator/        # 【工具构建】API/脚本/服务一键构建为工业级 CLI 工具
@@ -132,7 +140,7 @@ auto-skills/
 ├── template/
 │   └── SKILL.md            # 新技能纳管骨架模板 (--add 缺 SKILL.md 时按此生成)
 └── references/
-    ├── capability-map.md   # 44 大成员能力全景映射表与冲突优先级
+    ├── capability-map.md   # 50 大成员能力全景映射表与冲突优先级
     ├── 本机运维层.md        # 两个计划任务（部署看门狗 / 每日备份）与恢复演练
     └── AOCI认知索引升级架构计划.md # 待实施：规模触发、治理闭环与分阶段验收
 ```
@@ -141,16 +149,23 @@ auto-skills/
 
 ## 📦 依赖 (Requirements)
 
-只需要两个第三方包，其余全部走标准库：
+只需要三个第三方包，其余全部走标准库：
 
 ```bash
-pip install pyyaml pymysql
+# 首次运行第 0 步：按 requirements.txt 一次装齐（推荐）
+python -m pip install -r requirements.txt
 ```
+
+> **必须用 `python -m pip`，不要用裸 `pip`**：依赖是**按解释器**生效的，不是按项目。
+> 机器上装多个 Python 时，裸 `pip` 命中的解释器常常不是真正跑脚本的那一个 ——
+> 于是「明明装过依赖」却仍然报缺依赖。`python -m pip` 保证装进当前解释器；
+> 不确定当前是哪个就 `python -c "import sys; print(sys.executable)"` 看一眼。
 
 | 包 | 必需性 | 缺了会怎样 |
 |---|---|---|
 | `pyyaml` | **必需** | 配置文件无法解析 → 数据库与私有覆盖层设置全部不生效 |
 | `pymysql` | 用数据库落库时必需 | 落库功能不可用（会明确报错并给出安装提示） |
+| `cryptography` | 连 MySQL 8 时必需 | `caching_sha2_password` 认证缺少它，连库会报认证失败 |
 
 > **为什么单独说明**：`config_manager.py` 早期在缺 `pyyaml` 时是**静默降级**的
 > ——`load_config()` 直接跳过配置读取返回默认值，`database.enabled` 变成 `None`，
@@ -266,7 +281,8 @@ python scripts/auto_router.py --mode full "重构用户认证微服务并编写 
 >
 > **跑回归不会污染生产库**：测试脚本通过 `_test_isolation.py` 设置 `AUTO_SKILLS_DB_ISOLATE`，
 > 把落库重定向到进程内的临时 SQLite（暂存与熔断状态一并隔离），进程结束即失效，
-> 不改任何配置文件。
+> 不改任何配置文件。隔离库自身有端到端自证（`python scripts/_test_isolation.py`：
+> 六条流各写一行、upsert 幂等、零死信，全部读回来判定），避免"隔离配好了但其实写不进去"。
 
 需要落库时，支持连接远程/内网 MySQL 8.4 数据库，配备权限最小化专用子账户，实现全链路操作无感落库与经验闭环：
 - **权限安全隔离**：配置专用子账户（`auto_agent`），仅被赋予 `SELECT, INSERT, UPDATE, DELETE` 权限，杜绝 DROP/ALTER 等误操作或注入风险，防止权限污染；
@@ -387,6 +403,35 @@ python scripts/auto_router.py journal --note "某个结论" --tags 约定
   按主机名分文件后多端历史都能查、又只在本地追加。所以 `journal/` 不在私有库的 `.gitignore` 里。
 - **日志失败不影响主流程**：`record()` 吞异常返回 `False`，一条记录没有一次同步重要。
 - **失败也记**：`ok=False` + `error` 让「没同步」和「同步失败」事后能分清。
+
+---
+
+## 🧠 跨 Agent 私有记忆层 (Shared Agent Memory)
+
+DSH / Codex / Claude / Cursor / Gemini 各自把记忆写在自己家目录里，换 agent 就换一份记忆。
+`scripts/agent_memory.py` 把记忆放进私有层 `.evolution/memory/`（私有库 `skills-Management`），
+所有 agent 共用一套：
+
+```bash
+python scripts/agent_memory.py status          # 落点 / 文件数 / 同步开关
+python scripts/agent_memory.py read memory     # 读全局长期记忆
+python scripts/agent_memory.py append daily --text "今天做了什么"
+python scripts/agent_memory.py search 关键词    # 跨文件搜索
+python scripts/agent_memory.py import          # 从 agent 目录导入（幂等）
+```
+
+三条要点：
+
+- **白名单导入**：只收 `MEMORY.md` / `USER.md` / `*-archive.md` / `TODOS-*.md` / `daily/*.md` /
+  `projects/<id>/{MEMORY,KEY}*.md`。`prompts.json`(9.9MB)、`*.bak-*`、`session-orch/`、项目级嵌套 `.git`
+  一律不进私有库（会撑爆，或在 git 里变成子仓库引用）。
+- **跨端同步默认关闭**：开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`。关着时
+  `sync_evolution.py` 把 `memory/` 写进本机 `.git/info/exclude`（不动共享的 `.gitignore`），
+  所以「记忆照常读写、但不提交不推送」；打开后才随私有库走。
+- **格式与 DSH 一致**：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，条目之间单独一行 `§`，两边读同一份文件不打架。
+
+本机实测：导入 104 个文件（29 个项目 + 58 篇日记 + 全局记忆/用户档案 + 共享 `AGENTS.md`），
+开关双向验证通过（关→`memory/` 0 行；开→`?? memory/`；改回关→0 行）。
 
 ---
 

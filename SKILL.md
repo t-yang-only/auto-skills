@@ -4,7 +4,7 @@ description: >
   Next-Gen AI Development Workflow Orchestrator, Multi-Skill Router & Multi-Agent Coordination Hub (v3.0 Flagship).
   深度融合多 Agent 原子任务认领与排他工作台账中枢 (nm-skills 牛马协同中枢)：任务独占锁 (claim)、租约排他锁 (TTL Lease)、
   严格单调防撞编号、实时任务看板 (board) 与工作日志自动归档，根除多 Agent 并发抢跑同一任务、序号同号冲突与文件覆盖痛点。
-  自洽收拢 44 个顶流通用工作流技能，打通 SDLC 全生命周期：前置自愈 -> 系统认知 -> 需求施压 -> 设计门禁 ->
+  自洽收拢 50 个顶流通用工作流技能，打通 SDLC 全生命周期：前置自愈 -> 系统认知 -> 需求施压 -> 设计门禁 ->
   TDD/YAGNI 实施 -> 根因调试 -> 5 轴代码严审 -> 安全防线 -> 端到端验证 -> 交付收尾与记忆归档；
   含技能多根寻址、Fast-Path 三档路由、MySQL/SQLite 全链路落库、多渠道通知与本地知识库（多库注册 + 检索）。完整成员清单见正文第 1 节。
   当用户提到 auto-skills、nm-skills、牛马skills、工作登记、任务认领、排他锁、agent_word、多Agent协作、防止重复做任务时使用。
@@ -16,13 +16,13 @@ metadata:
 
 `auto-skills` 是面向复杂软件工程、AI 自治研发与多 Agent 协同的 **端到端工作流调度、排他防撞与技能编排总控引擎**。
 
-它深度融合了 **多 Agent 牛马协同台账 (nm-skills v2.0)**，自洽收拢了 **44 个顶流高星通用 Agent Skills**，不仅打通了从「前置自愈 -> 系统认知 -> 需求施压 -> 设计门禁 -> TDD/YAGNI实施 -> 根因调试 -> 5轴代码严审 -> 安全防线 -> 自动化测试 -> 交付收尾与记忆归档」的完整工业级生命周期闭环，更彻底解决了**多 Agent 在同一工程下并发作业时抢跑同一任务、编号同号冲突与代码互撞覆盖**的行业顽疾！
+它深度融合了 **多 Agent 牛马协同台账 (nm-skills v2.0)**，自洽收拢了 **50 个顶流高星通用 Agent Skills**，不仅打通了从「前置自愈 -> 系统认知 -> 需求施压 -> 设计门禁 -> TDD/YAGNI实施 -> 根因调试 -> 5轴代码严审 -> 安全防线 -> 自动化测试 -> 交付收尾与记忆归档」的完整工业级生命周期闭环，更彻底解决了**多 Agent 在同一工程下并发作业时抢跑同一任务、编号同号冲突与代码互撞覆盖**的行业顽疾！
 
 ---
 
 ## 1. 核心架构 (Unified Architecture)
 
-母 Skill 内部 100% 自洽收拢（Bundles 44 top-tier universal workflow skills，零缺失多根回退解析）：
+母 Skill 内部 100% 自洽收拢（Bundles 50 top-tier universal workflow skills，零缺失多根回退解析）：
 
 ```text
 auto-skills/
@@ -49,6 +49,7 @@ auto-skills/
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库一键同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
+│   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 Server酱/企微/飞书/钉钉等8大渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -74,12 +75,13 @@ auto-skills/
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 同步开关默认关）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
 │   ├── _test_knowledge_base.py # 回归：知识库注册表（增删切换 / 检索命中 / 路径校验 / 单库迁移）
 │   └── _test_hk_link_live.py # 本地节点链路自检单测（mock pm2 与 gateway）
-├── tools/                  # 内部完全自洽收拢的 44 大核心通用工具集
+├── tools/                  # 内部完全自洽收拢的 50 大核心通用工具集
 │   ├── using-superpowers/  # 【流程基座】动手前技能全盘扫描（绝对第0步）
 │   ├── skills-manager-cli/ # 【环境管理】驱动 skm 完成跨环境软链接修复与纳管
 │   ├── codex-memory-guard/ # 【记忆守护】跨轮任务边界防护与关键记忆写入守卫
@@ -91,6 +93,12 @@ auto-skills/
 │   ├── grill-me/           # 【需求施压】苏格拉底式极限压力质询与漏洞排查
 │   ├── brainstorming/      # 【设计门禁】意图->需求->方案硬门禁对话（未获批不实施）
 │   ├── markdown-viewer/    # 【架构图表】Mermaid时序图/流程图、Vega数据图表可视化
+│   ├── 100x/               # 【原型流水线】一句话->经形式验证/截图取证/第二模型评审的原型 (8阶段+finish硬门禁)
+│   ├── 100x-judge/         # 【第二模型评审】评审轮+逐条triage+复评，不新建
+│   ├── 100x-solo/          # 【单模型全流程】禁子代理/第二模型，成文自我挑战代替评审
+│   ├── executing-plans/      # 【计划执行】本会话按计划顺序实施；无子代理工具时的落地方式
+│   ├── dispatching-parallel-agents/ # 【并行分派】2+ 互不依赖任务并行派给多代理
+│   ├── subagent-driven-development/ # 【子代理开发】子代理承接计划里的独立任务并逐项验收
 │   ├── test-driven-development/# 【测试驱动】TDD 红绿重构铁律：先写失败测试再编码
 │   ├── ponytail/           # 【极简编码】YAGNI原则、标准库优先、无谓依赖消除
 │   ├── cli-creator/        # 【工具构建】API/脚本/服务一键构建为工业级 CLI 工具
@@ -127,7 +135,7 @@ auto-skills/
 ├── template/
 │   └── SKILL.md            # 新技能纳管骨架模板 (--add 缺 SKILL.md 时按此生成)
 └── references/
-    ├── capability-map.md   # 44 大成员能力全景映射表与冲突优先级
+    ├── capability-map.md   # 50 大成员能力全景映射表与冲突优先级
     ├── 本机运维层.md        # 两个计划任务（部署看门狗 / 每日备份）与恢复演练
     └── AOCI认知索引升级架构计划.md # 待实施：规模触发、治理闭环与分阶段验收
 ```
@@ -181,6 +189,7 @@ python scripts/auto_router.py log --limit 15
 
 在 `config/` 目录下提供全局配置能力（首次下载时所有细节配置项均为空）：
 - **配置文件**：`config/config.yaml`（活跃配置模板）与 `config/config.example.yaml`（注释范本）；
+- **首次运行第 0 步（装运行时依赖）**：`python -m pip install -r requirements.txt`。依赖是**按解释器**生效的（不是按项目）——用哪个 Python 跑脚本就得给那个 Python 装一份，裸 `pip` 常命中另一个解释器，表现为「装过了仍报缺依赖」；
 - **首次强制引导门禁**：任何 AI Agent 首次调用 `auto-skills` 无论执行什么任务，系统都会优先辅助用户完成基础配置：
   1. 是否自动检查并下载公开 `auto-skills` 更新；
   2. 是否永远默认启用 `nm-skills` 在项目目录下建立执行登记（`agent_word/`）；
@@ -241,6 +250,9 @@ python scripts/auto_router.py --mode fast "修复 auth.py 中的 SyntaxError"
 > **回归不污染生产库**：测试脚本通过 `_test_isolation.py` 设置 `AUTO_SKILLS_DB_ISOLATE`，
 > 把落库重定向到进程内的临时 SQLite（暂存与熔断状态一并隔离），进程结束即失效，
 > 不改任何配置文件——因此不存在「测试崩了把生产落库静默关掉」的残留风险。
+> 隔离库**自身有端到端自证**（`python scripts/_test_isolation.py`）：六条流各写一行、
+> upsert 幂等、零死信，全部从隔离库里读回来判定。这一条不是装饰——2026-11-12 之前
+> sqlite 分支因占位符/方言/无 commit 三重原因一行都写不进，而"隔离已配好"看起来一切正常。
 
 需要落库时支持 MySQL 8.4 云端/内网数据库与 SQLite 本地双模：
 - **专用权限最小化子账户**：日常工具链落库采用只具备 `SELECT, INSERT, UPDATE, DELETE` 权限的专用子账户（如 `auto_agent`），彻底杜绝 DROP/ALTER 等高危系统权限污染；
@@ -338,10 +350,15 @@ notifications:
 
 ### 7.3 凭据一律只放私有层 `.evolution/secrets/`
 
-`db.password`、`gateway.token`、`gateway.url`、`notify_channels.json`
+`db.password`、`notify_channels.json`
 **只存 `.evolution/secrets/` 一处**，随私人库做多端同步；各 Agent 根的
 `config/` 下**不得**再出现凭据副本或硬链接（那些根经 `snapshot → 真源`
 的 junction 读同一份）。
+
+> `gateway.token` / `gateway.url` 已于 2026-11-12 删除：全库没有任何代码读取
+> 它们（剩余引用只有文档与守卫）。`.gitignore` 与 `SECRET_FILES` 里仍保留这
+> 两个名字，是**防复活** —— 万一旧副本回到某个根的 `config/` 下，巡检仍会清掉
+> 并报 leaked。
 
 判据由 `scripts/_test_deploy_guards.py` 守着，方向是双向的：
 *没有任何根留存旧路径凭据* + *每个根都能经私有层读到凭据*。
@@ -627,3 +644,74 @@ harness 目录的人在两方案下都能读到，真正的边界是文件权限
 原始文件全程不被修改。
 
 两条都是 `exit 0/1`，可直接接进任何 CI 或 pre-push 流程。
+
+---
+
+## 10. 跨 Agent 私有记忆层 (Shared Agent Memory)
+
+DSH / Codex / Claude / Cursor / Gemini 各自把「长期记忆 + 用户档案 + 项目关键记忆」写在自己家的目录里
+（`~/.dsh/memories`、`~/.codex/AGENTS.md` …）。换一个 agent 就换一份记忆，谁也读不到别人记下的东西，
+同一台机器上还会同时存在多份互相漂移的副本。`scripts/agent_memory.py` 把「记忆」从「某个 agent 的私有
+目录」里拆出来，放进私有层 `.evolution/memory/`（私有库 `skills-Management`，**不是公开库**），给所有
+agent 同一套入口。
+
+### 10.1 落点与命令
+
+```text
+.evolution/memory/
+├── config.yaml          # sync.enabled 开关 + 各 agent 落点
+├── MEMORY.md            # 全局长期记忆（条目格式与 DSH 一致）
+├── USER.md              # 用户档案
+├── MEMORY-archive.md    # 归档轨（主文件被替换/过期的旧条目）
+├── USER-archive.md
+├── AGENTS.md            # 跨 agent 共享规则（收录自 ~/.codex/AGENTS.md）
+├── daily/YYYY-MM-DD.md  # 每日日志：一天一个文件
+└── projects/<id>/       # 项目级 MEMORY.md / KEY.md / *-archive.md
+```
+
+```bash
+python scripts/agent_memory.py status                 # 落点 + 文件数 + 同步开关
+python scripts/agent_memory.py read memory            # 读全局长期记忆
+python scripts/agent_memory.py append daily --text "今天做了什么"
+python scripts/agent_memory.py append project --project "D:\\Github" --text "项目级结论"
+python scripts/agent_memory.py search 污染清理         # 跨文件搜索，输出 相对路径:行号
+python scripts/agent_memory.py import                 # 从 agent 目录导入（幂等）
+python scripts/agent_memory.py export                 # 写回 agent 目录（私有层为准，覆盖前留档）
+python scripts/agent_memory.py import-agents          # 收录 ~/.codex/AGENTS.md 为共享规则
+python scripts/agent_memory.py config --set sync.enabled=true
+```
+
+任意外部 agent 不需要懂 Python 也能用：直接读这些 `.md` 文件即可；要写就调上面的 `append`。
+
+### 10.2 三条设计约束
+
+- **只搬「记忆形状」的文件（白名单，不是黑名单）**：`MEMORY.md` / `USER.md` / `*-archive.md` /
+  `TODOS-*.md` / `daily/*.md` / `projects/<id>/{MEMORY,KEY}*.md`。DSH 的 `prompts.json`（9.9MB）、
+  `*.bak-*`、`session-orch/`、以及 3 个项目级嵌套 `.git` 一律不进来 —— 它们要么是运行期状态，要么会把
+  私有库撑爆，要么会在 git 里变成子仓库引用（gitlink）。黑名单的宿命就是漏，所以只写白名单。
+- **跨端同步默认关闭**。开关是 `memory/config.yaml` 的 `sync.enabled`；关闭时 `sync_evolution.py` 在
+  `git add -A` 之前把 `memory/` 写进 `.git/info/exclude`（**本机生效**），而不是写进 `.gitignore`
+  —— 后者是被同步的文件，写进去以后任何一台机器打开开关都会被挡住，改动本身还会进 diff。
+  双向验证：关闭时 `git status` 里 `memory/` 为 0 行；打开时出现 `?? memory/`；改回关闭后重新为 0 行。
+- **写入是追加式**，条目与 DSH 同格式：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，条目之间单独一行 `§`。
+  两个 agent 读同一份文件时格式不打架。
+
+### 10.3 项目 id 与「同一个项目」的判定
+
+`project` / `key` 作用域需要项目 id。DSH 的 id 是它内部算法，本模块**不猜**：
+
+- 已绑定（`python scripts/agent_memory.py bind "<项目路径>" --id <id>`）→ 用绑定；
+- 否则用 `md5(规范化路径)[:12]` 派生，稳定但不是 DSH 的 id。
+
+所以跨 agent 认同一项目的前提是**显式绑定一次**。本机已验证的绑定：`D:\Github` ↔ `107ab28aa7a6`
+（依据是该项目记忆首条明确写着「D:\Github 工作区首次建立仓库盘点基线」）。
+
+### 10.4 已知边界
+
+- `~/.dsh/memories` 本身是一个 git 仓库（含 `.gitignore` 白名单与 3 个项目级子仓库），**不搬迁、不
+  junction**：直接接管会把子仓库带成 gitlink，并且会破坏 DSH 自己的项目记忆同步。两者靠 import/export
+  对齐，而不是靠共享同一个目录。
+- 首次导入的坑：`init` 建的空 `MEMORY.md` / `USER.md` mtime 必然比源文件新，若只按 mtime 判会**永久挡住**
+  真实内容。判据是「空占位（size=0）不算已有内容」，用例在 `_test_agent_memory.py` 第 6 段。
+- `~/.dsh/AGENTS.md` 在本机并不存在（实测），真正的规则文件是 `~/.codex/AGENTS.md`；`import-agents`
+  以它为准，路径可在 `config.yaml` 的 `agents.codex_agents` 改。

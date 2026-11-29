@@ -20,6 +20,7 @@ db_sync.py — auto-skills 数据库存储与全链路自动落库引擎 (v3.0)
 """
 
 import os
+import re
 import sys
 import json
 import argparse
@@ -69,6 +70,25 @@ STREAM_TABLES = {
 ISOLATE_ENV = "AUTO_SKILLS_DB_ISOLATE"
 
 
+def _isolation_path() -> Optional[Path]:
+    """隔离库路径；未启用隔离返回 None，取值不合法直接抛。
+
+    必须是绝对路径：相对路径会被解析到当前工作目录，从而在仓库根造出
+    `<值>`（sqlite 文件）与 `state/`（健康态）——2026-11-14 实测把值误设成 "1"
+    就发生了，而隔离闸门本该保证「绝不触碰工作区」。
+    """
+    iso = os.environ.get(ISOLATE_ENV, "").strip()
+    if not iso:
+        return None
+    p = Path(iso)
+    if not p.is_absolute():
+        raise ValueError(
+            f"{ISOLATE_ENV} 必须是绝对路径（通常指向临时目录下的 *.db），"
+            f"当前值 {iso!r} 是相对路径，会在工作目录里制造垃圾文件"
+        )
+    return p
+
+
 def db_config() -> Dict[str, Any]:
     """当前 database 配置段（永远返回 dict）。
 
@@ -80,12 +100,12 @@ def db_config() -> Dict[str, Any]:
     中途崩溃就把落库**静默关掉**的风险，而环境变量只作用于本进程及其子进程，
     进程结束即失效，不残留、不改任何配置文件。
     """
-    iso = os.environ.get(ISOLATE_ENV, "").strip()
-    if iso:
+    iso = _isolation_path()
+    if iso is not None:
         return {
             "enabled": True,
             "type": "sqlite",
-            "sqlite_path": iso,
+            "sqlite_path": str(iso),
             "streams": {},
         }
     cfg = config_manager.get_value("database", {}) or {}
@@ -152,6 +172,156 @@ def _resolve_password(cfg: Dict[str, Any]) -> str:
 
 
 
+# ==============================================================================
+# SQLite 方言适配（只服务测试隔离替身，见 _get_db_connection_raw 的 else 分支）
+# ==============================================================================
+#
+# 为什么要把方言差异收在连接层：落库 SQL 全库只有一份（写的是 pymysql 方言）。
+# 若为 sqlite 另写一套，两份 SQL 必然各自漂移——改了一边忘了另一边，而失败又
+# 被上层 except 吞掉，症状会是「隔离库零行、生产库正常」，极难发现。
+
+_MYSQL_UPSERT = "ON DUPLICATE KEY UPDATE"
+_MYSQL_VALUES_COL = re.compile(r"VALUES\(\s*`([A-Za-z0-9_]+)`\s*\)")
+
+
+def _sqlite_adapt_sql(sql: str) -> str:
+    """把一条 MySQL 方言 DML 改写成 sqlite3 可执行的等价语句。
+
+    只处理本库实际用到的三处差异：
+
+    1. 位置占位符 ``%s`` → ``?``（本库落库语句里没有 ``%`` 字面量，替换安全；
+       用 LIKE 的语句都走参数绑定，不拼串）；
+    2. ``ON DUPLICATE KEY UPDATE`` → ``ON CONFLICT DO UPDATE SET``
+       （sqlite 3.35+ 允许省略冲突目标，与 MySQL 的"任意唯一键冲突即更新"等价）；
+    3. 更新子句里的 ``VALUES(`col`)`` → ``excluded.`col```。
+    """
+    if "%s" in sql:
+        sql = sql.replace("%s", "?")
+    if _MYSQL_UPSERT in sql:
+        sql = sql.replace(_MYSQL_UPSERT, "ON CONFLICT DO UPDATE SET")
+        sql = _MYSQL_VALUES_COL.sub(r"excluded.`\1`", sql)
+    # 保留期清理用的是 MySQL 的 DATE_SUB(NOW(), INTERVAL n DAY)。不改写它
+    # 也能跑（异常被 record_tool_trace_db 的 try/except 吞掉），但那样每次写
+    # 轨迹都会静默失败一次——隔离库就少了一条"和真库一样会清理过期行"的语义。
+    if "DATE_SUB(NOW(), INTERVAL ? DAY)" in sql:
+        sql = sql.replace("DATE_SUB(NOW(), INTERVAL ? DAY)",
+                          "datetime('now', '-' || ? || ' days')")
+    return sql
+
+
+def _sqlite_adapt_ddl(sql: str) -> List[str]:
+    """把一条 MySQL 建表语句改写成 sqlite 可执行的语句序列。
+
+    MySQL 把索引写在表定义里，sqlite 必须单独 CREATE INDEX；
+    ``BIGINT AUTO_INCREMENT PRIMARY KEY`` 在 sqlite 里必须写成
+    ``INTEGER PRIMARY KEY AUTOINCREMENT``（类型名必须是 INTEGER 才能自增）；
+    ``ON UPDATE CURRENT_TIMESTAMP`` 与 ``ENGINE=...COLLATE=...`` 无对应物。
+
+    索引不直接丢掉：隔离库虽然只有几十行，但"静默丢索引"属于不该有的语义
+    损失，而且一旦将来有人拿它做少量性能验证，缺索引会让结论失真。
+    """
+    m = re.match(
+        r"\s*CREATE TABLE IF NOT EXISTS\s+(`?[A-Za-z0-9_]+`?)\s*\((.*)\)\s*ENGINE=[^;]*;?\s*$",
+        sql, re.S)
+    if not m:
+        return [sql]                      # 不是本库认识的建表语句，原样交给 sqlite
+    table, body = m.group(1), m.group(2)
+    body = body.replace("BIGINT AUTO_INCREMENT PRIMARY KEY",
+                        "INTEGER PRIMARY KEY AUTOINCREMENT")
+    body = body.replace(
+        "DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP",
+        "DATETIME DEFAULT CURRENT_TIMESTAMP")
+
+    indexes: List[str] = []
+
+    def _drop_plain_key(mm):
+        indexes.append("CREATE INDEX IF NOT EXISTS `%s` ON %s (%s);"
+                       % (mm.group(1), table, mm.group(2)))
+        return ""
+
+    # 先摘「非 UNIQUE 的 KEY」：它们的方括号内容要换到独立的 CREATE INDEX 里。
+    # 顺序不能反——`,\s*KEY` 不会误伤 `, UNIQUE KEY`（逗号后是 UNIQUE 不是 KEY）。
+    body = re.sub(r",\s*KEY\s+`([A-Za-z0-9_]+)`\s*\(([^)]*)\)",
+                  _drop_plain_key, body)
+    body = re.sub(r",\s*UNIQUE KEY\s+`([A-Za-z0-9_]+)`\s*\(([^)]*)\)",
+                  lambda mm: ",\n            UNIQUE (%s)" % mm.group(2), body)
+    body = re.sub(r",\s*$", "", body.rstrip())      # 摘掉尾部逗号
+    return ["CREATE TABLE IF NOT EXISTS %s (%s);" % (table, body)] + indexes
+
+
+# 隔离库 schema 就绪缓存：sqlite 文件路径 -> 已确认建表。
+# 取连接是热路径，没必要每次都查 sqlite_master。
+_SCHEMA_READY = set()
+
+#: 全部落库表名（由 STREAM_TABLES 推导，避免两处清单各自漂移）
+_TABLE_NAMES = tuple(sorted(set(STREAM_TABLES.values())))
+
+#: 落库文本列的物理宽度（与建表 DDL 一致）。
+# MySQL 严格模式下超宽直接抛 DataError(1406)，整条记录掉进 dead.jsonl 再也补不回来。
+# 2026-11-14 实测：5 条死信全部卡在这里——`client` 收过 34 字符的工作目录（列只有 32），
+# `tools_called` 收过长工具链（列只有 255）。这些是「描述/标签」列，截断比丢整条好。
+# `task_id` 这类标识列故意不进表：截断会破坏主键语义，超长应当显式失败。
+_COL_MAXLEN = {
+    "task_name": 255,
+    "holder_id": 64,
+    "agent_id": 64,
+    "client": 32,
+    "status": 32,
+    "project_root": 255,
+    "skills_used": 255,
+    "mcps_used": 255,
+    "tools_called": 255,
+}
+
+
+def _fit(col: str, value):
+    """按目标列宽截断文本；超宽时往 stderr 留痕（stdout 是给调用方读的 JSON 通道）。"""
+    if not isinstance(value, str):
+        return value
+    limit = _COL_MAXLEN.get(col)
+    if not limit or len(value) <= limit:
+        return value
+    print(f"[!] {col} 超列宽 {limit}，已截断 {len(value)}→{limit}"
+          f"（完整值见 spool/dead 备份）", file=sys.stderr)
+    return value[:limit]
+
+
+def _ensure_isolated_schema(conn, sqlite_file: Path) -> None:
+    """隔离库缺表就补建（只服务 AUTO_SKILLS_DB_ISOLATE 的 sqlite 连接）。
+
+    为什么兜底放在连接层，而不是让每个测试自己 init：
+    ``AUTO_SKILLS_DB_ISOLATE`` 是环境变量，会被子进程原样继承；但子进程里没有
+    人调 ``isolate_database()``（那是父进程做的事），自然也没人建表。2026-11-13
+    实测：``_test_registry.py`` 用子进程跑 ``auto_router.py route``，隔离库是空
+    文件，于是 ``router_audit_logs`` / ``tool_execution_traces`` 每次都是
+    ``no such table``——异常被 except 吞掉、测试照绿，只在真实
+    ``db_sync_errors.log`` 里留下噪音。放在这里，父进程、子进程、以后新增的
+    隔离测试全部自动覆盖。
+
+    失败必须抛出（不吞）：隔离库没就绪时，「写库成功」类断言全是假的。
+    """
+    key = str(sqlite_file)
+    if key in _SCHEMA_READY:
+        return
+    # 先占位再建表：init_database_tables() 内部会再取一次连接，不留占位会递归。
+    _SCHEMA_READY.add(key)
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            have = {str(row[0]) for row in cur.fetchall()}
+        finally:
+            cur.close()
+        missing = [n for n in _TABLE_NAMES if n not in have]
+        if missing:
+            init_database_tables(verbose=False)
+            print("[iso] 隔离库补建缺失表：%s -> %s"
+                  % (",".join(missing), sqlite_file), file=sys.stderr)
+    except BaseException:
+        _SCHEMA_READY.discard(key)      # 失败不留「已就绪」的假标记
+        raise
+
+
 def _get_db_connection_raw(timeout: int = 8):
     """
     根据配置获取数据库连接对象。
@@ -211,16 +381,28 @@ def _get_db_connection_raw(timeout: int = 8):
                 )
             raise e
     else:
-        # SQLite 备用模式（database.type: sqlite）
+        # SQLite 模式 —— **只作测试隔离替身**（AUTO_SKILLS_DB_ISOLATE），不是
+        # 生产存储选项。它必须真能把行写进库，否则「测试隔离真的生效」是假象。
+        #
+        # 2026-11-12 之前这段一行都写不进库，原因有三个、彼此独立：
+        #   ① 占位符：全库 SQL 写的是 pymysql 的 %s，sqlite3 只认 ?；
+        #   ② 方言：ON DUPLICATE KEY UPDATE / VALUES(`col`) / AUTO_INCREMENT /
+        #      ENGINE= / 表内 KEY 索引，sqlite3 全都不接受；
+        #   ③ 事务：sqlite3 默认开隐式事务，而全库没有一处 commit()——
+        #      close() 时整笔回滚，可连接本身是「成功」的。
+        # 三者叠加、异常又被上层 except 吞进 dead.jsonl，症状就是「配了 sqlite、
+        # 库里始终零行」。现在 ①② 收在连接层（_sqlite_adapt_sql），③ 用
+        # isolation_level=None（对应 pymysql 的 autocommit=True）。
         import sqlite3
 
         class _CursorCtx:
-            """让 sqlite3.Cursor 支持 `with conn.cursor() as cur:`。
+            """sqlite 游标垫片：补 pymysql 的协议，并在执行前做方言改写。
 
-            全库的落库代码都按 pymysql 的上下文管理器写法写，而 sqlite3 的
-            Cursor 没有 __enter__/__exit__ —— 不垫这一层，切到 sqlite 后每条
-            落库都会以 TypeError 收场并被 except 吞掉，表现为「配了 sqlite
-            却一行都没写」。这里只补协议，不碰 SQL 方言。
+            两点缺一不可：
+            · `with conn.cursor() as cur:` —— sqlite3.Cursor 没有 __enter__，
+              不垫垫片就以 TypeError 收场；而且 __enter__ 必须返回**改写过的
+              自身**，返回原生游标会让下面的 execute 改写被静默绕过。
+            · execute/executemany 一律经 _sqlite_adapt_sql。
             """
             __slots__ = ("_c",)
 
@@ -228,11 +410,19 @@ def _get_db_connection_raw(timeout: int = 8):
                 self._c = c
 
             def __enter__(self):
-                return self._c
+                return self
 
             def __exit__(self, exc_type, exc, tb):
                 self._c.close()
                 return False
+
+            def execute(self, sql, params=None):
+                if params is None:
+                    return self._c.execute(_sqlite_adapt_sql(sql))
+                return self._c.execute(_sqlite_adapt_sql(sql), params)
+
+            def executemany(self, sql, seq):
+                return self._c.executemany(_sqlite_adapt_sql(sql), seq)
 
             def __getattr__(self, name):
                 return getattr(self._c, name)
@@ -256,12 +446,22 @@ def _get_db_connection_raw(timeout: int = 8):
         if not sqlite_file.is_absolute():
             sqlite_file = SKILL_ROOT / sqlite_file
         sqlite_file.parent.mkdir(parents=True, exist_ok=True)
-        return sqlite3.connect(str(sqlite_file), factory=_SqliteConnection)
+        # isolation_level=None 关掉 sqlite3 的隐式事务，等价于 pymysql 的
+        # autocommit=True。全库落库代码从不调 commit()（MySQL 那边不需要），
+        # 所以这一项不是性能调优而是**正确性前提**：留着隐式事务，close() 会把
+        # 整笔写入回滚，而调用方拿到的仍是「成功」。
+        conn = sqlite3.connect(str(sqlite_file), factory=_SqliteConnection,
+                               isolation_level=None)
+        # 隔离库的建表由连接层兜底：子进程只继承环境变量，没人调 init。
+        _ensure_isolated_schema(conn, sqlite_file)
+        return conn
 
 
-def init_database_tables():
-    """
-    初始化数据表结构
+def init_database_tables(verbose: bool = True):
+    """初始化数据表结构。
+
+    ``verbose=False`` 供隔离库兜底路径使用：那里由连接层调用，多打一行
+    stdout 会污染 CLI 输出（agent 读的是 stdout，JSON 结果就打在它上面）。
     """
     conn = get_db_connection()
     is_mysql = hasattr(conn, "server_version") or "pymysql" in str(type(conn))
@@ -355,15 +555,54 @@ def init_database_tables():
             `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
             UNIQUE KEY `uk_ref_index` (`ref_index`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        """,
+        # 6. tool_execution_traces: 工具链调用轨迹。
+        # 这张表原先**没有建表语句**（只存在于生产库与 record_tool_trace_db 的
+        # INSERT 里），后果是：任何新建库 / 隔离库都缺它，而写入失败被 except
+        # 吞掉 → 表现为「工具轨迹功能没坏，但库里没有新行」。补上它是隔离库能
+        # 端到端验证的一条前提（生产库已有此表，IF NOT EXISTS 对它是 no-op）。
+        """
+        CREATE TABLE IF NOT EXISTS `tool_execution_traces` (
+            `id` BIGINT AUTO_INCREMENT PRIMARY KEY,
+            `trace_id` VARCHAR(64) NOT NULL,
+            `task_id` VARCHAR(64),
+            `agent_name` VARCHAR(64),
+            `client` VARCHAR(32),
+            `user_query` TEXT,
+            `stage` VARCHAR(64),
+            `skill_name` VARCHAR(128),
+            `tool_name` VARCHAR(128),
+            `action` VARCHAR(64),
+            `input_params` TEXT,
+            `output_summary` TEXT,
+            `status` VARCHAR(32),
+            `error_message` TEXT,
+            `duration_ms` INT,
+            `lessons_learned` TEXT,
+            `project_root` VARCHAR(500),
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE KEY `uk_trace_id` (`trace_id`),
+            KEY `idx_trace_task` (`task_id`),
+            KEY `idx_trace_created` (`created_at`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         """
     ]
 
     with conn.cursor() as cur:
         for sql in tables_sql:
-            cur.execute(sql)
+            if is_mysql:
+                cur.execute(sql)
+            else:
+                # sqlite：一条 MySQL 建表语句要展开成 CREATE TABLE + 若干
+                # CREATE INDEX（sqlite 没有表内索引声明），见 _sqlite_adapt_ddl。
+                for stmt in _sqlite_adapt_ddl(sql):
+                    cur.execute(stmt)
 
     conn.close()
-    print("[OK] 数据库表结构初始化/验证完成 (nm_tasks, nm_work_logs, skill_registry, router_audit_logs, academic_references)！")
+    if verbose:
+        print("[OK] 数据库表结构初始化/验证完成 "
+              "(nm_tasks, nm_work_logs, tool_execution_traces, skill_registry, "
+              "router_audit_logs, academic_references)！")
     return True
 
 
@@ -397,15 +636,15 @@ def record_task_claim_db(claim_info: Dict[str, Any], project_root: str = "") -> 
         with conn.cursor() as cur:
             cur.execute(sql, (
                 claim_info.get("task_id"),
-                claim_info.get("task_name"),
-                claim_info.get("holder_id"),
-                claim_info.get("client"),
-                claim_info.get("status", "IN_PROGRESS"),
+                _fit("task_name", claim_info.get("task_name")),
+                _fit("holder_id", claim_info.get("holder_id")),
+                _fit("client", claim_info.get("client")),
+                _fit("status", claim_info.get("status", "IN_PROGRESS")),
                 claim_info.get("claimed_at"),
                 claim_info.get("expires_at"),
                 claim_info.get("expires_at_ts", 0),
                 files_str,
-                str(project_root)
+                _fit("project_root", str(project_root))
             ))
         conn.close()
         return True
@@ -437,20 +676,20 @@ def record_task_done_db(done_info: Dict[str, Any], project_root: str = "") -> bo
             """
             cur.execute(sql, (
                 tid,
-                done_info.get("holder_id", "NM-AUTO"),
-                done_info.get("client", "CODE"),
-                done_info.get("task_name", tid),
+                _fit("holder_id", done_info.get("holder_id", "NM-AUTO")),
+                _fit("client", done_info.get("client", "CODE")),
+                _fit("task_name", done_info.get("task_name", tid)),
                 done_info.get("changes", ""),
                 done_info.get("api", ""),
                 done_info.get("files", ""),
-                done_info.get("skills", "nm-skills"),
-                done_info.get("mcps", ""),
-                done_info.get("tools", ""),
+                _fit("skills_used", done_info.get("skills", "nm-skills")),
+                _fit("mcps_used", done_info.get("mcps", "")),
+                _fit("tools_called", done_info.get("tools", "")),
                 done_info.get("start_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                 done_info.get("done_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                 "COMPLETED",
                 done_info.get("journal", ""),
-                str(project_root)
+                _fit("project_root", str(project_root))
             ))
         conn.close()
         return True
@@ -471,7 +710,10 @@ def _log_db_error(where: str, exc: BaseException) -> None:
     读 stdout），但失败可追溯。
     """
     try:
-        log_dir = Path(__file__).resolve().parent.parent / ".evolution"
+        # 落点必须跟状态文件同源（_state_dir 在隔离时指向临时目录）。写死
+        # .evolution 的后果是「隔离库里的失败被记进真实生产日志」——真实日志
+        # 被测试噪音污染，而库本身没问题：2026-11-13 那 50 行全是这个来源。
+        log_dir = _state_dir()
         log_dir.mkdir(parents=True, exist_ok=True)
         with open(log_dir / "db_sync_errors.log", "a", encoding="utf-8") as f:
             f.write(f"{datetime.now().isoformat(timespec='seconds')} [{where}] "
@@ -669,6 +911,39 @@ def record_router_audit_db(query: str, plan: Dict[str, Any], caller: str = "CODE
         return False
 
 
+def _skill_content_version(skill_md: Path) -> str:
+    """给一份 SKILL.md 一个可比的版本标记。
+
+    为什么需要它：`skill_registry.version` 有 `DEFAULT '1.0.0'`，而旧版同步 SQL
+    **根本不写这一列**——于是 27 行全是 1.0.0，看起来"版本一致"，实际是"从没记过"。
+    实测该表从 2026-09-19 之后就没再同步过，而 tools/ 已从 27 个长到 47 个。
+
+    取值顺序：
+      1. frontmatter 里的 version（含 metadata 下的缩进写法），如 100x 的 "0.1.2"；
+      2. 没有版本号的，用内容指纹 `content-<sha256 前 8 位>`。
+         这类 skill 上游不给版本号，哈希至少能让"内容改过了"在库里可见——
+         比恒定的 1.0.0 有信息量。
+    读不到文件时返回 `unknown`，不抛异常（它是台账字段，不该把同步整条拖挂）。
+    """
+    try:
+        text = skill_md.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return "unknown"
+    head = text[:4000]
+    for line in head.splitlines():
+        s = line.strip()
+        if s.startswith("version:"):
+            v = s.split(":", 1)[1].strip().strip('"').strip("'")
+            if v:
+                return v[:32]
+        if s.startswith("x-version:"):
+            v = s.split(":", 1)[1].strip().strip('"').strip("'")
+            if v:
+                return v[:32]
+    import hashlib
+    return "content-" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
+
+
 def sync_skills_registry_to_db() -> int:
     """将公共与私有技能台账同步至数据库"""
     if not is_stream_enabled("skill_registry"):
@@ -678,14 +953,15 @@ def sync_skills_registry_to_db() -> int:
         count = 0
         sql = """
         INSERT INTO `skill_registry`
-            (`skill_name`, `scope`, `category`, `description`, `path`, `has_skill_md`)
+            (`skill_name`, `scope`, `category`, `description`, `path`, `has_skill_md`, `version`)
         VALUES
-            (%s, %s, %s, %s, %s, %s)
+            (%s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE
             `category`=VALUES(`category`),
             `description`=VALUES(`description`),
             `path`=VALUES(`path`),
             `has_skill_md`=VALUES(`has_skill_md`),
+            `version`=VALUES(`version`),
             `last_synced`=CURRENT_TIMESTAMP;
         """
         # 公共工具
@@ -693,11 +969,13 @@ def sync_skills_registry_to_db() -> int:
         if pub_reg.exists():
             data = json.loads(pub_reg.read_text(encoding="utf-8"))
             for name, info in data.get("tools", {}).items():
+                _md = SKILL_ROOT / "tools" / name / "SKILL.md"
                 with conn.cursor() as cur:
                     cur.execute(sql, (
                         name, "public", info.get("category", "general"),
                         info.get("description", ""), info.get("path", f"tools/{name}"),
-                        1 if info.get("has_skill_md") else 0
+                        1 if info.get("has_skill_md") else 0,
+                        _skill_content_version(_md)
                     ))
                     count += 1
 
@@ -706,13 +984,16 @@ def sync_skills_registry_to_db() -> int:
         if priv_reg.exists():
             data = json.loads(priv_reg.read_text(encoding="utf-8"))
             for name, info in data.get("tools", {}).items():
+                _md = SKILL_ROOT / ".evolution" / "custom_skills" / name / "SKILL.md"
                 with conn.cursor() as cur:
                     cur.execute(sql, (
                         name, "custom", info.get("category", "general"),
                         info.get("description", ""), info.get("path", f".evolution/custom_skills/{name}"),
-                        1 if info.get("has_skill_md") else 0
+                        1 if info.get("has_skill_md") else 0,
+                        _skill_content_version(_md)
                     ))
                     count += 1
+
 
         conn.close()
         return count
@@ -883,9 +1164,9 @@ def _state_dir() -> Path:
     测试隔离时改到隔离文件旁边的 state/：库隔离了但状态仍写进工作区
     .evolution/ 的话，跑一轮回归就会留下暂存行与熔断记录，隔离不彻底。
     """
-    iso = os.environ.get(ISOLATE_ENV, "").strip()
-    if iso:
-        d = Path(iso).parent / "state"
+    iso = _isolation_path()
+    if iso is not None:
+        d = iso.parent / "state"
         d.mkdir(parents=True, exist_ok=True)
         return d
     return _evolution_dir()
@@ -978,6 +1259,19 @@ def health_state() -> Dict[str, Any]:
     h["spool_pending"] = spool_count()
     h["spool_dead"] = _count_lines(_dead_file())
     h["failover_enabled"] = bool(_fo_get("enabled", True))
+    # 判活只认 current_state：last_error 是历史记录，不代表「现在处于故障」。
+    # 恢复判定用时间戳先后，不依赖 last_error_resolved_at —— 后者只在「新建连接成功」
+    # 时才会写，连接池命中时根本不走那条路径（2026-11-14 实测：库早就恢复了，doctor
+    # 仍显示「当前仍失败」，因为池里那条连接一直活着、从未触发 _health_record_success）。
+    _ok_at = str(h.get("last_ok_at") or "")
+    _err_at = str(h.get("last_error_at") or "")
+    _recovered = bool(_ok_at and _err_at and _ok_at > _err_at)
+    h["last_error_recovered"] = bool(h.get("last_error")) and _recovered
+    h["current_state"] = (
+        "breaker_open" if h["breaker_open"]
+        else ("degraded" if int(h.get("consecutive_failures") or 0) > 0 else "ok")
+    )
+    h["last_error_is_current"] = bool(h.get("last_error")) and not _recovered
     return h
 
 
@@ -986,6 +1280,10 @@ def _health_record_success() -> None:
     h["consecutive_failures"] = 0
     h["breaker_open_until"] = 0
     h["last_ok_at"] = datetime.now().isoformat(timespec="seconds")
+    # last_error 记的是「历史最后一次错误」，成功一次就该标出它已经翻篇——否则库
+    # 早就恢复了、last_error 还停在几天前，单看这一项会误判成「现在连不上」。
+    if h.get("last_error"):
+        h["last_error_resolved_at"] = h["last_ok_at"]
     _save_health(h)
 
 
@@ -1371,10 +1669,16 @@ def print_db_doctor() -> None:
 
     h = health_state()
     print("-" * 70)
+    print(f"  当前状态           : {h['current_state']}")
     print(f"  熔断器             : {'【打开】剩余 ' + str(h['breaker_remaining_seconds']) + 's' if h['breaker_open'] else '正常（闭合）'}")
     print(f"  连续失败次数       : {h.get('consecutive_failures', 0)}")
     print(f"  上次成功           : {h.get('last_ok_at', '—')}")
-    print(f"  上次失败           : {h.get('last_error_at', '—')}  {h.get('last_error', '')[:90]}")
+    _lerr = h.get("last_error") or ""
+    if _lerr:
+        _tag = "（当前仍失败）" if h.get("last_error_is_current") else "（历史，之后已成功恢复）"
+        print(f"  上次失败           : {h.get('last_error_at', '—')}{_tag}  {_lerr[:90]}")
+    else:
+        print(f"  上次失败           : —")
     print(f"  上次补传           : {h.get('last_replay_at_human', '—')}  {h.get('last_replay_result', '')}")
     print(f"  暂存待补传         : {h['spool_pending']} 条   （{_spool_file()}）")
     print(f"  暂存已放弃         : {h['spool_dead']} 条   （{_dead_file()}）")

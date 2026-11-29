@@ -213,7 +213,53 @@ MEMBERS = [
      r"|画一?个(架构|流程|时序|系统)|图解|数据可视化",
      "design"),
 
-    # 5. 实施构建 (TDD / YAGNI / CLI / Jupyter)
+    # 5. 实施构建 (100x 原型流水线 / TDD / YAGNI / CLI / Jupyter)
+    #
+    # 100x 与 ponytail 是**分工，不是对立**（两者正则都会命中"写个功能"这类请求）：
+    #   100x 决定"这个阶段该做到多完整"——它的立场是 over-build 然后让删减变便宜，
+    #        并要求证据（截图、属性账本、第二模型评审）才能宣布完成；
+    #   ponytail 决定"实现内部要不要留冗余"——能标准库就不加依赖、能一行不写五十行。
+    # 同时命中时的执行顺序：先按 100x 的阶段推进，实现细节服从 ponytail。
+    # 若用户的简报里有 `no verification` 或明确说"就要最简"，则 100x 退化为
+    # 只提供 finish 的证据要求，不启用属性账本。
+    ("100x", "把一句话做成经形式验证、截图取证、第二模型评审的原型流水线 (8 阶段 + finish 硬门禁)",
+     "implement", "match",
+     r"100x|原型|prototype|形式验证|formal.?verif|属性账本|不变量|invariant"
+     r"|第二模型|另一个模型(评审|看)|second.?model|judge.?it|ready to ship|能上线吗|可以发布吗"
+     r"|几乎能用|almost works|最后一公里|last 10%|差点意思|证据账本|截图证据",
+     "implement"),
+
+    ("100x-solo", "单模型全流程：禁止任何子代理与第二模型，以成文自我挑战代替评审",
+     "implement", "match",
+     r"100x-solo|\bsolo\b|do it all yourself|never delegate|不要子代理|别开子(代理|任务)"
+     r"|全都你自己做|自己做全部|禁止委派|不许委派|no subagents",
+     "implement"),
+
+    # 「计划下来以后怎么落地」这一组，与 nm-skills 的分工要分清：
+    #   nm-skills 管「谁有权做这个任务」（排他锁 / 认领台账），
+    #   这组管「拿到的活怎么切、自己按顺序做还是分给子代理并行做」。
+    # 三者互斥优于叠加：单人顺序执行选 executing-plans；多任务且互不依赖选
+    # dispatching-parallel-agents；需要子代理承接独立子任务选 subagent-driven-development。
+    ("executing-plans", "由本会话自己按计划顺序实施（人选了内联执行，或没有子代理工具）",
+     "implement", "match",
+     r"executing.?plans|按计划.{0,12}(做|执行|实施|实现)|自己执行计划|内联执行|inline execution"
+     r"|implement.{0,6}the plan|照着计划做|一步步(实现|做|执行)|逐步(实现|做)"
+     r"|(自己|本人).{0,8}(按顺序|顺序|逐步|一步步).{0,6}(做|实现|执行)"
+     r"|不开子代理|不用子代理|没有子代理工具|无子代理",
+     "implement"),
+
+    ("dispatching-parallel-agents", "把 2 个以上互不依赖、无共享状态的任务并行分派给多个代理",
+     "implement", "match",
+     r"parallel.?agents?|dispatch.{0,8}agents?|并行.{0,6}(任务|代理|agent)"
+     r"|同时(开|跑).{0,4}(几|多)个|多任务并行|并发执行多个|互不依赖的任务",
+     "implement"),
+
+    ("subagent-driven-development", "用子代理承接实现计划里的独立任务并逐项验收",
+     "implement", "match",
+     r"subagent.?driven|子代理驱动|用子代理.{0,6}(开发|实现|做)|子代理.{0,6}验收"
+     r"|交给子代理.{0,4}(做|实现)",
+     "implement"),
+
     ("test-driven-development", "TDD 红绿重构铁律：先写失败测试用例，再写业务实现",
      "coding", "match",
      r"\btdd\b|test.?driven|红绿|测试驱动|先写测试|单元测试优先|red.?green",
@@ -242,6 +288,17 @@ MEMBERS = [
      "implement"),
 
     # 6. 质量、排错与安全
+    #
+    # 100x-judge 与 code-review 的分界：code-review 审"这次 diff 本身"
+    # （逻辑/安全/复杂度），100x-judge 让**第二个模型**去跑、去看成品，
+    # 只问一句"is this ready to ship, be brutal"，并把发现逐条 triage。
+    # 二者可叠加：先 code-review 自查，再 100x-judge 换人复评。
+    ("100x-judge", "让第二个模型评审已建成的成果：评审轮 + 逐条 triage + 复评，不新建",
+     "verify", "match",
+     r"100x-judge|judge.?it|is this ready to ship|ready to ship|第二模型|另一个模型(评审|看)"
+     r"|换个模型(看|评)|评审轮|review.?round|能上线吗|能不能发",
+     "verify"),
+
     ("systematic-debugging", "4步系统性根因诊断环：复现->溯源->微创修复->防退化",
      "verify", "match",
      r"debug|troubleshoot|bug|trace|diagnose|error|exception|fail|crash"
@@ -557,10 +614,23 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
     except Exception:
         pass
 
+    # tier 反映「任务复杂度判定」，pipeline 反映「本次实际派发的成员」——两者允许不等，
+    # 但必须说清楚。2026-11-14 实测：一句「补 README 段落」被判 FULL_SDLC，而 pipeline
+    # 只有 using-superpowers(pre-flight) + nm-skills(coordination) 两步，因为 MEMBERS 里
+    # 没有任何文档类成员；tier_reason 却写着「拉起标准 SDLC 生命周期流水线」，调用方会
+    # 误以为已进入实现阶段。
+    pipeline_complete = bool(non_base)
+    if not pipeline_complete:
+        tier_reason = (
+            f"{tier_reason.rstrip('。；')}；但本次未命中任何实现类成员，"
+            "pipeline 仅含流程基座与协同门禁，请按 pipeline 实际内容执行"
+        )
+
     plan_result = {
         "query": q,
         "task_tier": "FULL_SDLC",
         "tier_reason": tier_reason,
+        "pipeline_complete": pipeline_complete,
         "token_saving_mode": False,
         "coordination": {
             "engine": "nm-skills v2.5 Flagship (牛马原子排他防撞引擎)",
