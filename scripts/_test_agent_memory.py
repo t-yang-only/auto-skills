@@ -834,6 +834,52 @@ def main() -> int:
           "目标历史归档" not in (tgt_ph / "MEMORY-archive.md").read_text(encoding="utf-8"), None)
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
+    # ㉕ 源侧归档只有表头（mtime 更新）：不得覆写私有层历史归档
+    mem_a2 = tmp / "mem-arc-src-header"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem_a2)
+    mem_a2.mkdir(parents=True, exist_ok=True)
+    (mem_a2 / "projects").mkdir(exist_ok=True)
+    (mem_a2 / "config.yaml").write_text("sync:\n  enabled: true\n", encoding="utf-8")
+    (mem_a2 / "MEMORY-archive.md").write_text(
+        am.ARCHIVE_HEADER + "\n[id:99990002] [2026-01-01] 私有层历史丙\n", encoding="utf-8")
+    _old_a2 = time.time() - 3600
+    os.utime(mem_a2 / "MEMORY-archive.md", (_old_a2, _old_a2))
+    src_a2 = tmp / "dsh-arc-header-only"
+    src_a2.mkdir(parents=True, exist_ok=True)
+    (src_a2 / "MEMORY-archive.md").write_text(am.ARCHIVE_HEADER, encoding="utf-8")
+    st_a2 = am.import_from(src_a2, journal=False)
+    check("源侧归档只有表头时不覆写私有层历史",
+          "私有层历史丙" in (mem_a2 / "MEMORY-archive.md").read_text(encoding="utf-8")
+          and st_a2.get("skipped", 0) >= 1, st_a2)
+    am.import_from(src_a2, force=True, journal=False)
+    check("--force 仍可显式覆盖私有归档",
+          "私有层历史丙" not in (mem_a2 / "MEMORY-archive.md").read_text(encoding="utf-8"), None)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+
+    # ㉖ export 读源失败：不得抹空目标（严格读 + 逐文件 failed）
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(tmp / "mem-exp-fail")
+    am.ensure_layout()
+    (tmp / "mem-exp-fail" / "MEMORY.md").write_text("[id:7777] 源有效\n", encoding="utf-8")
+    dst_ef = tmp / "dst-exp-fail"
+    dst_ef.mkdir(parents=True, exist_ok=True)
+    (dst_ef / "MEMORY.md").write_text("目标有效内容\n", encoding="utf-8")
+    _orig_rt5 = Path.read_text
+
+    def _boom_rt5(self, *a, **k):
+        if self.parent.name == "mem-exp-fail" and self.name == "MEMORY.md":
+            raise PermissionError(13, "simulated")
+        return _orig_rt5(self, *a, **k)
+
+    Path.read_text = _boom_rt5
+    try:
+        st_ef = am.export_to(dst_ef, force=True)
+    finally:
+        Path.read_text = _orig_rt5
+    check("export 读源失败：计 failed 且目标未被抹空",
+          st_ef.get("failed", 0) >= 1
+          and (dst_ef / "MEMORY.md").read_text(encoding="utf-8").strip() == "目标有效内容", st_ef)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()

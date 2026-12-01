@@ -900,7 +900,11 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             # 判据看**剔除归档/墓碑之后**是否还有内容：源侧只剩已归档条目时，
             # 剔除后为空——此时若私有层还有其它有效条目，整份写空会灭掉那些记忆
             # （独立复查实测触发过，第 ⑧ 项测试当时也跟着假绿）。
-            if not src_text.strip():
+            # 源侧归档轨「只有表头」同样算空来源：另一台机器/重置后 init 出来的
+            # 表头文件 mtime 更新，会把私有层已有历史归档整份覆写掉（第 17 轮实测）。
+            src_empty = ((not src_text.strip())
+                         or (bool(rel.endswith("-archive.md")) and not split_entries(src_text)))
+            if src_empty:
                 try:
                     kept_target, _ = drop_archived(target_text, rel)
                 except OSError as exc:
@@ -980,7 +984,15 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(memory_dir()):
         out = dst / rel
-        src_text = _read(f)
+        try:
+            src_text = _read_strict(f)
+            out_text = _read_strict(out) if out.exists() else ""
+        except OSError as exc:
+            # 严格读：读失败绝不能当成空内容继续写（--force 下会把目标抹成 0 字节
+            # 还报 copied 成功——第 17 轮实测到）。
+            stats["failed"] += 1
+            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}")
+            continue
         if out.exists() and not force:
             # 空来源不得抹掉目标侧内容（与 import 同一条守卫：防止一次 0 字节的
             # 私有层文件把 agent 自己正在用的记忆清空）。确需清空用 --force。
@@ -988,11 +1000,17 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
             # 的历史归档整份覆写掉。
             src_empty = ((not src_text.strip())
                          or (bool(rel.endswith("-archive.md")) and not split_entries(src_text)))
-            if src_empty and _read(out).strip():
+            if src_empty and out_text.strip():
                 stats["skipped"] += 1
                 print(f"  [=] {rel}：私有层为空、目标有内容，跳过（防止清空；确需清空请用 --force）")
                 continue
-            if out.stat().st_mtime >= f.stat().st_mtime:
+            try:
+                skip_by_mtime_out = out.stat().st_mtime >= f.stat().st_mtime
+            except OSError as exc:
+                stats["failed"] += 1
+                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
+                continue
+            if skip_by_mtime_out:
                 stats["skipped"] += 1
                 continue
         print(("  [dry] " if dry else "  [>] ") + rel)
