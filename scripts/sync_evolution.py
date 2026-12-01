@@ -372,11 +372,13 @@ def _pull_rebase() -> int:
        失败时保留 stash（数据不丢）；真冲突只清未合并路径并复原它们，被 pop 拒绝时一个字节都不动。两种都需手动 pop 收尾。
     """
     if _rebase_in_progress():
-        # 上一轮留下的半途 rebase：这一轮绝不能叠上来（既不能 pull，也不能 pop）
+        # 上一轮留下的半途 rebase：这一轮绝不能叠上来（既不能 pull，也不能 pop）。
+        # 返回非 0 而不是 0：返回 0 会让 `sync_private_evolution` 以为「可以重推了」，
+        # 在那里再试一次注定失败的 push。
         print("[WARN] 仓库里存在未完成的 rebase（.git/rebase-merge|rebase-apply），"
               "本次跳过 pull；请先 `git rebase --continue` 或 `git rebase --abort`。",
               file=sys.stderr, flush=True)
-        return 0
+        return 1
     memory_on = memory_sync_enabled()
     if memory_on:
         return _pull_and_recover()
@@ -503,6 +505,16 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     暂存、提交并推送到用户的私有 Git 仓库
     """
     ensure_private_git_repo()
+
+    # 仓库停在未完成的 rebase 上时**绝不能**往下走：此刻 HEAD 是游离的，
+    # 下面的 `git add -A` + `git commit` 会把本轮改动提交到游离 HEAD 上——那批提交
+    # 既不在 main 上、也推不上去（`_pull_rebase` 是推送失败后才调用的，那时候
+    # 提交早就造出来了）。宁可本轮不同步，也不制造孤儿提交。
+    if _rebase_in_progress():
+        print("[WARN] .evolution 里有未完成的 rebase（.git/rebase-merge|rebase-apply），"
+              "本轮跳过同步；请先 `git rebase --continue` 或 `git rebase --abort`。",
+              file=sys.stderr, flush=True)
+        return False
 
     # 记忆层是否随私有库走：关着就把它挡在提交面外（本机 info/exclude），
     # 开着就放回来。这一步必须在 git add -A 之前，否则 add 已经把文件收进去了。

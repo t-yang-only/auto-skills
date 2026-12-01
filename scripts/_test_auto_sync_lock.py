@@ -500,6 +500,29 @@ def main():
                 plan17 = se._plan_cleanup(["memory/A.md", "memory/B.md"], ["memory/A.md"])
                 ck("双向对照：清单已知时按「在不在 HEAD 里」分流",
                    plan17 == (["memory/A.md"], ["memory/B.md"]), plan17)
+
+                print("\n[T18] 仓库停在半途 rebase 上时：不拉、不提交、不造游离 HEAD 提交")
+                # rebase 半途的 HEAD 是游离的：此时 `git add -A` + `git commit` 会把
+                # 本轮改动提交到一个既不在 main、也推不上去的提交上；而 `_pull_rebase`
+                # 要等推送失败后才被调用，那时提交早已造出来了。所以守卫必须在
+                # `sync_private_evolution` 的最前面。
+                _git(["pull", "--rebase", "origin", "main"], evo)  # 故意造出半途 rebase
+                ck("前置：确实造出了半途 rebase（否则本条是空跑）",
+                   se._rebase_in_progress(), None)
+                head18a = _git(["rev-parse", "HEAD"], evo).stdout.strip()
+                n18a = _git(["rev-list", "--count", "HEAD"], evo).stdout.strip()
+                rc18 = se._pull_rebase()
+                synced18 = se.sync_private_evolution()
+                head18b = _git(["rev-parse", "HEAD"], evo).stdout.strip()
+                n18b = _git(["rev-list", "--count", "HEAD"], evo).stdout.strip()
+                ck("_pull_rebase 返回非 0（不假装成功去重推）", rc18 != 0, rc18)
+                ck("sync_private_evolution 直接放弃（返回 False）", synced18 is False, synced18)
+                ck("没有产生新提交、HEAD 未变",
+                   head18a == head18b and n18a == n18b,
+                   f"{head18a[:8]}->{head18b[:8]} n={n18a}->{n18b}")
+                ck("没动用户那条半途 rebase（仍在，等他自己处理）",
+                   se._rebase_in_progress(), None)
+                _git(["rebase", "--abort"], evo)
                 if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
                     _git(["stash", "drop", "-q"], evo)
                 _git(["checkout", "--", "memory"], evo)
