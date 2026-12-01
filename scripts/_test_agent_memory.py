@@ -641,6 +641,19 @@ def main() -> int:
     check("delete daily 命中真实行仍被拒绝且文件未变",
           am.delete_entry("daily", daily_line3).get("ok") is False
           and p_daily3.read_text(encoding="utf-8") == daily_before3, None)
+    # 整份文件正文也必须被拒：daily 不按 § 分条，交给 _match_entries 会命中整块
+    _res_daily_block = am.delete_entry("daily", p_daily3.read_text(encoding="utf-8").strip())
+    check("delete daily 以整份文件正文调用仍被拒绝（守卫必须真的在）",
+          _res_daily_block.get("ok") is False
+          and "不支持" in str(_res_daily_block.get("reason", ""))
+          and p_daily3.read_text(encoding="utf-8") == daily_before3, _res_daily_block)
+    # archive-user 同样要有真条目才证明守卫有效
+    am.append_entry(mem / "USER.md", "用户归档探针U2")
+    e_u2 = [e for e in am.read_entries("user") if "用户归档探针U2" in e][0]
+    check("前置：USER 归档成功", am.archive_entry("user", am.entry_id(e_u2)).get("ok") is True, None)
+    au2 = am.read_entries("archive-user")
+    check("delete archive-user 命中真实条目仍被拒绝",
+          bool(au2) and am.delete_entry("archive-user", am.entry_id(au2[0])).get("ok") is False, au2[:1])
     agents3 = mem / "AGENTS.md"
     agents3.write_text("规则行X\n", encoding="utf-8")
     check("delete agents 命中真实行仍被拒绝",
@@ -714,6 +727,29 @@ def main() -> int:
         st_z3 = am.import_from(src_z3, journal=False)
     finally:
         Path.read_text = _orig_rt3
+    # 归档轨在 import 侧读失败：跳过该文件、failed>=1、已归档条目不复活
+    am.append_entry(mem5, "归档轨读失败探针Y")
+    e_y3 = [e for e in am.read_entries("memory") if "归档轨读失败探针Y" in e][0]
+    check("前置：Y 归档成功", am.archive_entry("memory", am.entry_id(e_y3)).get("ok") is True, None)
+    src_y3 = tmp / "dsh-arc-readfail"
+    src_y3.mkdir(parents=True, exist_ok=True)
+    (src_y3 / "MEMORY.md").write_text(e_y3 + "\n§\n", encoding="utf-8")
+    _orig_rt4 = Path.read_text
+
+    def _boom_rt4(self, *a, **k):
+        if self.name == "MEMORY-archive.md":
+            raise PermissionError(13, "simulated")
+        return _orig_rt4(self, *a, **k)
+
+    Path.read_text = _boom_rt4
+    try:
+        st_y3 = am.import_from(src_y3, journal=False)
+    finally:
+        Path.read_text = _orig_rt4
+    check("import 遇归档轨读失败：跳过该文件、failed>=1、已归档条目不复活",
+          st_y3.get("failed", 0) >= 1
+          and not any("归档轨读失败探针Y" in e for e in am.read_entries("memory")), st_y3)
+
     check("墓碑读失败时逐文件跳过、不复活、不抛栈",
           st_z3.get("failed", 0) >= 1
           and not any("墓碑失败探针Z" in e for e in am.read_entries("memory")), st_z3)
@@ -740,7 +776,15 @@ def main() -> int:
         except Exception:
             pass
     else:
-        check("junction 预置越界（跳过：本机无法创建 junction）", True, None)
+        _outside_file3 = outside3 / "KEY.md"
+        if os.name != "nt" and not made3:
+            try:
+                os.symlink(str(outside3), str(junc3), target_is_directory=True)
+                made3 = True
+            except Exception:
+                made3 = False
+        check("无法创建 junction/symlink 时，_inside_memory 仍判外部路径为层外",
+              am._inside_memory(_outside_file3) is False, str(_outside_file3))
 
     # ㉒ bind --id 拒绝尾随换行等非法名
     check("bind --id 拒绝尾随换行", am.main(["bind", str(proj_dir), "--id", "abc\n"]) == 2, None)

@@ -154,7 +154,8 @@ def _inside_memory(path: Path) -> bool:
     try:
         path.resolve().relative_to(memory_dir().resolve())
         return True
-    except ValueError:
+    except (ValueError, OSError):
+        # ValueError=越界；OSError=解析失败（自环/权限），两者都按「不在层内」处理。
         return False
 TOMBSTONE_FILE = "tombstones.jsonl"
 
