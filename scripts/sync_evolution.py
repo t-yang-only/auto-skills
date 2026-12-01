@@ -141,7 +141,7 @@ def ensure_private_git_repo() -> bool:
                 "*.py[cod]\n"
                 "*.tmp\n",
                 encoding="utf-8")
-        run_git_cmd(["add", "-A"], EVOLUTION_DIR)
+        _stage_all(memory_sync_enabled())
         run_git_cmd(["commit", "-m", "chore: initialize user private evolution repository"], EVOLUTION_DIR)
         print("[OK] 独立私有 Git 仓库初始化完成！")
     return True
@@ -230,6 +230,29 @@ def pull_private_evolution() -> bool:
 
 
 MEMORY_EXCLUDE_MARK = "# auto-skills: memory/ 跨端同步关闭时的本机排除（由 sync_evolution.py 维护）"
+# 关闭同步时真正起作用的闸门是**pathspec**，不是 info/exclude：
+# info/exclude 只挡「未跟踪」文件，而 memory/ 一旦入库（用户开过同步就是已跟踪），
+# 关开关也拦不住 `git add -A` 继续把改动提交上去——这个漏洞被独立复查抓到过。
+# 同一个 pathspec 必须同时用在 add 与 status 上：只挡 add 不挡 status，工作区会
+# 永远显示「有改动」，has_changes 恒真，did_work 判空再度失效、噪音提交回来。
+MEMORY_EXCLUDE_PATHSPEC = ":(exclude)memory"
+
+
+def _stage_all(memory_sync_on: bool) -> None:
+    """`git add -A`；关闭记忆同步时用 pathspec 把 memory/ 排出暂存面（对已跟踪文件同样有效）。"""
+    args = ["add", "-A"]
+    if not memory_sync_on:
+        args += ["--", ".", MEMORY_EXCLUDE_PATHSPEC]
+    run_git_cmd(args, EVOLUTION_DIR)
+
+
+def _status_porcelain(memory_sync_on: bool, short: bool = False):
+    """与 _stage_all 对称的 status：关闭记忆同步时不把 memory/ 的改动算作「有待提交」。"""
+    args = ["status", "-s" if short else "--porcelain"]
+    if not memory_sync_on:
+        args += ["--", ".", MEMORY_EXCLUDE_PATHSPEC]
+    return run_git_cmd(args, EVOLUTION_DIR)
+
 
 
 def memory_sync_enabled() -> bool:
@@ -251,6 +274,11 @@ def apply_memory_sync_policy() -> bool:
     用 `.git/info/exclude` 而不是 `.gitignore`：后者是被同步的文件，一旦把
     memory/ 写进去，任何一台机器上打开开关都会被它挡住，且改动本身也会进 diff。
     info/exclude 只对本机这份 clone 生效，正好对应「本机先不同步」。
+
+    ⚠️ info/exclude **只管未跟踪文件**：memory/ 一旦入库（用户开过同步就是已跟踪），
+    关开关也拦不住 `git add -A` 把改动提交上去。所以真正生效的闸门是同名的
+    `MEMORY_EXCLUDE_PATHSPEC`（`_stage_all` / `_status_porcelain` 里用它排除
+    memory/）；这里写 info/exclude 只是让新机器上「还没入库」的那个阶段也干净。
     """
     enabled = memory_sync_enabled()
     git_dir = EVOLUTION_DIR / ".git"
@@ -308,13 +336,13 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         print("[*] 记忆层跨端同步：已关闭（.evolution/memory/ 仅在本机，不提交不推送）")
 
     print(f"[*] 正在为用户私有进化空间 (.evolution) 执行自动同步与暂存...")
-    run_git_cmd(["add", "-A"], EVOLUTION_DIR)
+    _stage_all(memory_sync_on)
     # 暂存完成时刻：推送成功后回填项目登记回执时以它为截止上界，
     # 免得把「git add 之后才写进来的事件」也标成已推送（那会让云端事实看起来更完整）。
     staged_at = datetime.now().astimezone().isoformat(timespec="seconds")
 
     # 检查是否有改动
-    code, status_out, _ = run_git_cmd(["status", "-s"], EVOLUTION_DIR)
+    code, status_out, _ = _status_porcelain(memory_sync_on, short=True)
     staged = [l for l in status_out.splitlines() if l.strip()]
     has_changes = bool(staged)
 
@@ -473,7 +501,10 @@ def _flush_receipts_commit(base_commit: str = "") -> bool:
     留给下一轮正常同步带走 —— 绝不顺手把这轮之外的别人数据一起提交。
     """
     try:
-        code, out, _ = run_git_cmd(["status", "--porcelain"], EVOLUTION_DIR)
+        # 关着记忆同步时，memory/ 的脏改动不算「非回执改动」，也不进这次补轮：
+        # 否则一个改了记忆文件的用户会永远等不到回执上云（补轮每轮都整轮放弃）。
+        memory_on = memory_sync_enabled()
+        code, out, _ = _status_porcelain(memory_on)
         if code != 0:
             return False
         paths = []
@@ -499,7 +530,9 @@ def _flush_receipts_commit(base_commit: str = "") -> bool:
         if bad:
             print(f"[*] 回执补轮跳过：还有 {len(bad)} 个非回执改动（{bad[0]} 等），留待下一轮")
             return False
-        run_git_cmd(["add", "-A"], EVOLUTION_DIR)
+        # 只暂存回执两个前缀：显式 pathspec 而不是 add -A —— 万一 status 与 add 之间
+        # 又落进了别的路径（并发写记忆/事件），也不会被顺手带上云端。
+        run_git_cmd(["add", "-A", "--", "journal", "registry"], EVOLUTION_DIR)
         code, _c, err = run_git_cmd(
             ["commit", "-m", "chore: push receipts for %s" % (base_commit or "HEAD")],
             EVOLUTION_DIR)

@@ -183,6 +183,45 @@ def main():
             st2 = _git(["status", "--porcelain"], evo).stdout.strip()
             ck("已跟踪回执文件的修改也能被补轮带走", r_tracked is True, r_tracked)
             ck("补轮后仍干净", st2 == "", st2)
+
+        print("\n[T9] 记忆同步关闭：已跟踪的 memory/ 改动既不进暂存、也不进 status")
+        # 这一条是被独立复查抓出来的真漏洞：info/exclude 只挡**未跟踪**文件，
+        # memory/ 一旦入库（用户开过同步就是已跟踪），关开关也拦不住 `git add -A`
+        # 继续把改动提交上去。修法是同名的 pathspec（:(exclude)memory）同时作用于
+        # add 与 status；这里逐个断言，并给出「开着就该暂存」的反向对照，
+        # 否则判据会退化成「什么都不做也能过」。
+        if git_ok:
+            (evo / "memory").mkdir(exist_ok=True)
+            (evo / "memory" / "MEMORY.md").write_text("seed\n", encoding="utf-8")
+            _git(["add", "-A"], evo)
+            _git(["commit", "-m", "track memory"], evo)
+            _git(["push", "origin", "main"], evo)
+            (evo / "memory" / "MEMORY.md").write_text("seed\nnew\n", encoding="utf-8")
+
+            orig_enabled = se.memory_sync_enabled
+            se.memory_sync_enabled = lambda: False
+            try:
+                se._stage_all(False)
+                staged = _git(["diff", "--cached", "--name-only"], evo).stdout.strip()
+                ck("关闭态：memory/ 的改动没被暂存", "memory/" not in staged, staged or "(空)")
+                _c, out_off, _e = se._status_porcelain(False, short=True)
+                ck("关闭态：status 里也看不到 memory/（否则 has_changes 恒真）",
+                   "memory/" not in (out_off or ""), out_off or "(空)")
+                # 反向对照：同一个仓库、同一处改动，开着就必须进暂存
+                se._stage_all(True)
+                staged_on = _git(["diff", "--cached", "--name-only"], evo).stdout.strip()
+                ck("开启态：同一处改动进暂存（判据不恒绿）", "memory/MEMORY.md" in staged_on, staged_on)
+                # 回执补轮不该被「关着开关时脏着的记忆」整轮挡住
+                _git(["reset", "--quiet"], evo)
+                (evo / "journal" / "ops-off.jsonl").write_text("receipt\n", encoding="utf-8")
+                r_off = se._flush_receipts_commit("seed0")
+                st_off = _git(["status", "--porcelain"], evo).stdout.strip()
+                ck("关闭态：脏着的记忆不挡住回执补轮", r_off is True, r_off)
+                ck("补轮只带走回执，记忆仍留在工作区", "memory/MEMORY.md" in st_off
+                   and "journal/ops-off.jsonl" not in st_off, st_off.replace("\n", " | "))
+            finally:
+                se.memory_sync_enabled = orig_enabled
+                (evo / "memory" / "MEMORY.md").write_text("seed\n", encoding="utf-8")
     finally:
         se.EVOLUTION_DIR = orig_evo
         if not keep:
