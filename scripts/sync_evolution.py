@@ -260,6 +260,22 @@ def _stash_ref() -> str:
     return (out or "").strip() if code == 0 else ""
 
 
+def _unmerged_paths(path: str) -> List[str]:
+    """`path` 下尚未合并（UU/AA/DD…）的路径；没有就返回空列表。
+
+    用来区分两种 pop 失败，它们的处置**相反**：
+      · 真起了合并冲突 → 索引里有未合并条目，必须清掉（否则后续 add/commit 带毒）；
+      · 工作区有「未入 stash 的新改动会被覆盖」→ 索引干净，那些新改动不在 stash 里，
+        一旦 checkout 就永久消失，所以只能什么都不动。
+    只看「pop 返回非 0」分不开这两者，会把第二种当成第一种处理。
+    """
+    code, out, _ = run_git_cmd(
+        ["diff", "--name-only", "--diff-filter=U", "--", path], EVOLUTION_DIR)
+    if code != 0:
+        return []
+    return [line.strip() for line in (out or "").splitlines() if line.strip()]
+
+
 def _pull_rebase() -> int:
     """`git pull --rebase`；关闭记忆同步时先把 memory/ 的脏改动临时收进 stash 再放回。
 
@@ -277,7 +293,7 @@ def _pull_rebase() -> int:
        什么都不建，此时 pop 会把**更早那条** stash 误弹出来。判据是 pop 前后 refs/stash
        是否真的换了。
     ② **pop 冲突不能把索引留在 UU 态**——未合并条目会让后续 add/commit 带毒、同步反复失败。
-       失败时保留 stash（数据不丢）、把工作区复原，并明确告知要手动 pop 处理冲突。
+       失败时保留 stash（数据不丢）；真冲突只清未合并路径并复原它们，被 pop 拒绝时一个字节都不动。两种都需手动 pop 收尾。
     """
     memory_on = memory_sync_enabled()
     if memory_on:
@@ -301,14 +317,26 @@ def _pull_rebase() -> int:
     finally:
         pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
         if pop_code != 0:
-            # 先清索引冲突态，再复原工作区：改动已完整留在 stash 里，不丢数据
-            run_git_cmd(["reset", "-q"], EVOLUTION_DIR)
-            run_git_cmd(["checkout", "--", "memory"], EVOLUTION_DIR)
             left = _stash_ref()
-            print("[WARN] memory/ 脏改动与刚拉下来的内容冲突：已存入 stash"
-                  f"（{'仍在' if left else '已丢失？'}）并复原工作区；"
-                  f"请手动 `git stash pop` 处理冲突。详情: {(pop_err or '')[:160]}",
-                  file=sys.stderr, flush=True)
+            conflicted = _unmerged_paths("memory")
+            if conflicted:
+                # 真冲突：只清**这几个路径**的未合并态并复原它们，改动仍完整留在 stash。
+                # 不写 `git reset -q`（不带路径是整仓复位）：pull 半途停在 memory/
+                # 以外时会连那边的索引一起清掉，还会留下 .git/rebase-merge 半成品态。
+                run_git_cmd(["reset", "-q", "--"] + conflicted, EVOLUTION_DIR)
+                run_git_cmd(["checkout", "--"] + conflicted, EVOLUTION_DIR)
+                print("[WARN] memory/ 脏改动与刚拉下来的内容冲突：已存入 stash"
+                      f"（{'仍在' if left else '已丢失？'}）并复原工作区；"
+                      f"请手动 `git stash pop` 处理冲突。详情: {(pop_err or '')[:160]}",
+                      file=sys.stderr, flush=True)
+            else:
+                # 不是冲突，而是「本地有未入 stash 的新改动会被覆盖」——pop 直接拒绝，
+                # 索引是干净的。那些新改动（并发进程刚写的记忆）不在 stash 里，
+                # 一旦按冲突去 checkout 就永久消失。此处一个字节都不动。
+                print("[WARN] memory/ 有未入 stash 的新改动，pop 被拒；"
+                      f"工作区与 stash 均未改动（{'stash 仍在' if left else '无 stash'}），"
+                      f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
+                      file=sys.stderr, flush=True)
 
 
 

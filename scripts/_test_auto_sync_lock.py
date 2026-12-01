@@ -283,19 +283,83 @@ def main():
                 ck("本地改动保留在 stash 里（没丢）", bool(stash_after), stash_after[:8])
 
                 print("\n[T12] 没有可 stash 的改动时，不许误弹更早那条 stash")
+                # 本条上一版被判「假绿」：它直接跑在 T11 的**冲突** stash 之上，
+                # 而误弹那条时 pop 照样失败、stash 不会被 drop，于是「条数不变」
+                # 恒成立——把防撤掉也测不出来。修法是先清掉 T11 的残留，另预埋一条
+                # **能正常 pop 掉**的 stash：防线一旦失效，它会真的被弹出来并消失
+                #（条数 1→0、文件回到工作区），判据才抓得住。
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
+                (evo / "memory" / "seed-stash.md").write_text("seeded\n", encoding="utf-8")
+                _git(["add", "--", "memory/seed-stash.md"], evo)
+                _git(["stash", "push", "-q", "-m", "pre-existing-stash", "--", "memory"], evo)
+                seed_ref = _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                                evo).stdout.strip()
+                ck("预埋 stash 已建立（T12 才有对象可测）", bool(seed_ref), seed_ref[:8])
+                ck("预埋后工作区已拿掉该文件（否则「回到工作区」判不出来）",
+                   not (evo / "memory" / "seed-stash.md").exists(), None)
                 before_n = _git(["stash", "list"], evo).stdout.count("\n")
                 (evo / "memory" / "untracked-probe.md").write_text("probe\n", encoding="utf-8")
                 se._pull_rebase()
                 after_n = _git(["stash", "list"], evo).stdout.count("\n")
                 ck("只有未跟踪文件时不动 stash（条数不变）", before_n == after_n,
                    f"{before_n} -> {after_n}")
+                ck("预埋的 stash 没被误弹（改动没回到工作区）",
+                   not (evo / "memory" / "seed-stash.md").exists(), None)
                 ck("未跟踪探针仍在（没被别人 pop 搅乱）",
                    (evo / "memory" / "untracked-probe.md").is_file(), None)
                 (evo / "memory" / "untracked-probe.md").unlink()
+
+                print("\n[T13] pop 因「未入 stash 的新改动」被拒时，不许抹掉新记忆")
+                # 真丢数据的路径（独立复查指出）：stash push 之后、pull 联网窗口内，
+                # 并发进程往 memory/ 写了新东西——它**不在 stash 里**。此时 pop 会报
+                # "local changes ... would be overwritten"，若照「冲突」去
+                # checkout -- memory，这份新记忆就永久消失且没有任何副本。
+                if _git(["status", "--porcelain"], evo).stdout.strip():
+                    _git(["add", "-A"], evo)
+                    _git(["commit", "-m", "pre-T13 baseline"], evo)
+                    _git(["push", "origin", "main"], evo)
+                (other / "memory" / "MEMORY.md").write_text("from-other-13\n", encoding="utf-8")
+                _git(["add", "-A"], other)
+                _git(["commit", "-m", "other edits memory 13"], other)
+                _git(["push", "origin", "main"], other)
+                (evo / "memory" / "MEMORY.md").write_text("from-local-13\n", encoding="utf-8")
+                orig_run = se.run_git_cmd
+                injected = {"done": False}
+
+                def _inject_before_pop(args, cwd):
+                    """在 pop 之前注入一次写入，模拟「pull 窗口内的并发记忆写入」。"""
+                    if args[:2] == ["stash", "pop"] and not injected["done"]:
+                        injected["done"] = True
+                        (evo / "memory" / "MEMORY.md").write_text(
+                            "new-during-pull\n", encoding="utf-8")
+                    return orig_run(args, cwd)
+
+                se.run_git_cmd = _inject_before_pop
+                try:
+                    rc13 = se._pull_rebase()
+                    st13 = _git(["status", "--porcelain"], evo).stdout
+                    body13 = (evo / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+                    stash13 = _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                                   evo).stdout.strip()
+                finally:
+                    se.run_git_cmd = orig_run
+                ck("注入确实发生过（否则本条是空跑）", injected["done"], None)
+                ck("pull 仍算成功（不至于堵死推送）", rc13 == 0, rc13)
+                ck("并发写入的新记忆仍在工作区（没被 checkout 抹掉）",
+                   "new-during-pull" in body13, body13.strip()[:40])
+                ck("没有把索引留在未合并态", "UU" not in st13, st13.replace("\n", " | "))
+                ck("stash 仍在（pop 未成功时本地改动不丢）", bool(stash13), stash13[:8])
+                _git(["checkout", "--", "memory"], evo)
             finally:
                 se.memory_sync_enabled = orig_enabled3
                 if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
                     _git(["stash", "drop", "-q"], evo)
+                for leftover in ("untracked-probe.md", "seed-stash.md"):
+                    _p = evo / "memory" / leftover
+                    if _p.exists():
+                        _p.unlink()
+                _git(["checkout", "--", "memory"], evo)
     finally:
         se.EVOLUTION_DIR = orig_evo
         if not keep:
