@@ -340,10 +340,21 @@ def append_entry(path: Path, text: str, branch: str = "") -> bool:
     """追加一条记忆。非空文件先确保以 § 收尾，再加条目，保持 DSH 的段落约定。"""
     if not str(text).strip():
         return False
-    existing = _read(path)
+    try:
+        existing = _read_strict(path)
+    except OSError as exc:
+        # 读失败不能当成「空文件」继续写：分不清上一条有没有收尾，硬追加会把新条目
+        # 粘到上一条正文尾部（两条合成一条，旧条目再也没法按 id 精确匹配）。
+        print(f"[ERROR] 读取失败，未追加 {path}: {exc}")
+        return False
     chunk = ""
-    if existing.strip() and not existing.rstrip().endswith(SEP):
+    if existing.strip() and not re.search(rf"(^|\n)\s*{re.escape(SEP)}\s*$", existing):
+        # 收尾必须是「独立一行」的 §：`...正文§`（无换行）或 `§正文` 都不算，
+        # 直接追加会粘成 `§[id:…]`，split_entries 的分隔行正则认不出来（第 20 轮自查）。
         chunk += f"\n{SEP}\n"
+    elif existing and not existing.endswith("\n"):
+        # 末行没有换行符（手工编辑常见）：先补一个，否则新条目会粘在上一行尾部。
+        chunk += "\n"
     chunk += make_entry(text, branch) + f"\n{SEP}\n"
     return _append_text(path, chunk)
 
@@ -358,6 +369,9 @@ def append_daily(text: str, when: Optional[datetime] = None,
     when = when or datetime.now()
     path = memory_dir() / "daily" / f"{when.strftime('%Y-%m-%d')}.md"
     if not str(text).strip():
+        return False, path
+    if not _inside_memory(path):
+        print(f"[ERROR] 日志落点不在记忆层内（预置 junction/链接），未写入: {path}")
         return False, path
     prefix = ""
     if not path.exists():
@@ -549,7 +563,14 @@ def _rel_of_path(path: Path) -> str:
 
 def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -> bool:
     """把条目列表写回文件：保留原文件头（或补 default_header），条目间用单独一行 `§` 分隔。"""
-    header = _entry_header(_read(path)) if path.exists() else ""
+    try:
+        existing = _read_strict(path)
+    except OSError as exc:
+        # 读失败不能退化成「空文件头」：那会把文件头（如 `# MEMORY`）写没，
+        # 且调用方拿到的仍是 True——归档/删除都走这里。
+        print(f"[ERROR] 读取失败，未重写 {path}: {exc}")
+        return False
+    header = _entry_header(existing) if existing.strip() else ""
     if not header:
         header = default_header
     body = "\n\n§\n\n".join(entries).strip()
@@ -560,9 +581,9 @@ def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -
 def _archive_target(scope: str, project: Optional[str] = None) -> Optional[Path]:
     """主轨 -> 归档轨的落点；不支持的作用域返回 None。"""
     if scope == "memory":
-        return memory_dir() / "MEMORY-archive.md"
+        return _root_file("MEMORY-archive.md")
     if scope == "user":
-        return memory_dir() / "USER-archive.md"
+        return _root_file("USER-archive.md")
     if scope in ("key", "project"):
         pid, _ = resolve_project(project)
         return _project_file(pid, "KEY-archive.md" if scope == "key" else "MEMORY-archive.md")
@@ -787,21 +808,35 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
     return derive_id(raw), f"派生自 {raw}"
 
 
+def _root_file(name: str) -> Optional[Path]:
+    """记忆层根级文件（含 daily/）→ 路径；落点越界一律 None。
+
+    项目轨走 `_project_file`（单层安全 id + projects/ 之内两道闸），根级此前没有对应闸，
+    于是 `MEMORY.md` / `daily/` 被换成层外链接时，append / archive / delete 会写到记忆层外。
+    """
+    path = memory_dir() / name
+    if not _inside_memory(path):
+        print(f"[ERROR] 落点不在记忆层内（预置 junction/链接），已拒绝: {path}")
+        return None
+    return path
+
+
 def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
     """作用域 -> 文件路径。project/key 需要项目解析。"""
-    root = memory_dir()
+    # 根级文件同样要过落点围栏：项目轨有 `_project_file`，根级此前直接拼路径——
+    # 记忆根被预置成 junction / 符号链接时，append 与归档会写到层外去。
     if scope == "memory":
-        return root / "MEMORY.md"
+        return _root_file("MEMORY.md")
     if scope == "user":
-        return root / "USER.md"
+        return _root_file("USER.md")
     if scope == "agents":
-        return root / "AGENTS.md"
+        return _root_file("AGENTS.md")
     if scope == "archive-memory":
-        return root / "MEMORY-archive.md"
+        return _root_file("MEMORY-archive.md")
     if scope == "archive-user":
-        return root / "USER-archive.md"
+        return _root_file("USER-archive.md")
     if scope == "daily":
-        return root / "daily" / f"{datetime.now().strftime('%Y-%m-%d')}.md"
+        return _root_file(f"daily/{datetime.now().strftime('%Y-%m-%d')}.md")
     if scope in ("project", "key"):
         pid, _ = resolve_project(project)
         # `_project_file` 内含「安全单层 id」与「落点在 projects/ 之内」两道闸：
@@ -813,26 +848,58 @@ def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
 # --------------------------------------------------------------------------- #
 # import / export
 # --------------------------------------------------------------------------- #
+def _is_file_safe(path: Path) -> bool:
+    """`Path.is_file()` 在 EACCES 等「非不存在」错误上是**抛出**而非返回 False。"""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _rel_files(src: Path) -> List[Tuple[Path, str]]:
-    """按白名单枚举 src 下属于「记忆形状」的文件 -> [(绝对路径, 相对路径)]。"""
+    """按白名单枚举 src 下属于「记忆形状」的文件 -> [(绝对路径, 相对路径)]。
+
+    每一步探测都包了 OSError：`Path.is_file()` / `is_dir()` / `iterdir()` 在「目录属性级
+    权限拒绝」（EACCES）时是**抛出**而不是返回 False，不包的话一次快照会整条抛栈，
+    用户只看到 traceback、私有层一个文件都没同步。
+    """
     out: List[Tuple[Path, str]] = []
-    if not src.is_dir():
+    if not _is_dir_safe(src):
         return out
     for name in GLOBAL_FILES:
         f = src / name
-        if f.is_file():
+        if _is_file_safe(f):
             out.append((f, name))
     daily = src / "daily"
-    if daily.is_dir():
-        for f in sorted(daily.glob("*.md")):
-            if f.is_file():
+    if _is_dir_safe(daily):
+        try:
+            daily_files = sorted(daily.glob("*.md"))
+        except OSError as exc:
+            print(f"[WARN] 跳过不可读的 daily 目录 {daily}: {exc}")
+            daily_files = []
+        for f in daily_files:
+            if _is_file_safe(f):
                 out.append((f, f"daily/{f.name}"))
     proj_root = src / "projects"
-    if proj_root.is_dir():
-        for pdir in sorted(p for p in proj_root.iterdir() if p.is_dir()):
+    if _is_dir_safe(proj_root):
+        try:
+            entries = sorted(proj_root.iterdir())
+        except OSError as exc:
+            print(f"[WARN] 跳过不可读的 projects 目录 {proj_root}: {exc}")
+            entries = []
+        for pdir in entries:
+            if not _is_dir_safe(pdir):
+                continue
             for name in PROJECT_FILES:
                 f = pdir / name
-                if f.is_file():
+                if _is_file_safe(f):
                     out.append((f, f"projects/{pdir.name}/{name}"))
     return out
 
@@ -850,7 +917,14 @@ def _backup(path: Path, tag: str) -> None:
     except ValueError:
         rel = Path(path.name)
     dest = memory_dir().parent / "archive" / tag / rel
-    if not _write(dest, _read(path)):
+    try:
+        # 严格读：备份读失败时**不能**写出空留档——那会把上一次的留档覆盖成 0 字节，
+        # 把「有历史可回退」变成「历史也没了」（与 export/import 侧严格读同一口径）。
+        text = _read_strict(path)
+    except OSError as exc:
+        print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}")
+        return
+    if not _write(dest, text):
         print(f"[WARN] 备份失败（继续）: {dest}")
 
 
@@ -1051,12 +1125,12 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
     否则这条路径上没有任何办法覆盖（独立复查指出的不一致）。
     """
     src = Path(source).expanduser() if source else None
-    if src is None or not src.is_file():
+    if src is None or not _is_file_safe(src):
         for cand in (dsh_agents(), codex_agents()):
-            if cand.is_file():
+            if _is_file_safe(cand):
                 src = cand
                 break
-    if src is None or not src.is_file():
+    if src is None or not _is_file_safe(src):
         print(f"[WARN] 未找到 agent 规则文件: {dsh_agents()} / {codex_agents()}")
         return "missing"
     dst = memory_dir() / "AGENTS.md"

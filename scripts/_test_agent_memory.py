@@ -916,6 +916,154 @@ def main() -> int:
           and (mem_ag / "AGENTS.md").read_text(encoding="utf-8").strip() == "# 新规则", None)
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
+    # ------------------------------------------------------------------ #
+    # 第 20 轮自查：根级落点围栏 / 严格读 / 目录探测不抛栈
+    # 每条判据都对准一条「会静默造成损坏或整条失败」的具体路径。
+    # ------------------------------------------------------------------ #
+    mem20 = tmp / "mem20"
+    mem20.mkdir(parents=True, exist_ok=True)
+    outside = tmp / "outside20"
+    outside.mkdir(parents=True, exist_ok=True)
+    _orig_md = am.memory_dir
+    am.memory_dir = lambda: mem20
+    try:
+        # (a) 真实越界：daily 换成指向层外的目录 junction（mklink /J 不需要管理员）
+        made = subprocess.run(["cmd", "/c", "mklink", "/J",
+                               str(mem20 / "daily"), str(outside)],
+                              capture_output=True, text=True)
+        if made.returncode == 0:
+            check("daily 被换成层外 junction 时 scope_file 返回 None",
+                  am.scope_file("daily") is None, None)
+            ok_d, _path_d = am.append_daily("越界试探")
+            leaked = sorted(q.name for q in outside.glob("*.md"))
+            check("append_daily 对层外 junction 拒绝写入且层外零文件",
+                  ok_d is False and leaked == [], (ok_d, leaked))
+        else:
+            check("daily 被换成层外 junction 时 scope_file 返回 None", False,
+                  "mklink 失败: " + (made.stderr or made.stdout).strip())
+
+        # (b) 根级六个作用域 + 归档落点必须统一经 _root_file（用 _inside_memory=False 验接线）
+        _orig_in = am._inside_memory
+        am._inside_memory = lambda _p: False
+        try:
+            nulls = {s: am.scope_file(s) for s in
+                     ("memory", "user", "agents", "archive-memory", "archive-user", "daily")}
+            nulls["archive-target-memory"] = am._archive_target("memory")
+            nulls["archive-target-user"] = am._archive_target("user")
+        finally:
+            am._inside_memory = _orig_in
+        check("根级六作用域 + 归档落点全部经 _root_file 围栏",
+              all(v is None for v in nulls.values()), nulls)
+
+        # (c) _backup 读失败不得把上一次留档覆盖成空
+        (mem20 / "MEMORY.md").write_text("# MEM\n\n[id:aaaaaaaa] [2026-01-01] 旧\n", encoding="utf-8")
+        old_backup = mem20.parent / "archive" / "tag20" / "MEMORY.md"
+        old_backup.parent.mkdir(parents=True, exist_ok=True)
+        old_backup.write_text("OLD-ARCHIVE\n", encoding="utf-8")
+        _orig_rt20 = Path.read_text
+
+        def _boom_bk(self, *a, **k):
+            if self.name == "MEMORY.md" and self.parent == mem20:
+                raise PermissionError(13, "simulated")
+            return _orig_rt20(self, *a, **k)
+
+        Path.read_text = _boom_bk
+        try:
+            am._backup(mem20 / "MEMORY.md", "tag20")
+        finally:
+            Path.read_text = _orig_rt20
+        check("_backup 源不可读时旧留档零字节未变",
+              old_backup.read_text(encoding="utf-8") == "OLD-ARCHIVE\n", None)
+
+        # (d) append_entry：正文尾随 §（无换行）不能被粘成一条
+        f_glue = mem20 / "glue.md"
+        f_glue.write_text("# MEM\n\n[id:bbbbbbbb] [2026-01-01] 旧条目§", encoding="utf-8")
+        am.append_entry(f_glue, "新条目", "")
+        got = f_glue.read_text(encoding="utf-8")
+        check("尾随 §（无换行）追加后仍是两条且不粘条",
+              len(am.split_entries(got)) == 2 and "§[id:" not in got,
+              (len(am.split_entries(got)), got[-70:]))
+
+        # (e) append_entry：末行缺换行的正常正文，追加后得到两条
+        f_nonl = mem20 / "nonl.md"
+        f_nonl.write_text("# MEM\n\n[id:cccccccc] [2026-01-01] 旧条目", encoding="utf-8")
+        am.append_entry(f_nonl, "第二条", "")
+        got2 = f_nonl.read_text(encoding="utf-8")
+        check("末行缺换行时追加仍得到两条（补了分隔行）",
+              len(am.split_entries(got2)) == 2, got2[-90:])
+
+        # (f) append_entry 读失败：返回 False 且文件一字未动
+        f_deny = mem20 / "deny.md"
+        keep = "# MEM\n\n[id:dddddddd] [2026-01-01] 旧条目\n§\n"
+        f_deny.write_text(keep, encoding="utf-8")
+
+        def _boom_rt20b(self, *a, **k):
+            if self == f_deny:
+                raise PermissionError(13, "simulated")
+            return _orig_rt20(self, *a, **k)
+
+        Path.read_text = _boom_rt20b
+        try:
+            r_deny = am.append_entry(f_deny, "不该写进去", "")
+        finally:
+            Path.read_text = _orig_rt20
+        check("append_entry 读失败返回 False 且文件未变",
+              r_deny is False and f_deny.read_text(encoding="utf-8") == keep, (r_deny,))
+
+        # (g) _rewrite_entries 读失败：不得写空文件头
+        f_rw = mem20 / "rw.md"
+        keep_rw = "# MEM\n\n[id:eeeeeeee] [2026-01-01] 保留\n§\n"
+        f_rw.write_text(keep_rw, encoding="utf-8")
+
+        def _boom_rt20c(self, *a, **k):
+            if self == f_rw:
+                raise PermissionError(13, "simulated")
+            return _orig_rt20(self, *a, **k)
+
+        Path.read_text = _boom_rt20c
+        try:
+            r_rw = am._rewrite_entries(f_rw, ["[id:ffffffff] [2026-01-01] 新"], "# MEM")
+        finally:
+            Path.read_text = _orig_rt20
+        check("_rewrite_entries 读失败返回 False 且文件头未被抹掉",
+              r_rw is False and f_rw.read_text(encoding="utf-8") == keep_rw, (r_rw,))
+
+        # (h) _rel_files：projects 的 iterdir 抛 EACCES 时逐项跳过、不整条抛栈
+        src20 = tmp / "src20"
+        (src20 / "projects").mkdir(parents=True, exist_ok=True)
+        (src20 / "MEMORY.md").write_text("# MEM\n", encoding="utf-8")
+        _orig_it = Path.iterdir
+
+        def _boom_it(self):
+            if self == src20 / "projects":
+                raise PermissionError(13, "simulated")
+            return _orig_it(self)
+
+        Path.iterdir = _boom_it
+        try:
+            rels = [r for _q, r in am._rel_files(src20)]
+        finally:
+            Path.iterdir = _orig_it
+        check("_rel_files 遇 iterdir EACCES 逐项跳过、仍收全局文件",
+              rels == ["MEMORY.md"], rels)
+
+        # (i) import_agents_md：来源探测抛 EACCES 时返回 missing 而不是抛栈
+        _orig_isf = Path.is_file
+
+        def _boom_isf(self):
+            raise PermissionError(13, "simulated")
+
+        Path.is_file = _boom_isf
+        try:
+            r_miss = am.import_agents_md(source=tmp / "nope.md")
+            r_rc = am.main(["import-agents"])
+        finally:
+            Path.is_file = _orig_isf
+        check("来源探测 EACCES 时 import-agents 报 missing 且非零退出",
+              r_miss == "missing" and r_rc != 0, (r_miss, r_rc))
+    finally:
+        am.memory_dir = _orig_md
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()
