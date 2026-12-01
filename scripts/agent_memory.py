@@ -146,7 +146,16 @@ def dsh_agents() -> Path:
     return Path(os.path.expanduser(str(read_config().get("agents.dsh_agents") or "~/.dsh/AGENTS.md")))
 
 
-SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}\Z")
+
+
+def _inside_memory(path: Path) -> bool:
+    """落点必须在记忆层内（预置 junction / 符号链接越界一律拒绝）。"""
+    try:
+        path.resolve().relative_to(memory_dir().resolve())
+        return True
+    except ValueError:
+        return False
 TOMBSTONE_FILE = "tombstones.jsonl"
 
 
@@ -463,7 +472,7 @@ def drop_archived(text: str, rel: str) -> Tuple[str, int]:
     if not arc_rel:
         return text, 0
     arc = memory_dir() / arc_rel
-    archived = split_entries(_read(arc)) if arc.exists() else []
+    archived = split_entries(_read_strict(arc)) if arc.exists() else []
     tomb = _tomb_load().get(rel, {})
     tomb_ids = set(tomb.get("ids", set()))
     tomb_texts = set(tomb.get("texts", set()))
@@ -489,10 +498,9 @@ def _tomb_load() -> Dict[str, Dict[str, set]]:
     path = memory_dir() / TOMBSTONE_FILE
     if not path.exists():
         return out
-    try:
-        lines = _read_strict(path).splitlines()
-    except OSError:
-        return out
+    # 读失败必须向上抛：把墓碑读成空 = 已删除的条目会被重新拉回主轨。
+    # 调用方（import_from）按文件兜底，个别文件读失败只跳过该文件。
+    lines = _read_strict(path).splitlines()
     for line in lines:
         line = line.strip()
         if not line:
@@ -500,6 +508,8 @@ def _tomb_load() -> Dict[str, Dict[str, set]]:
         try:
             rec = json.loads(line)
         except Exception:
+            continue
+        if not isinstance(rec, dict):      # 合法 JSON 但不是对象（123 / null / [] / "x"）
             continue
         rel = str(rec.get("rel") or "")
         if not rel:
@@ -866,23 +876,36 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src):
         target = memory_dir() / rel
-        raw_text = _read(f)
-        # 已归档的条目不再从源侧拉回（否则「归档」下一次同步就被撤销）。
-        # 比较与写入都用剔除后的正文；下面「空来源守卫」必须看**原文**，
-        # 否则「整份都被归档」会被误判成「源被清空」而跳过。
-        src_text, _dropped = drop_archived(raw_text, rel)
+        if not _inside_memory(target):
+            stats["failed"] += 1
+            print(f"[ERROR] 跳过 {rel}（落点不在记忆层内，可能是预置的 junction/链接）")
+            continue
+        try:
+            # 严格读：单个文件读失败（占用/权限）只跳过该文件并计入 failed，
+            # 绝不当成「空内容」继续写——那会把已归档/已删除的条目静默复活。
+            raw_text = _read_strict(f)
+            target_text = _read_strict(target) if target.exists() else ""
+            # 已归档/已删除的条目不再从源侧拉回（否则下一次同步就把它们撤回）。
+            src_text, _dropped = drop_archived(raw_text, rel)
+        except OSError as exc:
+            stats["failed"] += 1
+            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}")
+            continue
         stats["archived_dropped"] += _dropped
         if target.exists() and not force:
-            target_text = _read(target)
             # 空来源绝不覆盖有内容的私有层：DSH 侧被重置/清空（升级、重建 memories、
             # 写坏成 0 字节）时，这条快照会把已同步的记忆清空并推送上去，是单向且
             # 会跨端的丢数据。私有层里那份 `archive/` 留档不进版本库，救不回远端。
-            # 确需清空时用 --force（跳过全部「要不要覆盖」判断）。
-            if not raw_text.strip() and target_text.strip():
-                stats["skipped"] += 1
-                print(f"  [=] {rel}：来源为空、私有层有内容，跳过"
-                      f"（防止清空已同步记忆；确需清空请用 --force）")
-                continue
+            # 判据看**剔除归档/墓碑之后**是否还有内容：源侧只剩已归档条目时，
+            # 剔除后为空——此时若私有层还有其它有效条目，整份写空会灭掉那些记忆
+            # （独立复查实测触发过，第 ⑧ 项测试当时也跟着假绿）。
+            if not src_text.strip():
+                kept_target, _ = drop_archived(target_text, rel)
+                if kept_target.strip():
+                    stats["skipped"] += 1
+                    print(f"  [=] {rel}：剔除归档/墓碑后源侧为空、私有层仍有有效条目，跳过"
+                          f"（防止清空已同步记忆；确需清空请用 --force）")
+                    continue
             if target_text == src_text:
                 stats["skipped"] += 1
                 continue

@@ -84,7 +84,7 @@ auto-skills/
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，93 项）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，104 项）
 │   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁、上传锁只由 --auto 子进程持有且环境 token 不得绕过）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
 │   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
@@ -484,8 +484,14 @@ python scripts/agent_memory.py append key --project . --text "..." --branch dev
 python scripts/agent_memory.py archive memory <id或完整正文>          # 移到归档轨
 python scripts/agent_memory.py delete memory <id或完整正文>           # 精确删除
 ```
-条目 `[git <分支>]` 可缺省=全部分支可见；当前分支未知时只注入无标记条目。归档/删除按
-`id` 或**整条正文**精确匹配（子串不算），预算按字符从最新往回取、超了标 `truncated`。
+条目 `[git <分支>]` 可缺省=全部分支可见；`inject` 只有在**不传** `--branch` 时才自动探测，
+显式传 `--branch ""` 表示「按未知分支处理」（只注入无标记条目）。归档/删除按 **8 位 id** /
+**整条原文** / **去前缀后的完整正文** 三种精确匹配（子串不算），预算按字符从最新往回取、超了标
+`truncated`。
+
+归档与删除都是**持久**的：`import` 会剔除已归档（`*-archive.md`）与已删除（`tombstones.jsonl`
+墓碑，随私有库同步）的条目，否则下一次「调用即推送」就把它们从源侧原样拉回来。`daily/` 与
+`AGENTS.md` 不按 `§` 分条，`delete` 直接拒绝——删一条会等于清空整日日志。
 
 本机实测（2026-12-01）：私有库现跟踪 134 个记忆文件 —— 77 篇日记、48 个项目文件
 （`KEY.md` / `MEMORY.md` / `KEY-archive.md`）、全局记忆与用户档案各含归档轨、共享 `AGENTS.md`；

@@ -539,6 +539,83 @@ def main() -> int:
           and any("归档既有条目Q" in e for e in am.read_entries("archive-memory"))
           and any("待归档条目R" in e for e in am.read_entries("memory")), res_ro)
 
+    # ⑩ 源侧只剩「已归档/已删除」条目时，私有层**其它有效条目不得被整份写空**
+    am.append_entry(mem5, "必须保留的甲")
+    am.append_entry(mem5, "必须保留的乙")
+    am.append_entry(mem5, "本条将被删除")
+    e_kill = [e for e in am.read_entries("memory") if "本条将被删除" in e][0]
+    check("前置：删除成功", am.delete_entry("memory", am.entry_id(e_kill)).get("ok") is True, None)
+    src_only_killed = tmp / "dsh-only-killed"
+    src_only_killed.mkdir(parents=True, exist_ok=True)
+    (src_only_killed / "MEMORY.md").write_text(e_kill + "\n§\n", encoding="utf-8")
+    am.import_from(src_only_killed, journal=False)
+    tail_now = am.read_entries("memory")
+    check("源侧只剩已删除条目时，私有层其它条目全部保留",
+          any("必须保留的甲" in e for e in tail_now) and any("必须保留的乙" in e for e in tail_now),
+          [e[:10] for e in tail_now])
+    check("被删除条目不因这次导入复活",
+          not any("本条将被删除" in e for e in tail_now), None)
+
+    # ⑪ archive 侧的防复活（不只 delete 侧）
+    am.append_entry(mem5, "归档后不许复活的丙")
+    e_arc2 = [e for e in am.read_entries("memory") if "归档后不许复活的丙" in e][0]
+    check("前置：归档成功", am.archive_entry("memory", am.entry_id(e_arc2)).get("ok") is True, None)
+    src_arc2 = tmp / "dsh-arc-only"
+    src_arc2.mkdir(parents=True, exist_ok=True)
+    (src_arc2 / "MEMORY.md").write_text(e_arc2 + "\n§\n", encoding="utf-8")
+    st_arc2 = am.import_from(src_arc2, journal=False)
+    check("已归档条目不被导入拉回、且其它条目仍在",
+          not any("归档后不许复活的丙" in e for e in am.read_entries("memory"))
+          and any("必须保留的甲" in e for e in am.read_entries("memory")), st_arc2)
+
+    # ⑫ inject：branch=None + 已绑定 id 用绑定路径探分支；branch="" 只给无标记条目
+    _orig_br2 = am._current_branch
+    am._current_branch = lambda cwd=None: ("probe-bound"
+                                           if cwd and str(Path(cwd)) == str(proj_dir) else "probe-cwd")
+    try:
+        d_bind = am.inject_build("customid5", None, 5000)
+    finally:
+        am._current_branch = _orig_br2
+    check("inject 传已绑定 id 且 branch=None 时按绑定路径探分支",
+          d_bind["branch"] == "probe-bound", d_bind["branch"])
+    d_empty = am.inject_build(str(proj_dir), "", 5000)
+    key_empty = d_empty["sections"][2]["entries"]
+    check("branch='' 视为未知分支（只给无标记条目、不注入 dev 条目）",
+          d_empty["branch"] == "" and all("[git " not in e for e in key_empty), key_empty)
+
+    # ⑬ 匹配契约第三形态：用「去掉前缀的正文」也能归档
+    _pid_now, _ = am.resolve_project(str(proj_dir))
+    _pdir_now = mem / "projects" / _pid_now
+    _pdir_now.mkdir(parents=True, exist_ok=True)
+    am.append_entry(_pdir_now / "KEY.md", "按正文匹配的条目D")
+    body_d = am.entry_body([e for e in am.read_entries("key", str(proj_dir)) if "按正文匹配的条目D" in e][0])
+    res_body = am.archive_entry("key", body_d, str(proj_dir))
+    check("按「去前缀纯正文」精确匹配归档成功",
+          res_body.get("ok") is True and body_d.startswith("按正文匹配的条目D"), res_body.get("ok"))
+
+    # ⑭ delete 作用域守卫：agents / archive-*
+    check("delete 拒绝 agents（不按 § 分条）", am.delete_entry("agents", "x").get("ok") is False, None)
+    check("delete 拒绝 archive-memory", am.delete_entry("archive-memory", "x").get("ok") is False, None)
+
+    # ⑮ 墓碑文件坏行（合法 JSON 但不是对象）不得崩，合法行仍生效
+    tomb5 = mem / am.TOMBSTONE_FILE
+    tomb_bak5 = tomb5.read_text(encoding="utf-8") if tomb5.exists() else None
+    tomb5.write_text('123\nnull\n[]\n"x"\n{"rel": "MEMORY.md", "id": "deadbeef"}\n',
+                     encoding="utf-8")
+    try:
+        parsed5 = am._tomb_load()
+        ok_tomb5 = (isinstance(parsed5, dict)
+                    and "deadbeef" in parsed5.get("MEMORY.md", {}).get("ids", set()))
+    finally:
+        if tomb_bak5 is None:
+            try:
+                tomb5.unlink()
+            except Exception:
+                pass
+        else:
+            tomb5.write_text(tomb_bak5, encoding="utf-8")
+    check("墓碑坏行不崩且合法行仍生效", ok_tomb5, None)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()
