@@ -146,6 +146,39 @@ def dsh_agents() -> Path:
     return Path(os.path.expanduser(str(read_config().get("agents.dsh_agents") or "~/.dsh/AGENTS.md")))
 
 
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}$")
+TOMBSTONE_FILE = "tombstones.jsonl"
+
+
+def _read_strict(path: Path) -> str:
+    """严格读：文件不存在=空串；其它 OSError **抛出**。
+
+    不能用 `_read`（它把 OSError 也吞成空串）：归档轨读失败会被当成「空归档」，
+    随后写回就只剩新移入的那条——既有归档被整份抹掉（独立复查实测过）。
+    """
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ""
+
+
+def _project_file(pid: str, name: str) -> Optional[Path]:
+    """`projects/<pid>/<name>`，并保证落点在该目录内；非法 pid 一律拒绝。
+
+    `pid` 必须是单层安全名：`..`/`.`/绝对路径/带分隔符/带盘符一律拒绝——
+    `memory_dir()/"projects"/".."` 会退化成记忆根，`key` 就会写进全局 `MEMORY.md`。
+    """
+    root = memory_dir()
+    if not pid or not SAFE_ID_RE.match(pid):
+        return None
+    path = root / "projects" / pid / name
+    try:
+        path.resolve().relative_to((root / "projects").resolve())
+    except ValueError:
+        return None
+    return path
+
+
 def _read(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
@@ -403,6 +436,106 @@ def read_entries(scope: str, project: Optional[str] = None) -> List[str]:
     return split_entries(_read(path))
 
 
+ARCHIVE_REL_RE = re.compile(r"^projects/([^/]+)/(MEMORY|KEY)\.md$")
+
+
+def _archive_rel(rel: str) -> Optional[str]:
+    """主轨相对路径 -> 归档轨相对路径；不是条目式主轨返回 None。"""
+    if rel == "MEMORY.md":
+        return "MEMORY-archive.md"
+    if rel == "USER.md":
+        return "USER-archive.md"
+    m = ARCHIVE_REL_RE.match(rel or "")
+    if m:
+        return f"projects/{m.group(1)}/{m.group(2)}-archive.md"
+    return None
+
+
+def drop_archived(text: str, rel: str) -> Tuple[str, int]:
+    """把「已归档」的条目从待导入正文里剔掉，返回 (新正文, 剔除条数)。
+
+    为什么必须做：归档只改私有层，源 agent（DSH）那份并不知道；下一次
+    `pull_from_dsh` 会把源文件整份复制回来，归档条目于是复活——「归档」等于没做
+    （实测：归档 A 之后跑一次 import，A 又回到主轨）。判据按 id 优先，无 id 时按
+    整条正文精确比对；子串不算，非条目式文件（自由文本）原样返回、绝不猜。
+    """
+    arc_rel = _archive_rel(rel)
+    if not arc_rel:
+        return text, 0
+    arc = memory_dir() / arc_rel
+    archived = split_entries(_read(arc)) if arc.exists() else []
+    tomb = _tomb_load().get(rel, {})
+    tomb_ids = set(tomb.get("ids", set()))
+    tomb_texts = set(tomb.get("texts", set()))
+    if not archived and not tomb_ids and not tomb_texts:
+        return text, 0
+    arc_ids = {entry_id(e) for e in archived if entry_id(e)}
+    arc_text = set(archived)
+    entries = split_entries(text)
+    if not entries:
+        return text, 0
+    kept = [e for e in entries
+            if not ((entry_id(e) and (entry_id(e) in arc_ids or entry_id(e) in tomb_ids))
+                    or e in arc_text or e in tomb_texts)]
+    dropped = len(entries) - len(kept)
+    if not dropped:
+        return text, 0
+    return (("\n\n§\n\n".join(kept).strip() + "\n") if kept else ""), dropped
+
+
+def _tomb_load() -> Dict[str, Dict[str, set]]:
+    """读删除墓碑：rel -> {"ids": set, "texts": set}。行坏掉就地跳过，绝不猜。"""
+    out: Dict[str, Dict[str, set]] = {}
+    path = memory_dir() / TOMBSTONE_FILE
+    if not path.exists():
+        return out
+    try:
+        lines = _read_strict(path).splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        rel = str(rec.get("rel") or "")
+        if not rel:
+            continue
+        slot = out.setdefault(rel, {"ids": set(), "texts": set()})
+        if rec.get("id"):
+            slot["ids"].add(str(rec["id"]))
+        elif rec.get("text"):
+            slot["texts"].add(str(rec["text"]))
+    return out
+
+
+def _tomb_add(rel: str, entry: str) -> bool:
+    """记一条删除墓碑。没有它，被删的条目会在下一次快照里被原样拉回来。"""
+    if not rel:
+        return False
+    rec = {"rel": rel, "id": entry_id(entry),
+           "text": "" if entry_id(entry) else entry}
+    try:
+        path = memory_dir() / TOMBSTONE_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except OSError as exc:
+        print(f"[WARN] 删除墓碑写入失败（该条下次快照可能被拉回）: {exc}")
+        return False
+
+
+def _rel_of_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(memory_dir().resolve())).replace("\\", "/")
+    except ValueError:
+        return ""
+
+
 def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -> bool:
     """把条目列表写回文件：保留原文件头（或补 default_header），条目间用单独一行 `§` 分隔。"""
     header = _entry_header(_read(path)) if path.exists() else ""
@@ -421,22 +554,36 @@ def _archive_target(scope: str, project: Optional[str] = None) -> Optional[Path]
         return memory_dir() / "USER-archive.md"
     if scope in ("key", "project"):
         pid, _ = resolve_project(project)
-        base = memory_dir() / "projects" / pid
-        return base / ("KEY-archive.md" if scope == "key" else "MEMORY-archive.md")
+        return _project_file(pid, "KEY-archive.md" if scope == "key" else "MEMORY-archive.md")
     return None
 
 
-def _match_entries(entries: List[str], ident: str) -> List[int]:
-    """按条目标识匹配：纯十六进制按 id 精确匹配，其余按**整条正文**精确匹配。
+BODY_PREFIX_RE = re.compile(
+    r"^\[id:[0-9a-f]+\]\s*\[[^\]]*\]\s*(?:\[git\s+[^\]]+\]\s*)?")
 
-    绝不按子串匹配——「短条目包含于长条目」时子串匹配会删错那条（实测踩过）。
+
+def entry_body(entry: str) -> str:
+    """去掉 `[id:..] [日期] [git ..]` 前缀后的正文（用户口中的「正文」）。"""
+    return BODY_PREFIX_RE.sub("", entry or "").strip()
+
+
+def _match_entries(entries: List[str], ident: str) -> List[int]:
+    """按 8 位 id、整条原文、或「去掉前缀后的完整正文」匹配；**绝不做子串匹配**。
+
+    子串匹配会在「短条目包含于长条目」时删错那条（实测踩过）。三种形态按顺序尝试，
+    正文形态只在前两种都没命中时启用，且只认完全相等。
     """
     needle = (ident or "").strip()
     if not needle:
         return []
-    if re.fullmatch(r"[0-9a-f]{4,16}", needle):
-        return [i for i, e in enumerate(entries) if entry_id(e) == needle]
-    return [i for i, e in enumerate(entries) if e == needle]
+    if re.fullmatch(r"[0-9a-f]{8}", needle):
+        hits = [i for i, e in enumerate(entries) if entry_id(e) == needle]
+        if hits:
+            return hits
+    hits = [i for i, e in enumerate(entries) if e == needle]
+    if hits:
+        return hits
+    return [i for i, e in enumerate(entries) if entry_body(e) == needle]
 
 
 def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[str, object]:
@@ -447,14 +594,19 @@ def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict
     dst = _archive_target(scope, project)
     if src is None or dst is None:
         return {"ok": False, "reason": f"作用域 {scope} 没有可用的归档轨"}
-    entries = read_entries(scope, project)
+    try:
+        entries = split_entries(_read_strict(src))
+        archived = split_entries(_read_strict(dst)) if dst.exists() else []
+    except OSError as exc:
+        # 归档轨或主轨读失败时**必须中止**：把读失败当成「空归档」写回去，
+        # 会把既有归档整份抹掉（只剩这次移入的一条）。
+        return {"ok": False, "reason": f"读取失败，未改动任何文件：{exc}"}
     hits = _match_entries(entries, ident)
     if not hits:
-        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或完整正文）"}
+        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或整条正文）"}
     if len(hits) > 1:
-        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更完整的正文"}
+        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更精确的正文"}
     moved = entries.pop(hits[0])
-    archived = split_entries(_read(dst)) if dst.exists() else []
     archived.append(moved)
     if not _rewrite_entries(dst, archived, default_header=ARCHIVE_HEADER):
         return {"ok": False, "reason": f"写入归档轨失败，主轨未改动：{dst}"}
@@ -465,20 +617,33 @@ def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict
 
 
 def delete_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[str, object]:
-    """按精确匹配删除一条记忆（不可恢复；只删条目，不动同文件其它条目）。"""
+    """按精确匹配删除一条记忆（不可恢复；只删条目，不动同文件其它条目）。
+
+    `daily/` 与 `AGENTS.md` 不按 `§` 分条：整份文件会被 `split_entries` 视作一条，
+    「删一条」等于清空当天日志或改写全局规则——所以这两个作用域直接拒绝。
+    删除会写一条墓碑（`memory/tombstones.jsonl`），否则下一次 `pull_from_dsh`
+    会把被删的条目从源侧原样拉回来。
+    """
+    if scope in ("daily", "agents", "archive-memory", "archive-user"):
+        return {"ok": False, "reason": f"作用域 {scope} 不支持逐条删除（不按 § 分条）"}
     src = scope_file(scope, project)
     if src is None:
         return {"ok": False, "reason": f"未知作用域 {scope}"}
-    entries = read_entries(scope, project)
+    try:
+        entries = split_entries(_read_strict(src))
+    except OSError as exc:
+        return {"ok": False, "reason": f"读取失败，未删除：{exc}"}
     hits = _match_entries(entries, ident)
     if not hits:
-        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或完整正文）"}
+        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或整条正文）"}
     if len(hits) > 1:
-        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更完整的正文"}
+        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更精确的正文"}
     removed = entries.pop(hits[0])
     if not _rewrite_entries(src, entries):
         return {"ok": False, "reason": f"写回失败，未删除：{src}"}
-    return {"ok": True, "removed": removed, "message": f"已删除：{removed[:60]}"}
+    tomb = _tomb_add(_rel_of_path(src), removed)
+    note = "" if tomb else "（墓碑写入失败，下次快照可能被拉回）"
+    return {"ok": True, "removed": removed, "message": f"已删除：{removed[:60]}{note}"}
 
 
 INJECT_PLAN = (
@@ -495,14 +660,23 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
     daily 与 project 两轨**不注入**——它们是流水与工作日志，按需读取即可，塞进上下文
     只会稀释真正要遵守的约定。预算按字符计，从最新条目往回取，超了就截断并报出。
     """
-    br = (branch or "").strip()
-    if not br:
-        try:
-            cwd = Path(project).expanduser() if project and Path(str(project)).is_dir() else Path.cwd()
-        except Exception:
-            cwd = Path.cwd()
-        br = _current_branch(cwd)
     pid, how = resolve_project(project)
+    if branch is None:
+        # 只有「没传」才自动探测；显式传 "" 表示「按未知分支处理」（只给无标记条目）。
+        probe = None
+        try:
+            if project and Path(str(project)).expanduser().is_dir():
+                probe = Path(str(project)).expanduser()
+        except Exception:
+            probe = None
+        if probe is None:
+            # 传的是已绑定的项目 id：用它的绑定路径探分支，否则会错用当前 cwd 仓库的分支。
+            meta = (load_index().get("projects", {}) or {}).get(pid, {})
+            if isinstance(meta, dict) and meta.get("path"):
+                probe = Path(str(meta["path"]))
+        br = _current_branch(probe or Path.cwd())
+    else:
+        br = str(branch).strip()
     used = 0
     truncated = False
     sections: List[Dict[str, object]] = []
@@ -577,8 +751,13 @@ def derive_id(path_like: str) -> str:
 def resolve_project(project: Optional[str]) -> Tuple[str, str]:
     """返回 (id, 说明)。project 可以是目录名 id、路径，或 None=当前工作目录。"""
     proj = (project or "").strip()
-    data = load_index().get("projects", {})
-    if proj and proj in data.get("ids", {}):
+    whole = load_index()
+    data = whole.get("projects", {}) or {}
+    # `bind --id` 把映射写在 index.json 的**顶层** ids 里，而项目路径映射在
+    # projects.<pid> 下；两边都要读，否则绑定过的 id 传过来会被当成「未绑定」派生出新 id。
+    ids = dict(data.get("ids", {}) or {})
+    ids.update({k: v for k, v in (whole.get("ids", {}) or {}).items() if k})
+    if proj and proj in ids:
         return proj, "按 id"
     raw = proj or os.getcwd()
     norm = os.path.normcase(os.path.abspath(os.path.expanduser(raw))).lower()
@@ -592,9 +771,8 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
     # `.../projects/C:\x\y` 变成 `C:\x\y` 本身，`is_dir()` 为真 → 把整条绝对路径
     # 当成项目 id 返回，随后 scope_file 就把 KEY.md 写进了**项目目录**（逃出记忆层）。
     # 端到端实测踩到：`append key --project <未绑定的绝对路径>` 真的写到了项目里。
-    if proj and not Path(proj).is_absolute() and Path(proj).name == proj:
-        if (memory_dir() / "projects" / proj).is_dir():
-            return proj, "按已存在目录"
+    if proj and SAFE_ID_RE.match(proj) and (memory_dir() / "projects" / proj).is_dir():
+        return proj, "按已存在目录"
     return derive_id(raw), f"派生自 {raw}"
 
 
@@ -615,14 +793,9 @@ def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
         return root / "daily" / f"{datetime.now().strftime('%Y-%m-%d')}.md"
     if scope in ("project", "key"):
         pid, _ = resolve_project(project)
-        path = root / "projects" / pid / ("MEMORY.md" if scope == "project" else "KEY.md")
-        # 硬闸：记忆文件的落点必须在记忆层内。任何解析结果（异常 id、绝对路径、
-        # `..` 片段）一旦越界就返回 None，让调用方报错而不是悄悄写到别处去。
-        try:
-            path.resolve().relative_to(root.resolve())
-        except ValueError:
-            return None
-        return path
+        # `_project_file` 内含「安全单层 id」与「落点在 projects/ 之内」两道闸：
+        # 绝对路径、`.`/`..`、分隔符、盘符全部拒绝（`..` 曾让 key 写进全局 MEMORY.md）。
+        return _project_file(pid, "MEMORY.md" if scope == "project" else "KEY.md")
     return None
 
 
@@ -683,22 +856,29 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     光看 mtime 会把「内容没变只被 touch」也算成一次改动，凭空制造提交。
     """
     src = Path(source) if source else dsh_memories()
-    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0,
+             "archived_dropped": 0}
     if not src.is_dir():
         print(f"[ERROR] 来源目录不存在: {src}")
-        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
+        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0,
+                "archived_dropped": 0}
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src):
         target = memory_dir() / rel
-        src_text = _read(f)
+        raw_text = _read(f)
+        # 已归档的条目不再从源侧拉回（否则「归档」下一次同步就被撤销）。
+        # 比较与写入都用剔除后的正文；下面「空来源守卫」必须看**原文**，
+        # 否则「整份都被归档」会被误判成「源被清空」而跳过。
+        src_text, _dropped = drop_archived(raw_text, rel)
+        stats["archived_dropped"] += _dropped
         if target.exists() and not force:
             target_text = _read(target)
             # 空来源绝不覆盖有内容的私有层：DSH 侧被重置/清空（升级、重建 memories、
             # 写坏成 0 字节）时，这条快照会把已同步的记忆清空并推送上去，是单向且
             # 会跨端的丢数据。私有层里那份 `archive/` 留档不进版本库，救不回远端。
             # 确需清空时用 --force（跳过全部「要不要覆盖」判断）。
-            if not src_text.strip() and target_text.strip():
+            if not raw_text.strip() and target_text.strip():
                 stats["skipped"] += 1
                 print(f"  [=] {rel}：来源为空、私有层有内容，跳过"
                       f"（防止清空已同步记忆；确需清空请用 --force）")
@@ -730,6 +910,8 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                        source=str(src), files=stats["copied"],
                        skipped=stats["skipped"], failed=stats["failed"])
     _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
+    if stats.get("archived_dropped"):
+        _tail_note += f" / 归档跳过 {stats['archived_dropped']}"
     if dry:
         print(f"[dry] import: 将写入 {stats['planned']} / 跳过 {stats['skipped']}（来源 {src}）")
     else:
@@ -846,10 +1028,11 @@ def pull_from_dsh(journal: bool = False) -> Dict[str, int]:
 
     每一步都独立兜底：记忆没能快照成功，也不能让私有库的其余内容推不上去。
     """
-    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "agents_md": "skipped"}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0,
+             "archived_dropped": 0, "agents_md": "skipped"}
     try:
         one = import_from(None, journal=journal)
-        for k in ("copied", "skipped", "missing", "failed"):
+        for k in ("copied", "skipped", "missing", "failed", "archived_dropped"):
             stats[k] += int(one.get(k, 0) or 0)
     except Exception as exc:  # noqa: BLE001 - 快照失败不阻断推送
         print(f"[WARN] 记忆文件快照失败: {exc}")
@@ -1135,6 +1318,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         data = load_index()
         proj = data.setdefault("projects", {})
         pid = args.pid or derive_id(args.path)
+        if args.pid and not SAFE_ID_RE.match(pid):
+            print("[ERROR] --id 只能是单层目录名（字母数字 _ - .，不能是 . / .. / 路径）")
+            return 2
         proj[pid] = {"path": os.path.abspath(os.path.expanduser(args.path))}
         data.setdefault("ids", {})[pid] = pid
         if not save_index(data):

@@ -424,6 +424,98 @@ def main() -> int:
           (del5, len(am.read_entries("memory"))))
     check("未命中的 id 删除被拒绝", am.delete_entry("memory", "deadbeef").get("ok") is False, None)
 
+    # ---- 五轨加固：CLI 路径 / 预算顺序 / key 归档 / 越界 / 墓碑（独立复查列的假绿缺口）
+    print("\n[五轨加固]")
+    # ① daily 的分支标记（显式与自动两条路）
+    okD, pD = am.append_daily("显式分支日志", branch="dev")
+    lastD = [l for l in pD.read_text(encoding="utf-8").splitlines() if "显式分支日志" in l]
+    check("append_daily 显式分支写入 [git dev]", okD and lastD and "[git dev]" in lastD[0], lastD[:1])
+    _orig_br = am._current_branch
+    am._current_branch = lambda cwd=None: "auto-br"
+    try:
+        okD2, pD2 = am.append_daily("自动探测分支日志", branch=None)
+    finally:
+        am._current_branch = _orig_br
+    lastD2 = [l for l in pD2.read_text(encoding="utf-8").splitlines() if "自动探测分支日志" in l]
+    check("append_daily 不传分支时自动带上探测到的分支",
+          okD2 and lastD2 and "[git auto-br]" in lastD2[0], lastD2[:1])
+
+    # ② 预算必须「最新优先」：构造只装得下最新一条的预算，正序实现会选到最旧
+    mem5.write_text("", encoding="utf-8")
+    am.append_entry(mem5, "最旧条目AAAA")
+    am.append_entry(mem5, "中间条目BBBB")
+    am.append_entry(mem5, "最新条目CCCC")
+    e_new5 = am.read_entries("memory")[-1]
+    _user_bak5 = (mem / "USER.md").read_text(encoding="utf-8")
+    (mem / "USER.md").write_text("", encoding="utf-8")   # 三轨共享预算，先让 user 轨为空
+    data_ord = am.inject_build(str(proj_dir), "dev", len(e_new5) + 2)
+    (mem / "USER.md").write_text(_user_bak5, encoding="utf-8")
+    picked_ord = data_ord["sections"][1]["entries"]
+    check("预算只够一条时保留最新那条（不是最旧）",
+          picked_ord == [e_new5] and data_ord["truncated"] is True, (picked_ord, data_ord["truncated"]))
+
+    # ③ key 作用域归档：落 KEY-archive.md 并保留说明头
+    key5.write_text("", encoding="utf-8")
+    am.append_entry(key5, "通用约定K")
+    am.append_entry(key5, "dev 约定K", branch="dev")
+    kdev = [e for e in am.read_entries("key", str(proj_dir)) if "dev 约定K" in e][0]
+    resK = am.archive_entry("key", am.entry_id(kdev), str(proj_dir))
+    karc = pdir5 / "KEY-archive.md"
+    check("key 归档落 KEY-archive.md 且保留说明头",
+          resK.get("ok") is True and karc.is_file()
+          and karc.read_text(encoding="utf-8").lstrip().startswith("<!--")
+          and "dev 约定K" not in "\n".join(am.read_entries("key", str(proj_dir))),
+          (resK, karc.exists()))
+
+    # ④ 归档轨写失败时主轨必须原样保留
+    am.append_entry(pdir5 / "MEMORY.md", "项目日志条目P")
+    (pdir5 / "MEMORY-archive.md").mkdir(exist_ok=True)
+    resFail = am.archive_entry("project", am.entry_id(am.read_entries("project", str(proj_dir))[0]),
+                               str(proj_dir))
+    stillP = any("项目日志条目P" in e for e in am.read_entries("project", str(proj_dir)))
+    check("归档轨不可写时返回失败且主轨不丢条目", resFail.get("ok") is False and stillP, resFail)
+
+    # ⑤ CLI 路径与退出码（不经过 Python 函数直调）
+    check("CLI inject --json 退出码 0", am.main(["inject", "--project", str(proj_dir), "--json"]) == 0, None)
+    check("CLI archive 未命中退出码 1", am.main(["archive", "memory", "deadbeef"]) == 1, None)
+    check("CLI delete daily 被拒绝（防清空整日日志）", am.main(["delete", "daily", "x"]) == 1, None)
+    rcApp = am.main(["append", "daily", "--text", "CLI 写日志", "--branch", "cli-br"])
+    lastCli = [l for l in pD2.read_text(encoding="utf-8").splitlines() if "CLI 写日志" in l]
+    check("CLI append daily --branch 生效", rcApp == 0 and lastCli and "[git cli-br]" in lastCli[0], lastCli[:1])
+
+    # ⑥ `--project ..` 不得越界（曾把 KEY.md/MEMORY.md 写进记忆根/全局轨）
+    _proj_root5 = (mem / "projects").resolve()
+    _sf_dot = am.scope_file("project", "..")
+    _sf_dot2 = am.scope_file("key", ".")
+    check("`--project ..` 的落点不出 projects/（或直接拒绝）",
+          (_sf_dot is None or str(Path(_sf_dot).resolve()).startswith(str(_proj_root5)))
+          and (_sf_dot2 is None or str(Path(_sf_dot2).resolve()).startswith(str(_proj_root5))),
+          (str(_sf_dot), str(_sf_dot2)))
+    check("resolve_project('..') 不把 '..' 当 id", am.resolve_project("..")[0] != "..", am.resolve_project("..")[0])
+    _global_before5 = (mem / "MEMORY.md").read_text(encoding="utf-8")
+    am.main(["append", "project", "--project", "..", "--text", "越界探针"])
+    check("CLI `append project --project ..` 后全局 MEMORY.md 未被改写",
+          (mem / "MEMORY.md").read_text(encoding="utf-8") == _global_before5, None)
+
+    # ⑦ bind --id 后按 id 解析到 projects/<id>
+    rcBind = am.main(["bind", str(proj_dir), "--id", "customid5"])
+    sf = am.scope_file("key", "customid5")
+    check("bind --id 后 scope_file 落在 projects/customid5",
+          rcBind == 0 and sf is not None and "customid5" in str(sf), (rcBind, str(sf)))
+    check("bind --id 拒绝非法 id", am.main(["bind", str(proj_dir), "--id", ".."]) == 2, None)
+
+    # ⑧ 删除持久性：被删条目不得在下次快照里复活（墓碑）
+    am.append_entry(mem5, "删除后不许复活")
+    e_del = [e for e in am.read_entries("memory") if "删除后不许复活" in e][0]
+    check("前置：删除成功", am.delete_entry("memory", am.entry_id(e_del)).get("ok") is True, None)
+    src_del = tmp / "dsh-delete-clash"
+    src_del.mkdir(parents=True, exist_ok=True)
+    (src_del / "MEMORY.md").write_text(e_del + "\n§\n", encoding="utf-8")
+    am.import_from(src_del, journal=False)
+    check("被删条目不会被快照拉回主轨",
+          not any("删除后不许复活" in e for e in am.read_entries("memory")),
+          [e[:10] for e in am.read_entries("memory")])
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()
