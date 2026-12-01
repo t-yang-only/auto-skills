@@ -535,7 +535,10 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         try:
             from agent_memory import pull_from_dsh
             st = pull_from_dsh(journal=False)
-            if st.get("copied") or st.get("failed"):
+            # 汇总行只在「本轮真的动了什么」时打：只更新了 AGENTS.md（或它写失败）也是
+            # 一次真实快照动作，漏掉这条会让「规则没同步上去」查不出任何痕迹。
+            if (st.get("copied") or st.get("failed")
+                    or st.get("agents_md") in ("copied", "error")):
                 tail = f"，失败 {st['failed']}" if st.get("failed") else ""
                 print(f"[*] 记忆快照：更新 {st['copied']} 个文件"
                       f"（跳过 {st.get('skipped', 0)}{tail}，规则 {st.get('agents_md')}）")
