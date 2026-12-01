@@ -45,6 +45,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import uuid
@@ -848,6 +849,26 @@ def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
 # --------------------------------------------------------------------------- #
 # import / export
 # --------------------------------------------------------------------------- #
+def _kind(path: Path) -> Optional[str]:
+    """`"file"` / `"dir"` / `"other"` / `None`（不存在）；其它 OSError **抛出**。
+
+    为什么不用 `Path.is_file()` / `exists()` 做「探测失败要计数」的依据：各版本对 OSError
+    的处理不一致（3.13 只在 ENOENT/ENOTDIR 一类上返回 False、其余抛出；3.14 起统一返回
+    False），一旦返回 False，外层 except 就永远不执行——权限错误被当成「不存在」，
+    于是既计数不诚实，也可能悄悄换掉来源（独立复核第 20 轮第二轮指出）。`stat()` 在所有
+    版本上都抛，是唯一稳定的探测原语。
+    """
+    try:
+        st = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISDIR(st.st_mode):
+        return "dir"
+    if stat.S_ISREG(st.st_mode):
+        return "file"
+    return "other"
+
+
 def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[Path, str]]:
     """按白名单枚举 src 下属于「记忆形状」的文件 -> [(绝对路径, 相对路径)]。
 
@@ -866,14 +887,14 @@ def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[
 
     def _probe_file(path: Path) -> bool:
         try:
-            return path.is_file()
+            return _kind(path) == "file"
         except OSError as exc:
             _miss(f"文件 {path}", exc)
             return False
 
     def _probe_dir(path: Path) -> bool:
         try:
-            return path.is_dir()
+            return _kind(path) == "dir"
         except OSError as exc:
             _miss(f"目录 {path}", exc)
             return False
@@ -886,12 +907,17 @@ def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[
             out.append((f, name))
     daily = src / "daily"
     if _probe_dir(daily):
+        # 不用 glob：`Path.glob()` 在 scandir 抛 PermissionError 时返回**空迭代**
+        # （3.11/3.13 实测都是空列表，try/except 永远不触发），整个 daily/ 会静默漏同步
+        # 还报成功。iterdir() 会把 OSError 抛出来，才能计入 failed。
         try:
-            daily_files = sorted(daily.glob("*.md"))
+            daily_entries = sorted(daily.iterdir())
         except OSError as exc:
             _miss(f"目录 {daily}", exc)
-            daily_files = []
-        for f in daily_files:
+            daily_entries = []
+        for f in daily_entries:
+            if f.suffix != ".md":
+                continue
             if _probe_file(f):
                 out.append((f, f"daily/{f.name}"))
     proj_root = src / "projects"
@@ -951,14 +977,14 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0,
              "archived_dropped": 0}
     try:
-        src_is_dir = src.is_dir()
+        src_kind = _kind(src)
     except OSError as exc:
         # 来源根目录探测失败（权限/占用）必须计 failed：抛栈会中断整条快照，
         # 当成 0 文件成功则会静默漏同步（独立复核第 20 轮指出）。
         print(f"[ERROR] 来源目录无法探测: {src}: {exc}")
         return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0,
                 "archived_dropped": 0}
-    if not src_is_dir:
+    if src_kind != "dir":
         print(f"[ERROR] 来源目录不存在: {src}")
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0,
                 "archived_dropped": 0}
@@ -1066,11 +1092,11 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     dst = Path(target) if target else dsh_memories()
     stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
     try:
-        dst_ok = dst.exists()
+        dst_kind = _kind(dst)
     except OSError as exc:
         print(f"[ERROR] 目标目录无法探测: {dst}: {exc}")
         return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0}
-    if not dst_ok:
+    if dst_kind is None:
         print(f"[ERROR] 目标目录不存在: {dst}")
         # 用 missing 标失败，不要借用 skipped：「跳过」在导出里是幂等的正常结果，
         # 把它当失败会让「再导一次」永远非零退出。
@@ -1151,7 +1177,7 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
         # （独立复核第 20 轮抓到的行为回归）。
         cand0 = Path(source).expanduser()
         try:
-            if cand0.is_file():
+            if _kind(cand0) == "file":
                 src = cand0
         except OSError as exc:
             print(f"[ERROR] 无法探测指定来源，未写入共享规则: {cand0}: {exc}")
@@ -1162,7 +1188,7 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
     else:
         for cand in (dsh_agents(), codex_agents()):
             try:
-                if cand.is_file():
+                if _kind(cand) == "file":
                     src = cand
                     break
             except OSError as exc:
@@ -1253,7 +1279,11 @@ def read_scope(scope: str, project: Optional[str] = None, tail: int = 0) -> str:
     if path is None:
         print(f"[ERROR] 未知作用域: {scope}（可用：{', '.join(SCOPES)}）")
         return ""
-    if not path.exists():
+    try:
+        if _kind(path) is None:
+            return ""
+    except OSError as exc:
+        print(f"[ERROR] 无法读取 {path}: {exc}")
         return ""
     return _tail(_read(path), tail)
 

@@ -1047,59 +1047,88 @@ def main() -> int:
         check("_rel_files 遇 iterdir EACCES 逐项跳过、仍收全局文件",
               rels == ["MEMORY.md"], rels)
 
-        # (i) import_agents_md：来源探测抛 EACCES 时必须报 error（不许回退默认来源）
+        # (i) 显式来源探测失败：必须报 error，**绝不**回退到可读的默认来源
+        # 关键在「默认来源是可读的」——回退会真的把默认规则写进共享 AGENTS.md，
+        # 若只是让所有路径都报错，回退与正确行为无法区分（判据会假绿）。
         shared_keep = "# 共享规则\n禁止删库\n"
         (mem20 / "AGENTS.md").write_text(shared_keep, encoding="utf-8")
-        _orig_isf = Path.is_file
+        default_agents = tmp / "dsh-default-agents.md"
+        default_agents.write_text("# 默认规则\n", encoding="utf-8")
+        deny_src = tmp / "deny-src.md"
+        deny_src.write_text("# 指定来源\n", encoding="utf-8")
+        _orig_stat = Path.stat
+        _orig_dsh_agents = am.dsh_agents
 
-        def _boom_isf(self):
-            raise PermissionError(13, "simulated")
+        def _boom_stat(self, *a, **k):
+            if self == deny_src:
+                raise PermissionError(13, "simulated")
+            return _orig_stat(self, *a, **k)
 
-        Path.is_file = _boom_isf
+        am.dsh_agents = lambda: default_agents
+        Path.stat = _boom_stat
         try:
-            r_miss = am.import_agents_md(source=tmp / "nope.md")
+            r_miss = am.import_agents_md(source=deny_src)
+        finally:
+            Path.stat = _orig_stat
+            am.dsh_agents = _orig_dsh_agents
+        check("显式来源探测 EACCES 报 error，不回退默认来源、共享规则零字节未变",
+              r_miss == "error"
+              and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == shared_keep,
+              r_miss)
+
+        # (i2) 默认候选探测失败：报 error，不猜下一个候选
+        _orig_stat5 = Path.stat
+
+        def _boom_stat5(self, *a, **k):
+            if self == default_agents:
+                raise PermissionError(13, "simulated")
+            return _orig_stat5(self, *a, **k)
+
+        am.dsh_agents = lambda: default_agents
+        Path.stat = _boom_stat5
+        try:
+            r_def = am.import_agents_md()
             r_rc = am.main(["import-agents"])
         finally:
-            Path.is_file = _orig_isf
-        check("显式/默认来源探测 EACCES 均报 error 且非零退出、共享规则零字节未变",
-              r_miss == "error" and r_rc != 0
-              and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == shared_keep,
-              (r_miss, r_rc))
+            Path.stat = _orig_stat5
+            am.dsh_agents = _orig_dsh_agents
+        check("默认来源探测 EACCES 报 error 且 CLI 非零退出",
+              r_def == "error" and r_rc != 0, (r_def, r_rc))
 
         # (j) _rel_files 的探测失败必须计入 failed（只打印告警 = 静默漏同步）
         src21 = tmp / "src21"
         (src21 / "projects").mkdir(parents=True, exist_ok=True)
         (src21 / "MEMORY.md").write_text("# MEM\n", encoding="utf-8")
         stats21 = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
-        _orig_isf2 = Path.is_file
+        _orig_stat2 = Path.stat
 
-        def _boom_isf2(self):
+        def _boom_stat2(self, *a, **k):
             if self.name == "USER.md" and self.parent == src21:
                 raise PermissionError(13, "simulated")
-            return _orig_isf2(self)
+            return _orig_stat2(self, *a, **k)
 
-        Path.is_file = _boom_isf2
+        Path.stat = _boom_stat2
         try:
             rels21 = [r for _q, r in am._rel_files(src21, stats21)]
         finally:
-            Path.is_file = _orig_isf2
+            Path.stat = _orig_stat2
         check("_rel_files 单个文件探测 EACCES 计入 failed 且该文件不在结果里",
               stats21["failed"] == 1 and "USER.md" not in rels21 and "MEMORY.md" in rels21,
               (stats21, rels21))
 
         # (k) import_from 根目录探测失败 / projects 枚举失败都要进 failed，不能报 0
-        _orig_isd = Path.is_dir
+        _orig_stat3 = Path.stat
 
-        def _boom_root(self):
+        def _boom_root(self, *a, **k):
             if self == tmp / "noaccess-src":
                 raise PermissionError(13, "simulated")
-            return _orig_isd(self)
+            return _orig_stat3(self, *a, **k)
 
-        Path.is_dir = _boom_root
+        Path.stat = _boom_root
         try:
             st_root = am.import_from(tmp / "noaccess-src", journal=False)
         finally:
-            Path.is_dir = _orig_isd
+            Path.stat = _orig_stat3
         check("import_from 根目录 EACCES 返回 failed=1 且不抛栈",
               st_root.get("failed") == 1 and st_root.get("missing") == 0, st_root)
 
@@ -1141,20 +1170,42 @@ def main() -> int:
               old_bk2.read_text(encoding="utf-8") == "OLD2\n", None)
 
         # (m) export_to 目标探测 EACCES 返回 failed=1，不抛栈
-        _orig_ex = Path.exists
+        _orig_stat4 = Path.stat
 
-        def _boom_ex(self):
+        def _boom_ex(self, *a, **k):
             if self == tmp / "noaccess-dst":
                 raise PermissionError(13, "simulated")
-            return _orig_ex(self)
+            return _orig_stat4(self, *a, **k)
 
-        Path.exists = _boom_ex
+        Path.stat = _boom_ex
         try:
             st_exp = am.export_to(tmp / "noaccess-dst")
         finally:
-            Path.exists = _orig_ex
+            Path.stat = _orig_stat4
         check("export_to 目标探测 EACCES 返回 failed=1 且不抛栈",
               st_exp.get("failed") == 1 and st_exp.get("missing") == 0, st_exp)
+
+        # (n) daily/ 枚举失败必须计入 failed：`Path.glob()` 会吞掉 PermissionError
+        # 返回空迭代，沿用 glob 会让整个 daily/ 静默漏同步还报成功。
+        src23 = tmp / "src23"
+        (src23 / "daily").mkdir(parents=True, exist_ok=True)
+        (src23 / "daily" / "2026-01-01.md").write_text("# d\n", encoding="utf-8")
+        stats23 = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
+        _orig_it3 = Path.iterdir
+
+        def _boom_it3(self):
+            if self == src23 / "daily":
+                raise PermissionError(13, "simulated")
+            return _orig_it3(self)
+
+        Path.iterdir = _boom_it3
+        try:
+            rels23 = [r for _q, r in am._rel_files(src23, stats23)]
+        finally:
+            Path.iterdir = _orig_it3
+        check("daily 枚举 EACCES 计入 failed 且不整条抛栈",
+              stats23["failed"] == 1 and not any(r.startswith("daily/") for r in rels23),
+              (stats23, rels23))
     finally:
         am.memory_dir = _orig_md
 
