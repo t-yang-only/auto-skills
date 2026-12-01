@@ -290,6 +290,20 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     memory_sync_on = apply_memory_sync_policy()
     if memory_sync_on:
         print("[*] 记忆层跨端同步：已开启（.evolution/memory/ 随私有库提交推送）")
+        # 先把 DSH 的真实记忆文件快照进 memory/，再统一 add：否则推上去的只是
+        # 私有层自己的那份，用户点名的项目日志 / KEY / 日志 / USER / MEMORY /
+        # AGENTS.md 永远不会出现在私有库里。
+        # journal=False 是硬约束：import 里那句 journal_record 会写 journal/，而
+        # journal/ 是要提交的，写在下面的 git add -A 之前 → 本轮必然「有改动」，
+        # 并发后到者每轮都会凭空产出一个纯噪音提交。
+        try:
+            from agent_memory import pull_from_dsh
+            st = pull_from_dsh(journal=False)
+            if st.get("copied"):
+                print(f"[*] 记忆快照：更新 {st['copied']} 个文件"
+                      f"（跳过 {st.get('skipped', 0)}，规则 {st.get('agents_md')}）")
+        except Exception as exc:  # noqa: BLE001 - 快照失败不能拖垮推送
+            print(f"[WARN] 记忆快照失败（继续推送其余内容）: {exc}")
     else:
         print("[*] 记忆层跨端同步：已关闭（.evolution/memory/ 仅在本机，不提交不推送）")
 

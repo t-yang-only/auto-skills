@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+_test_agent_memory.py — 私有记忆层（scripts/agent_memory.py）回归
+
+判据只对准「别人会因此做错事」的地方：
+
+1. 落点解析：默认在 .evolution/memory，环境变量能把它挪走（测试必须完全隔离，
+   否则每跑一次就往真实记忆里灌假条目）。
+2. 骨架幂等：init 两次，第二次不该"新建"任何东西。
+3. 条目格式与 DSH 一致：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，非空文件先补 `§`。
+4. 每日日志：一天一个文件、带日期标题、`- [HH:MM]` 追加。
+5. 项目作用域：路径 -> id 走绑定；未绑定时派生 id 必须稳定（同路径两次相同）。
+6. 导入白名单：只收记忆形状的文件；prompts.json / .git / 其它状态文件绝不进来。
+   已存在的空占位不能被 mtime 挡住（首次导入的真坑）。
+7. 导入幂等：第二次全跳过；源更新才覆盖，覆盖前留档。
+8. 导出：写回后目标内容与私有层一致。
+9. 同步开关：默认 False；写着 true 才为 True（默认必须是关，否则记忆会悄悄进库）。
+10. 真实记忆层未被测试污染。
+11. 推送前快照（pull_from_dsh）：journal 可关（关闭时一条都不写，否则 git add 前就有改动、
+    并发后到者每轮凭空产一个噪音提交）；内容相同即使 mtime 更新也跳过；AGENTS.md 取
+    DSH 那份（~/.dsh/AGENTS.md），没有时才退回 Codex。
+
+运行：python scripts/_test_agent_memory.py
+"""
+
+import os
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# 日志也要隔离：agent_memory 会记 memory 事件，跑到真实日志里就是污染
+try:
+    from _test_isolation import isolate_journal
+except Exception:  # pragma: no cover
+    def isolate_journal(_tag):
+        return None
+
+RESULTS = []
+
+
+def check(name, cond, detail=""):
+    RESULTS.append((name, bool(cond), detail))
+    print(("  [PASS] " if cond else "  [FAIL] ") + name + (f"  <- {detail}" if detail and not cond else ""))
+
+
+def main() -> int:
+    isolate_journal("agent-memory")
+    real_dir = SCRIPT_DIR.parent / ".evolution" / "memory"
+    real_before = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
+
+    tmp = Path(tempfile.mkdtemp(prefix="agent-memory-test-"))
+    fake_dsh = tmp / "dsh-memories"
+    (fake_dsh / "daily").mkdir(parents=True)
+    (fake_dsh / "projects" / "abc123abc123").mkdir(parents=True)
+    (fake_dsh / "prompts.json").write_text("9.9MB 不该进来", encoding="utf-8")
+    (fake_dsh / "plugin-state.json").write_text("{}", encoding="utf-8")
+    (fake_dsh / ".git").mkdir()
+    (fake_dsh / ".git" / "HEAD").write_text("ref: refs/heads/main", encoding="utf-8")
+    (fake_dsh / "MEMORY.md").write_text(
+        "[id:aaaa1111] [2026-01-01] 全局记忆一条\n§\n", encoding="utf-8")
+    (fake_dsh / "USER.md").write_text("[id:bbbb2222] [2026-01-01] 用户偏好一条\n§\n", encoding="utf-8")
+    (fake_dsh / "daily" / "2026-01-01.md").write_text("# 2026-01-01\n\n- [10:00] 每日一条\n", encoding="utf-8")
+    (fake_dsh / "projects" / "abc123abc123" / "KEY.md").write_text("项目关键记忆\n", encoding="utf-8")
+    (fake_dsh / "projects" / "abc123abc123" / "MEMORY.md").write_text("项目记忆\n", encoding="utf-8")
+
+    mem = tmp / "memory"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+    os.environ["AUTO_SKILLS_DSH_MEMORIES"] = str(fake_dsh)
+    os.environ["AUTO_SKILLS_CODEX_AGENTS"] = str(fake_dsh / "AGENTS.md")
+    (fake_dsh / "AGENTS.md").write_text("# 共享规则\n规则正文\n", encoding="utf-8")
+
+    for mod in ("agent_memory",):
+        sys.modules.pop(mod, None)
+    import agent_memory as am
+
+    print("[1] 落点解析")
+    check("环境变量优先", am.memory_dir() == mem.resolve(), str(am.memory_dir()))
+    check("DSH 目录按环境变量", am.dsh_memories() == fake_dsh.resolve(), str(am.dsh_memories()))
+
+    print("[2] 骨架幂等")
+    created1 = am.ensure_layout()
+    check("首次建出骨架", {"daily/", "projects/", "config.yaml", "MEMORY.md"} <= set(created1), str(created1))
+    created2 = am.ensure_layout()
+    check("第二次不新建", created2 == [], str(created2))
+    check("归档轨有表头", "归档轨" in (mem / "MEMORY-archive.md").read_text(encoding="utf-8"))
+
+    print("[3] 条目格式")
+    ok = am.append_entry(mem / "MEMORY.md", "第一条测试记忆")
+    body = (mem / "MEMORY.md").read_text(encoding="utf-8")
+    check("写入成功", ok)
+    check("带 id 与日期前缀", "[id:" in body and datetime.now().strftime("%Y-%m-%d") in body)
+    check("以 § 收尾", body.rstrip().endswith("§"))
+    before = body
+    am.append_entry(mem / "MEMORY.md", "第二条测试记忆")
+    after = (mem / "MEMORY.md").read_text(encoding="utf-8")
+    check("两条之间只有一个 § 分隔", after.count("§") == 2 and before.count("§") == 1, f"{before.count('§')}->{after.count('§')}")
+    check("空文本不落盘", am.append_entry(mem / "MEMORY.md", "   ") is False)
+
+    print("[4] 每日日志")
+    ok, dpath = am.append_daily("每日日志测试")
+    dtext = dpath.read_text(encoding="utf-8")
+    check("文件名是今天", dpath.name == datetime.now().strftime("%Y-%m-%d") + ".md", dpath.name)
+    check("有日期标题", dtext.startswith("# " + datetime.now().strftime("%Y-%m-%d")))
+    check("是 - [HH:MM] 形状", "- [" in dtext and "] 每日日志测试" in dtext)
+
+    print("[5] 项目作用域")
+    derived_a = am.derive_id(r"D:\some\project")
+    derived_b = am.derive_id(r"d:/some/project/")
+    check("派生 id 稳定（大小写/尾斜杠无关）", derived_a == derived_b, f"{derived_a} vs {derived_b}")
+    pid, why = am.resolve_project(r"D:\bound\project")
+    check("未绑定用派生 id", pid == am.derive_id(r"D:\bound\project"), why)
+    am.load_index  # 存在性
+    data = am.load_index()
+    data.setdefault("projects", {})["deadbeefcafe"] = {"path": r"D:\bound\project"}
+    am.save_index(data)
+    pid2, why2 = am.resolve_project(r"D:\bound\project")
+    check("绑定后按绑定解析", pid2 == "deadbeefcafe", why2)
+
+    print("[6] 导入白名单与空占位")
+    stats = am.import_from(fake_dsh)
+    check("导入 4 个记忆文件", stats["copied"] == 4, str(stats))
+    # USER.md 仍是 init 建的空占位（第 3 步只写过 MEMORY.md），它必须被真实内容填上：
+    # 这是「空文件 mtime 比源新 → 永久挡住首次导入」那个坑的判据。
+    check("空占位被真实内容替换", "用户偏好一条" in (mem / "USER.md").read_text(encoding="utf-8"))
+    check("prompts.json 没进来", not (mem / "prompts.json").exists())
+    check("plugin-state.json 没进来", not (mem / "plugin-state.json").exists())
+    check(".git 没进来", not (mem / ".git").exists())
+    check("daily 进来了", (mem / "daily" / "2026-01-01.md").is_file())
+    check("项目 KEY 进来了", (mem / "projects" / "abc123abc123" / "KEY.md").is_file())
+
+    print("[7] 导入幂等与覆盖留档")
+    stats2 = am.import_from(fake_dsh)
+    check("第二次全跳过", stats2["copied"] == 0, str(stats2))
+    time.sleep(0.01)
+    (fake_dsh / "USER.md").write_text("[id:cccc3333] [2026-02-02] 更新后的用户偏好\n§\n", encoding="utf-8")
+    os.utime(fake_dsh / "USER.md", None)
+    stats3 = am.import_from(fake_dsh)
+    check("源更新后覆盖 1 个", stats3["copied"] == 1, str(stats3))
+    check("覆盖后内容为新", "更新后的用户偏好" in (mem / "USER.md").read_text(encoding="utf-8"))
+    check("覆盖前留档存在", bool(list((SCRIPT_DIR.parent / ".evolution" / "archive").glob("memory-import-*"))) or not (SCRIPT_DIR.parent / ".evolution" / "archive").exists())
+
+    print("[8] 导出")
+    os.environ["AUTO_SKILLS_DSH_MEMORIES"] = str(fake_dsh)
+    export_dst = tmp / "export-target"
+    for name in ("MEMORY.md",):
+        (export_dst / name).parent.mkdir(parents=True, exist_ok=True)
+    stats4 = am.export_to(export_dst)
+    check("导出写到了目标", (export_dst / "MEMORY.md").is_file() and stats4["copied"] >= 1, str(stats4))
+    check("内容与私有层一致",
+          (export_dst / "MEMORY.md").read_text(encoding="utf-8") == (mem / "MEMORY.md").read_text(encoding="utf-8"))
+
+    print("[9] 同步开关")
+    check("默认关闭", am.sync_enabled() is False, str(am.read_config().get("sync.enabled")))
+    am.set_config("sync.enabled", "true")
+    check("置 true 后为真", am.sync_enabled() is True)
+    am.set_config("sync.enabled", "false")
+    check("置 false 后为假", am.sync_enabled() is False)
+    cfg_text = (mem / "config.yaml").read_text(encoding="utf-8")
+    check("改开关保留注释", "唯一开关" in cfg_text or "跨端同步" in cfg_text)
+
+    print("[10] 真实记忆层未被污染")
+    real_after = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
+    check("真实记忆层目录未变", real_before == real_after, f"{real_before} -> {real_after}")
+
+    print("[11] 推送前快照（pull_from_dsh）")
+    # 这一段守的是「调用即推送」那条链路：sync_private_evolution 在 git add -A 之前
+    # 调它，把 DSH 的九类记忆快照进私有层。三个判据各有具体事故对应：
+    #   ① 里面写 journal → add 之前就有改动 → did_work 判空失效、并发后到者每轮
+    #      凭空产一个纯噪音提交（已实测过 12 个提交的场面）；
+    #   ② 只看 mtime → DSH 每轮重写当天日志，内容没变也算改动，同样制造提交；
+    #   ③ AGENTS.md 取错来源 → 推上去的是 codex 那份，用户点名的全局规则没上云。
+    (fake_dsh / "projects" / "abc123abc123" / "KEY-archive.md").write_text(
+        "项目关键记忆归档\n", encoding="utf-8")
+    dsh_agents = tmp / "dsh-AGENTS.md"
+    dsh_agents.write_text("# DSH 全局规则\n只允许这一行\n", encoding="utf-8")
+    os.environ["AUTO_SKILLS_DSH_AGENTS"] = str(dsh_agents)
+
+    journal_calls = []
+    _orig_journal = am.journal_record
+    am.journal_record = lambda *a, **k: journal_calls.append((a, k))
+    try:
+        pulled = am.pull_from_dsh(journal=False)
+    finally:
+        am.journal_record = _orig_journal
+    check("快照把新文件带进来", pulled["copied"] >= 1, str(pulled))
+    check("journal=False 一条日志都不写", journal_calls == [], str(journal_calls))
+    check("九类落点齐全",
+          all((mem / p).is_file() for p in (
+              "MEMORY.md", "USER.md", "MEMORY-archive.md", "USER-archive.md",
+              "AGENTS.md", "daily/2026-01-01.md",
+              "projects/abc123abc123/MEMORY.md", "projects/abc123abc123/KEY.md",
+              "projects/abc123abc123/KEY-archive.md")),
+          str(sorted(p.name for p in mem.iterdir())))
+    check("AGENTS.md 取 DSH 那份",
+          "DSH 全局规则" in (mem / "AGENTS.md").read_text(encoding="utf-8"),
+          (mem / "AGENTS.md").read_text(encoding="utf-8")[:40])
+    check("规则也算进快照结果", pulled["agents_md"] in ("copied", "skipped"), str(pulled))
+
+    # 内容不变、只把 mtime 调新：必须仍然跳过（DSH 每轮重写当天日志，这是常态）。
+    # 探针用 USER.md：它两侧此刻内容一致（上面刚由 import 写入）。
+    # 不能拿 MEMORY.md 当探针——[3] 往私有层追加过条目，两侧本来就有真实差异，
+    # 那种情况**就该**覆盖（否则本地新写的记忆永远上不去）。
+    user_text = (fake_dsh / "USER.md").read_text(encoding="utf-8")
+    (fake_dsh / "USER.md").write_text(user_text, encoding="utf-8")
+    future = time.time() + 30
+    os.utime(fake_dsh / "USER.md", (future, future))
+    pulled2 = am.pull_from_dsh(journal=False)
+    check("内容相同即使 mtime 更新也跳过", pulled2["copied"] == 0, str(pulled2))
+
+    journal_calls2 = []
+    am.journal_record = lambda *a, **k: journal_calls2.append((a, k))
+    try:
+        am.import_from(fake_dsh, journal=True)
+    finally:
+        am.journal_record = _orig_journal
+    check("journal=True 时仍写一条（显式导入要留痕）", len(journal_calls2) == 1, str(journal_calls2))
+
+    shutil.rmtree(tmp, ignore_errors=True)
+    failed = [r for r in RESULTS if not r[1]]
+    print()
+    print(f"=== {len(RESULTS) - len(failed)}/{len(RESULTS)} 通过 ===")
+    if failed:
+        for name, _ok, detail in failed:
+            print(f"  FAIL: {name}  {detail}")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
