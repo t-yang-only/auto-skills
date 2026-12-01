@@ -50,7 +50,7 @@ auto-skills/
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库一键同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
 │   ├── skill_usage.py      # 内部子技能调用统计：每次路由派发了哪几个成员、各被派发多少次（--days/--json/--top），落 .evolution/stats/；每记一次即自动推送私有库（sync_evolution.auto_sync_private_evolution，后台执行不阻塞调用）
-│   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
+│   ├── agent_memory.py     # 跨 agent 私有记忆层：五轨（user/memory/key/project/daily）读写 + 分层注入 + 分支过滤 + 归档/删除 + 导入导出
 │   ├── project_registry.py # 跨 Agent 项目登记库：每次调用自动登记（模糊名/核心要点/阶段/机器指纹/推送回执），换 Agent 或换机器可接手
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 Server酱/企微/飞书/钉钉等8大渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
@@ -79,7 +79,7 @@ auto-skills/
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 推送前九类快照）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，74 项）
 │   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁、上传锁只由 --auto 子进程持有且环境 token 不得绕过）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
 │   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
@@ -740,6 +740,33 @@ python scripts/agent_memory.py export                 # 写回 agent 目录（�
 python scripts/agent_memory.py import-agents          # 收录全局规则（优先 ~/.dsh/AGENTS.md）
 python scripts/agent_memory.py config --set sync.enabled=true
 ```
+
+### 10.1.1 五轨能力：分层注入 / 分支感知 / 归档维护
+
+轨道与注入范围（与 DSH 五轨同构：任何 agent 可直接读这些 `.md`，也可调 CLI）：
+
+| 轨 | 文件 | 注入 | 用途 |
+|---|---|---|---|
+| user | `USER.md`（+`USER-archive.md`） | 每会话 | 用户偏好与习惯 |
+| memory | `MEMORY.md`（+`MEMORY-archive.md`） | 每会话 | 全局事实、环境与惯例 |
+| key | `projects/<id>/KEY.md`（+`KEY-archive.md`） | 仅当前项目，且按 git 分支过滤 | 项目约定、决策、踩坑 |
+| project | `projects/<id>/MEMORY.md` | 不注入 | 项目进展流水，按需读 |
+| daily | `daily/<date>.md` | 不注入 | 当天日报，按需读 |
+
+条目格式 `[id:xxxxxxxx] [YYYY-MM-DD] [git <分支>] 正文`：`[git <分支>]` 可缺省=全部分支可见，
+有标记则只在对应分支注入；当前分支未知（不在 git 仓库里）时只注入无标记条目——宁可少注入，
+也不把别的分支的约定当成当前分支的。`daily` 写入时自动带来源分支，跨分支回顾不会张冠李戴。
+
+```bash
+python scripts/agent_memory.py inject --project . --budget 6000     # 会话开头注入段（user+memory+key）
+python scripts/agent_memory.py inject --json --branch dev           # 机器可读；KEY 按 dev 过滤
+python scripts/agent_memory.py append key --project . --text "只在 dev 生效" --branch dev
+python scripts/agent_memory.py archive memory <条目id或完整正文>      # 移到 MEMORY-archive.md
+python scripts/agent_memory.py delete memory <条目id或完整正文>       # 精确删除（不可恢复）
+```
+
+匹配规则：纯十六进制按 `id` 精确匹配，其余按**整条正文**精确匹配——子串不算（「短条目包含于
+长条目」时子串匹配会删错那条）。预算按字符计、从最新条目往回取，超了标 `truncated` 并报出实际用量。
 
 任意外部 agent 不需要懂 Python 也能用：直接读这些 `.md` 文件即可；要写就调上面的 `append`。
 

@@ -351,6 +351,70 @@ def main() -> int:
           and st_guard.get("skipped", 0) >= 1, st_guard)
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
+    # ---- 五轨能力：分支感知 / 分层注入 / 归档与删除（精确匹配） ----------------
+    print("\n[五轨：分支 / 注入 / 归档]")
+    proj_dir = tmp / "proj-five-track"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    pid5, _how5 = am.resolve_project(str(proj_dir))
+    pdir5 = mem / "projects" / pid5
+    pdir5.mkdir(parents=True, exist_ok=True)
+    key5 = pdir5 / "KEY.md"
+    key5.write_text("", encoding="utf-8")
+    am.append_entry(key5, "所有分支都适用的约定", branch="")
+    am.append_entry(key5, "只在 dev 上生效的约定", branch="dev")
+    e_all, e_dev = am.read_entries("key", str(proj_dir))[0], am.read_entries("key", str(proj_dir))[1]
+    check("带分支写入的条目含 [git dev] 标记", "[git dev]" in e_dev, e_dev[:40])
+    check("无标记条目 entry_branch 为空", am.entry_branch(e_all) == "", am.entry_branch(e_all))
+    check("无标记条目对所有分支可见",
+          am.entry_visible(e_all, "main") and am.entry_visible(e_all, ""), None)
+    check("dev 标记在 main 上不可见", not am.entry_visible(e_dev, "main"), None)
+    check("dev 标记在 dev 上可见", am.entry_visible(e_dev, "dev"), None)
+    check("分支未知时只给无标记（dev 条目不可见）", not am.entry_visible(e_dev, ""), None)
+
+    # 注入只取三轨；key 按分支过滤；预算裁掉多余条目并标记 truncated
+    mem5 = mem / "MEMORY.md"
+    mem5.write_text("", encoding="utf-8")
+    am.append_entry(mem5, "长期事实甲")
+    am.append_entry(mem5, "长期事实乙")
+    data5 = am.inject_build(str(proj_dir), "dev", 10 ** 6)
+    scopes5 = [s["scope"] for s in data5["sections"]]
+    check("注入只含 user/memory/key 三轨", scopes5 == ["user", "memory", "key"], scopes5)
+    check("注入文本含三轨标题", all(t in data5["text"] for t in ("用户档案", "长期记忆", "项目关键记忆")), None)
+    check("daily/project 两轨不进注入", "daily/" not in data5["text"] and "项目日志" not in data5["text"], None)
+    dev_entries5 = data5["sections"][2]["entries"]
+    check("dev 分支注入含 dev 条目（共 2 条）", len(dev_entries5) == 2, len(dev_entries5))
+    data5m = am.inject_build(str(proj_dir), "main", 10 ** 6)
+    check("main 分支注入不含 dev 条目（共 1 条）", len(data5m["sections"][2]["entries"]) == 1,
+          len(data5m["sections"][2]["entries"]))
+    data5s = am.inject_build(str(proj_dir), "dev", 10)
+    check("预算很小 -> 标记 truncated 且不超预算太多",
+          data5s["truncated"] is True and data5s["used"] <= 10 + 200, (data5s["truncated"], data5s["used"]))
+
+    # 归档：按完整正文精确匹配；包含关系不得误删；归档轨带说明头
+    am.append_entry(mem5, "短条目 B")
+    long5 = "长条目 A（正文里包含「短条目 B」这几个字，用来验证不是子串匹配）"
+    am.append_entry(mem5, long5)
+    before5 = am.read_entries("memory")
+    res5 = am.archive_entry("memory", before5[2])   # 短条目 B（第三条）
+    check("归档返回 ok", res5.get("ok") is True, res5)
+    after5 = am.read_entries("memory")
+    check("被归档的那条已不在主轨", before5[2] not in after5, len(after5))
+    check("长条目 A 仍在主轨（没有被子串匹配误删）", long5 in "\n".join(after5), len(after5))
+    arc5 = mem / "MEMORY-archive.md"
+    check("归档轨写入且保留说明头",
+          arc5.is_file() and arc5.read_text(encoding="utf-8").lstrip().startswith("<!--")
+          and before5[2] in am.read_entries("archive-memory"), None)
+    bad5 = am.archive_entry("memory", "长条目 A")
+    check("非完整正文（含关系片段）不匹配 -> 拒绝", bad5.get("ok") is False, bad5)
+
+    # 删除：按 id 精确删一条，不动同文件其它条目
+    target5 = am.read_entries("memory")[0]
+    tid5 = am.entry_id(target5)
+    del5 = am.delete_entry("memory", tid5)
+    check("按 id 删除成功", del5.get("ok") is True and target5 not in am.read_entries("memory"),
+          (del5, len(am.read_entries("memory"))))
+    check("未命中的 id 删除被拒绝", am.delete_entry("memory", "deadbeef").get("ok") is False, None)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()

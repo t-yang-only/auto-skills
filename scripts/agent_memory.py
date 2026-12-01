@@ -45,6 +45,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import uuid
 from datetime import datetime
@@ -285,12 +286,14 @@ def ensure_layout() -> List[str]:
 # --------------------------------------------------------------------------- #
 # 条目格式
 # --------------------------------------------------------------------------- #
-def make_entry(text: str) -> str:
+def make_entry(text: str, branch: str = "") -> str:
+    """一条记忆的标准行：`[id:xxx] [日期] [git 分支] 正文`；分支可缺省=全部分支可见。"""
     body = " ".join(str(text).strip().split())
-    return f"[id:{uuid.uuid4().hex[:8]}] [{datetime.now().strftime('%Y-%m-%d')}] {body}"
+    tag = f" [git {branch.strip()}]" if str(branch or "").strip() else ""
+    return f"[id:{uuid.uuid4().hex[:8]}] [{datetime.now().strftime('%Y-%m-%d')}]{tag} {body}"
 
 
-def append_entry(path: Path, text: str) -> bool:
+def append_entry(path: Path, text: str, branch: str = "") -> bool:
     """追加一条记忆。非空文件先确保以 § 收尾，再加条目，保持 DSH 的段落约定。"""
     if not str(text).strip():
         return False
@@ -298,12 +301,17 @@ def append_entry(path: Path, text: str) -> bool:
     chunk = ""
     if existing.strip() and not existing.rstrip().endswith(SEP):
         chunk += f"\n{SEP}\n"
-    chunk += make_entry(text) + f"\n{SEP}\n"
+    chunk += make_entry(text, branch) + f"\n{SEP}\n"
     return _append_text(path, chunk)
 
 
-def append_daily(text: str, when: Optional[datetime] = None) -> Tuple[bool, Path]:
-    """每日日志：一天一个文件，`- [HH:MM] 正文` 追加。"""
+def append_daily(text: str, when: Optional[datetime] = None,
+                 branch: Optional[str] = None) -> Tuple[bool, Path]:
+    """每日日志：一天一个文件，`- [HH:MM] [git 分支] 正文` 追加。
+
+    分支标记跟着**写入时的**分支走（`branch=None` 时自动探测）：日志是逐日流水，
+    跨分支回顾时没有它就会把「dev 上做的事」当成 main 上做的。
+    """
     when = when or datetime.now()
     path = memory_dir() / "daily" / f"{when.strftime('%Y-%m-%d')}.md"
     if not str(text).strip():
@@ -311,8 +319,222 @@ def append_daily(text: str, when: Optional[datetime] = None) -> Tuple[bool, Path
     prefix = ""
     if not path.exists():
         prefix = f"# {when.strftime('%Y-%m-%d')}\n\n"
-    line = f"- [{when.strftime('%H:%M')}] {' '.join(str(text).strip().split())}\n"
+    br = (branch if branch is not None else _current_branch(Path.cwd())).strip()
+    tag = f" [git {br}]" if br else ""
+    line = f"- [{when.strftime('%H:%M')}]{tag} {' '.join(str(text).strip().split())}\n"
     return (_append_text(path, prefix + line)), path
+
+
+# --------------------------------------------------------------------------- #
+# 五轨记忆：条目级操作（分支感知 / 分层注入 / 归档维护）
+# --------------------------------------------------------------------------- #
+# 与 DSH 五轨对齐的口径（换成任何 agent 都能用同一套文件）：
+#   user    → USER.md                   每会话注入
+#   memory  → MEMORY.md                 每会话注入
+#   key     → projects/<id>/KEY.md      只在当前项目注入，并按 git 分支过滤
+#   project → projects/<id>/MEMORY.md   不注入，按需读取
+#   daily   → daily/<date>.md           不注入，按需读取
+# 条目格式：[id:xxxxxxxx] [YYYY-MM-DD] [git <分支>] 正文。
+# `[git <分支>]` 可缺省 = 全部分支可见；有标记则只在对应分支可见。
+BRANCH_TAG_RE = re.compile(r"^\[id:([0-9a-f]+)\]\s*\[[^\]]*\]\s*\[git\s+([^\]]+)\]")
+ENTRY_ID_RE = re.compile(r"^\[id:([0-9a-f]+)\]")
+SEP_LINE_RE = re.compile(r"^\s*§\s*$", re.M)
+
+
+def _current_branch(cwd: Optional[Path] = None) -> str:
+    """当前目录的 git 分支名；不在仓库里（或取不到）返回空串，调用方按「未知」处理。"""
+    try:
+        proc = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                              cwd=str(cwd or Path.cwd()), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=10)
+        if proc.returncode == 0:
+            name = (proc.stdout or "").strip()
+            return "" if name in ("HEAD", "") else name
+    except Exception:
+        pass
+    return ""
+
+
+def _entry_header(text: str) -> str:
+    """文件开头那段 HTML 注释（归档轨的说明头），保留它才不会被当成第一条记忆。"""
+    t = (text or "").lstrip("\ufeff").lstrip()
+    if not t.startswith("<!--"):
+        return ""
+    end = t.find("-->")
+    return (t[:end + 3] + "\n\n") if end >= 0 else ""
+
+
+def split_entries(text: str) -> List[str]:
+    """按单独一行的 `§` 切条目（跳过文件头的注释块）。"""
+    body = (text or "").lstrip("\ufeff")
+    hdr_end = 0
+    if body.lstrip().startswith("<!--"):
+        end = body.find("-->")
+        hdr_end = (end + 3) if end >= 0 else 0
+    return [p.strip() for p in SEP_LINE_RE.split(body[hdr_end:]) if p.strip()]
+
+
+def entry_branch(entry: str) -> str:
+    m = BRANCH_TAG_RE.match(entry or "")
+    return m.group(2).strip() if m else ""
+
+
+def entry_id(entry: str) -> str:
+    m = ENTRY_ID_RE.match(entry or "")
+    return m.group(1) if m else ""
+
+
+def entry_visible(entry: str, branch: str) -> bool:
+    """无分支标记=全部可见；有标记=只在当前分支可见。
+
+    当前分支未知（不在 git 仓库里）时只给无标记条目——宁可少注入，也不把
+    「别的分支的约定」当成当前分支的约定塞进上下文。
+    """
+    tagged = entry_branch(entry)
+    if not tagged:
+        return True
+    return bool(branch) and tagged == branch
+
+
+def read_entries(scope: str, project: Optional[str] = None) -> List[str]:
+    path = scope_file(scope, project)
+    if path is None or not path.exists():
+        return []
+    return split_entries(_read(path))
+
+
+def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -> bool:
+    """把条目列表写回文件：保留原文件头（或补 default_header），条目间用单独一行 `§` 分隔。"""
+    header = _entry_header(_read(path)) if path.exists() else ""
+    if not header:
+        header = default_header
+    body = "\n\n§\n\n".join(entries).strip()
+    text = header + (body + "\n" if body else "")
+    return _write(path, text)
+
+
+def _archive_target(scope: str, project: Optional[str] = None) -> Optional[Path]:
+    """主轨 -> 归档轨的落点；不支持的作用域返回 None。"""
+    if scope == "memory":
+        return memory_dir() / "MEMORY-archive.md"
+    if scope == "user":
+        return memory_dir() / "USER-archive.md"
+    if scope in ("key", "project"):
+        pid, _ = resolve_project(project)
+        base = memory_dir() / "projects" / pid
+        return base / ("KEY-archive.md" if scope == "key" else "MEMORY-archive.md")
+    return None
+
+
+def _match_entries(entries: List[str], ident: str) -> List[int]:
+    """按条目标识匹配：纯十六进制按 id 精确匹配，其余按**整条正文**精确匹配。
+
+    绝不按子串匹配——「短条目包含于长条目」时子串匹配会删错那条（实测踩过）。
+    """
+    needle = (ident or "").strip()
+    if not needle:
+        return []
+    if re.fullmatch(r"[0-9a-f]{4,16}", needle):
+        return [i for i, e in enumerate(entries) if entry_id(e) == needle]
+    return [i for i, e in enumerate(entries) if e == needle]
+
+
+def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[str, object]:
+    """把一条记忆从主轨移到对应归档轨（不再注入、保留备查）。"""
+    if scope in ("daily", "agents", "archive-memory", "archive-user"):
+        return {"ok": False, "reason": f"作用域 {scope} 不支持归档（可用：memory/user/key/project）"}
+    src = scope_file(scope, project)
+    dst = _archive_target(scope, project)
+    if src is None or dst is None:
+        return {"ok": False, "reason": f"作用域 {scope} 没有可用的归档轨"}
+    entries = read_entries(scope, project)
+    hits = _match_entries(entries, ident)
+    if not hits:
+        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或完整正文）"}
+    if len(hits) > 1:
+        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更完整的正文"}
+    moved = entries.pop(hits[0])
+    archived = split_entries(_read(dst)) if dst.exists() else []
+    archived.append(moved)
+    if not _rewrite_entries(dst, archived, default_header=ARCHIVE_HEADER):
+        return {"ok": False, "reason": f"写入归档轨失败，主轨未改动：{dst}"}
+    if not _rewrite_entries(src, entries):
+        return {"ok": False, "reason": f"归档已写入但主轨写回失败（同一内容现在两处都有）：{src}"}
+    return {"ok": True, "from": str(src), "to": str(dst), "moved": moved,
+            "message": f"已归档到 {dst.name}：{moved[:60]}"}
+
+
+def delete_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[str, object]:
+    """按精确匹配删除一条记忆（不可恢复；只删条目，不动同文件其它条目）。"""
+    src = scope_file(scope, project)
+    if src is None:
+        return {"ok": False, "reason": f"未知作用域 {scope}"}
+    entries = read_entries(scope, project)
+    hits = _match_entries(entries, ident)
+    if not hits:
+        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或完整正文）"}
+    if len(hits) > 1:
+        return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更完整的正文"}
+    removed = entries.pop(hits[0])
+    if not _rewrite_entries(src, entries):
+        return {"ok": False, "reason": f"写回失败，未删除：{src}"}
+    return {"ok": True, "removed": removed, "message": f"已删除：{removed[:60]}"}
+
+
+INJECT_PLAN = (
+    ("user", "用户档案"),
+    ("memory", "长期记忆"),
+    ("key", "项目关键记忆"),
+)
+
+
+def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
+                 budget: int = 6000) -> Dict[str, object]:
+    """拼出「会话开头要注入」的那一段：user + memory + 当前项目的 key（按分支过滤）。
+
+    daily 与 project 两轨**不注入**——它们是流水与工作日志，按需读取即可，塞进上下文
+    只会稀释真正要遵守的约定。预算按字符计，从最新条目往回取，超了就截断并报出。
+    """
+    br = (branch or "").strip()
+    if not br:
+        try:
+            cwd = Path(project).expanduser() if project and Path(str(project)).is_dir() else Path.cwd()
+        except Exception:
+            cwd = Path.cwd()
+        br = _current_branch(cwd)
+    pid, how = resolve_project(project)
+    used = 0
+    truncated = False
+    sections: List[Dict[str, object]] = []
+    for scope, title in INJECT_PLAN:
+        path = scope_file(scope, project)
+        all_entries = split_entries(_read(path)) if path and path.exists() else []
+        visible = [e for e in all_entries if entry_visible(e, br)]
+        picked: List[str] = []
+        for e in reversed(visible):        # 新条目优先保留
+            if used + len(e) > max(0, int(budget)):
+                truncated = True
+                break
+            picked.append(e)
+            used += len(e)
+        picked.reverse()
+        sections.append({"scope": scope, "title": title,
+                         "path": str(path) if path else "", "entries": picked,
+                         "visible": len(visible), "total": len(all_entries)})
+    lines = [f"<!-- auto-skills 五轨记忆注入 · 项目 {pid}（{how}） · 分支 {br or '未知'} "
+             f"· 预算 {budget} 字符 · 已用 {used} -->"]
+    for s in sections:
+        lines.append("")
+        lines.append(f"### {s['title']}")
+        if not s["entries"]:
+            lines.append("（无）")
+        for e in s["entries"]:
+            lines.append(f"- {e}")
+        if s["visible"] > len(s["entries"]):
+            lines.append(f"（共 {s['visible']} 条可见，按预算取最新 {len(s['entries'])} 条）")
+    text = "\n".join(lines).rstrip() + "\n"
+    return {"branch": br, "project": pid, "budget": budget, "used": used,
+            "truncated": truncated, "sections": sections, "text": text}
 
 
 # --------------------------------------------------------------------------- #
@@ -698,6 +920,7 @@ def status() -> Dict[str, object]:
         "bound_projects": len([k for k in data if k != "ids"]),
         "dsh_memories": str(dsh_memories()),
         "codex_agents": str(codex_agents()),
+        "current_branch": _current_branch(Path.cwd()),
     }
 
 
@@ -736,6 +959,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_app.add_argument("scope", choices=SCOPES)
     p_app.add_argument("--text", required=True)
     p_app.add_argument("--project", help="项目路径或 id")
+    p_app.add_argument("--branch", help="条目的 git 分支标记（缺省自动探测；不写=全部分支可见）")
+
+    p_inj = sub.add_parser("inject", help="生成会话开头要注入的记忆段（五轨分层：user+memory+key）")
+    p_inj.add_argument("--project", help="项目路径或 id（默认当前工作目录）")
+    p_inj.add_argument("--branch", help="KEY 条目按哪个分支过滤（缺省自动探测）")
+    p_inj.add_argument("--budget", type=int, default=6000, help="字符预算（默认 6000）")
+    p_inj.add_argument("--json", action="store_true", help="输出 JSON（含各轨条目）而不是 Markdown")
+
+    p_arc = sub.add_parser("archive", help="把一条记忆移到对应归档轨（按 id 或完整正文精确匹配）")
+    p_arc.add_argument("scope", choices=SCOPES)
+    p_arc.add_argument("ident", help="条目 id（8 位十六进制）或该条目的完整正文")
+    p_arc.add_argument("--project", help="项目路径或 id（project/key 作用域用）")
+
+    p_del = sub.add_parser("delete", help="删除一条记忆（按 id 或完整正文精确匹配）")
+    p_del.add_argument("scope", choices=SCOPES)
+    p_del.add_argument("ident", help="条目 id 或完整正文")
+    p_del.add_argument("--project", help="项目路径或 id")
 
     p_search = sub.add_parser("search", help="跨文件搜索")
     p_search.add_argument("keyword")
@@ -813,18 +1053,35 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "append":
         if args.scope == "daily":
-            ok, path = append_daily(args.text)
+            ok, path = append_daily(args.text, branch=args.branch)
         else:
             path = scope_file(args.scope, args.project)
             if path is None:
                 print(f"[ERROR] 未知作用域: {args.scope}")
                 return 2
-            ok = append_entry(path, args.text)
+            ok = append_entry(path, args.text, branch=(args.branch or ""))
         if not ok:
             print("[ERROR] 追加失败（空文本或写入异常）")
             return 1
         journal_record("memory", ok=True, action="append", scope=args.scope, target=str(path))
         print(f"[OK] 已追加 -> {path}")
+        return 0
+
+    if args.cmd == "inject":
+        data = inject_build(args.project, args.branch, args.budget)
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(data["text"], end="")
+        return 0
+
+    if args.cmd in ("archive", "delete"):
+        fn = archive_entry if args.cmd == "archive" else delete_entry
+        res = fn(args.scope, args.ident, args.project)
+        if not res.get("ok"):
+            print(f"[ERROR] {res.get('reason')}")
+            return 1
+        print(f"[OK] {res.get('message')}")
         return 0
 
     if args.cmd == "search":

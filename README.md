@@ -55,7 +55,7 @@ auto-skills/
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
 │   ├── skill_usage.py      # 内部子技能调用统计：每次路由派发了哪几个成员、各被派发多少次（--days/--json/--top），落 .evolution/stats/；每记一次即自动推送私有库（sync_evolution.auto_sync_private_evolution，后台执行不阻塞调用）
-│   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
+│   ├── agent_memory.py     # 跨 agent 私有记忆层：五轨（user/memory/key/project/daily）读写 + 分层注入 + 分支过滤 + 归档/删除 + 导入导出
 │   ├── project_registry.py # 跨 Agent 项目登记库：每次调用自动登记（模糊名/核心要点/阶段/机器指纹/推送回执），换 Agent 或换机器可接手
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 8 大主流推送渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
@@ -84,7 +84,7 @@ auto-skills/
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 推送前九类快照）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，74 项）
 │   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁、上传锁只由 --auto 子进程持有且环境 token 不得绕过）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
 │   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
@@ -465,7 +465,27 @@ python scripts/agent_memory.py import          # 从 agent 目录导入（幂等
   `KEY-archive.md`、`daily/*.md`、`USER.md`、`MEMORY.md`、`USER-archive.md`、`MEMORY-archive.md`、
   `AGENTS.md` 快照进 `memory/` 再一起提交推送。`journal=False` 是硬约束（日志本身要被提交，
   写早了一步就会让每轮都「看起来有改动」）；改动判定先比内容再比 mtime（DSH 每轮重写当天日志）。
-- **格式与 DSH 一致**：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，条目之间单独一行 `§`，两边读同一份文件不打架。
+- **格式与 DSH 一致**：`[id:xxxxxxxx] [YYYY-MM-DD] [git <分支>] 正文`，条目之间单独一行 `§`，两边读同一份文件不打架。
+
+### 五轨能力：分层注入 / 分支感知 / 归档
+
+| 轨 | 文件 | 注入 | 用途 |
+|---|---|---|---|
+| user | `USER.md`（+`USER-archive.md`） | 每会话 | 用户偏好 |
+| memory | `MEMORY.md`（+`MEMORY-archive.md`） | 每会话 | 全局事实 |
+| key | `projects/<id>/KEY.md`（+`KEY-archive.md`） | 仅当前项目、按分支过滤 | 项目约定 |
+| project | `projects/<id>/MEMORY.md` | 不注入 | 进展流水 |
+| daily | `daily/<date>.md` | 不注入 | 当天日报 |
+
+```bash
+python scripts/agent_memory.py inject --project . --budget 6000     # 会话开头注入段
+python scripts/agent_memory.py inject --json --branch dev            # 按分支过滤 KEY
+python scripts/agent_memory.py append key --project . --text "..." --branch dev
+python scripts/agent_memory.py archive memory <id或完整正文>          # 移到归档轨
+python scripts/agent_memory.py delete memory <id或完整正文>           # 精确删除
+```
+条目 `[git <分支>]` 可缺省=全部分支可见；当前分支未知时只注入无标记条目。归档/删除按
+`id` 或**整条正文**精确匹配（子串不算），预算按字符从最新往回取、超了标 `truncated`。
 
 本机实测（2026-12-01）：私有库现跟踪 134 个记忆文件 —— 77 篇日记、48 个项目文件
 （`KEY.md` / `MEMORY.md` / `KEY-archive.md`）、全局记忆与用户档案各含归档轨、共享 `AGENTS.md`；
