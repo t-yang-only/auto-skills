@@ -1236,6 +1236,15 @@ def main() -> int:
         (src25 / "daily" / "DAY.MD").write_text("# upper\n", encoding="utf-8")
         rels25 = [r for _q, r in am._rel_files(src25)]
         check("daily 下大写 .MD 也被当作记忆文件", rels25 == ["daily/DAY.MD"], rels25)
+
+        # (q) append 只接受「按 § 分条」的轨：agents / 归档轨写进去就再也管不了
+        before_agents = (mem20 / "AGENTS.md").read_text(encoding="utf-8")
+        rc_ag = am.main(["append", "agents", "--text", "不该写进去"])
+        rc_ar = am.main(["append", "archive-memory", "--text", "也不该写"])
+        check("append agents / archive-memory 被拒绝且文件未变",
+              rc_ag == 1 and rc_ar == 1
+              and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == before_agents,
+              (rc_ag, rc_ar))
     finally:
         am.memory_dir = _orig_md
 

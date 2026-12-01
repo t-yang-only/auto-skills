@@ -1483,6 +1483,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "append":
+        if args.scope in ("agents", "archive-memory", "archive-user"):
+            # 这三轨是「整份文件」：AGENTS.md 是共享规则，两轨归档是归档动作的目的地。
+            # 往里追加 § 条目会破坏文件格式，而 delete/archive 又不接受这些作用域——
+            # 写进去就永远管不了（可用性验收实测：append agents 成功、delete 拒绝）。
+            print(f"[ERROR] {args.scope} 不支持按条目追加（整份文件）："
+                  f"规则用 import-agents 同步，归档用 archive 移入")
+            return 1
         if args.scope == "daily":
             ok, path = append_daily(args.text, branch=args.branch)
         else:
