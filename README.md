@@ -54,7 +54,9 @@ auto-skills/
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
+│   ├── skill_usage.py      # 内部子技能调用统计：每次路由派发了哪几个成员、各被派发多少次（--days/--json/--top），落 .evolution/stats/；每记一次即自动推送私有库（sync_evolution.auto_sync_private_evolution，后台执行不阻塞调用）
 │   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
+│   ├── project_registry.py # 跨 Agent 项目登记库：每次调用自动登记（模糊名/核心要点/阶段/机器指纹/推送回执），换 Agent 或换机器可接手
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 8 大主流推送渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -64,6 +66,7 @@ auto-skills/
 │   ├── sync_skill_counts.py# 文档技能计数自动同步（13 个锚点）
 │   ├── _test_registry.py   # 回归：台账 / 计数 / 占位 / 树成员一致性
 │   ├── _test_failover.py   # 回归：落库容错三层（熔断 / 暂存 / 补传）
+│   ├── _test_db_disabled.py # 回归：落库停用态（关闭时不写库 / 不刷错误日志 / 不消耗暂存，含变异检查）
 │   ├── _test_doc_tree_guards.py # 守卫的守卫：破坏文档树必须让断言变红（防断言失效）
 │   ├── hk_channel.py       # 远端主机自愈通道（直连 ↔ 国内跳板自动切换）
 │   ├── hk_link_live.py     # Hermes→本地节点链路端到端在线检测与自检
@@ -80,7 +83,10 @@ auto-skills/
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 冲突与非冲突两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 同步开关默认关）
+│   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 推送前九类快照）
+│   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
+│   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
@@ -404,6 +410,30 @@ python scripts/auto_router.py journal --note "某个结论" --tags 约定
 - **日志失败不影响主流程**：`record()` 吞异常返回 `False`，一条记录没有一次同步重要。
 - **失败也记**：`ok=False` + `error` 让「没同步」和「同步失败」事后能分清。
 
+### 项目登记库：换 Agent、换机器也能接手
+
+`agent_word/` 只记「本机本仓库这个任务谁在做」。换 Agent / 换机器时真正要问的是：
+这个项目干什么、上一轮停在哪、哪台机器跑的、推没推到 GitHub。这些由
+**`.evolution/registry/`**（随私有库上云）回答，且**不需要谁记得登记**——它挂在必经路径上：
+
+| 触发点 | 阶段 |
+|---|---|
+| `auto_router.py` 路由判定 | `route` |
+| `nm_register` 认领（成功/被占/文件冲突都记） | `claim` |
+| `nm_register` 完成 / 释放 | `done` / `release` |
+| `sync_evolution.py` 推送成功 | `push`（推到哪个库、哪个 commit） |
+
+```bash
+python scripts/project_registry.py find 点餐          # 模糊检索（别名都能命中）
+python scripts/project_registry.py show --project .    # 接手摘要
+python scripts/project_registry.py rebuild             # 视图冲突时从事件流重算
+python scripts/project_registry.py doctor
+```
+
+三个要点：**事件流只追加、其余全是派生视图**（冲突重建即可）；**`pid` 只由 git 远端/路径
+派生、不含项目名**（同一个仓库在两台机器克隆会合并成同一个项目）；**一机一文件**
+（`events-<host>.jsonl`），`.gitignore` 只排除本机推送水位与失败留痕。
+
 ---
 
 ## 🧠 跨 Agent 私有记忆层 (Shared Agent Memory)
@@ -425,13 +455,20 @@ python scripts/agent_memory.py import          # 从 agent 目录导入（幂等
 - **白名单导入**：只收 `MEMORY.md` / `USER.md` / `*-archive.md` / `TODOS-*.md` / `daily/*.md` /
   `projects/<id>/{MEMORY,KEY}*.md`。`prompts.json`(9.9MB)、`*.bak-*`、`session-orch/`、项目级嵌套 `.git`
   一律不进私有库（会撑爆，或在 git 里变成子仓库引用）。
-- **跨端同步默认关闭**：开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`。关着时
-  `sync_evolution.py` 把 `memory/` 写进本机 `.git/info/exclude`（不动共享的 `.gitignore`），
-  所以「记忆照常读写、但不提交不推送」；打开后才随私有库走。
+- **跨端同步默认关闭，本机已开**：开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`。关闭时
+  有两道闸：`.git/info/exclude` 里写 `memory/`（本机生效、不动共享 `.gitignore`），**外加 pathspec
+  `:(exclude)memory` 同时作用在 `git add -A` 与 `git status` 上**。第二道是必需的——`info/exclude`
+  只对未跟踪文件有效，`memory/` 一旦入库（开过同步就是已跟踪），关开关也拦不住 `git add -A`。
+- **打开后，「调用即推送」会把 DSH 的九类记忆一起带上私有库**：每轮同步在 `git add -A` 之前先跑
+  `agent_memory.pull_from_dsh(journal=False)`，把项目日志 `projects/<id>/MEMORY.md`、`KEY.md`、
+  `KEY-archive.md`、`daily/*.md`、`USER.md`、`MEMORY.md`、`USER-archive.md`、`MEMORY-archive.md`、
+  `AGENTS.md` 快照进 `memory/` 再一起提交推送。`journal=False` 是硬约束（日志本身要被提交，
+  写早了一步就会让每轮都「看起来有改动」）；改动判定先比内容再比 mtime（DSH 每轮重写当天日志）。
 - **格式与 DSH 一致**：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，条目之间单独一行 `§`，两边读同一份文件不打架。
 
-本机实测：导入 104 个文件（29 个项目 + 58 篇日记 + 全局记忆/用户档案 + 共享 `AGENTS.md`），
-开关双向验证通过（关→`memory/` 0 行；开→`?? memory/`；改回关→0 行）。
+本机实测（2026-12-01）：私有库现跟踪 134 个记忆文件 —— 77 篇日记、48 个项目文件
+（`KEY.md` / `MEMORY.md` / `KEY-archive.md`）、全局记忆与用户档案各含归档轨、共享 `AGENTS.md`；
+连续两次同步第二次零提交（幂等）；新建一条项目 `KEY.md` 后一次同步即上云、HEAD 与 origin 齐平。
 
 ---
 

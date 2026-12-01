@@ -49,7 +49,9 @@ auto-skills/
 │   ├── nm_register.py      # 原生内置：多 Agent 原子任务认领、排他租约锁与台账维护
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库一键同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、上传私有库、记忆四类动作的追加记录与查询
+│   ├── skill_usage.py      # 内部子技能调用统计：每次路由派发了哪几个成员、各被派发多少次（--days/--json/--top），落 .evolution/stats/；每记一次即自动推送私有库（sync_evolution.auto_sync_private_evolution，后台执行不阻塞调用）
 │   ├── agent_memory.py     # 跨 agent 私有记忆层：任意 agent 共用的长期记忆/用户档案/项目关键记忆（读写/导入/导出/同步开关）
+│   ├── project_registry.py # 跨 Agent 项目登记库：每次调用自动登记（模糊名/核心要点/阶段/机器指纹/推送回执），换 Agent 或换机器可接手
 │   ├── notify_push.py      # 多渠道消息同步中心 (支持 Server酱/企微/飞书/钉钉等8大渠道)
 │   ├── git_push_notify.py  # 自动化 Git 提交、推送与多渠道广播联动
 │   ├── obsidian_bridge.py  # Obsidian 本地/在线双模知识库自适应同步桥梁
@@ -59,6 +61,7 @@ auto-skills/
 │   ├── sync_skill_counts.py# 文档技能计数自动同步（13 个锚点）
 │   ├── _test_registry.py   # 回归：台账 / 计数 / 占位 / 树成员一致性
 │   ├── _test_failover.py   # 回归：落库容错三层（熔断 / 暂存 / 补传）
+│   ├── _test_db_disabled.py # 回归：落库停用态（关闭时不写库 / 不刷错误日志 / 不消耗暂存，含变异检查）
 │   ├── _test_doc_tree_guards.py # 守卫的守卫：破坏文档树必须让断言变红（防断言失效）
 │   ├── hk_channel.py       # 远端主机自愈通道（直连 ↔ 国内跳板自动切换）
 │   ├── hk_link_live.py     # Hermes→本地节点链路端到端在线检测与自检
@@ -75,7 +78,10 @@ auto-skills/
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 同步开关默认关）
+│   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 推送前九类快照）
+│   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
+│   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_undefined_names.py # 回归：静态守卫——函数里用了但模块内从未定义/导入的名字（自带变异检查）
@@ -472,11 +478,62 @@ python scripts/auto_router.py journal --note "结论：xxx" --tags 约定,踩坑
 3. **失败也要记** —— `ok=False` + `error` 比「什么都没有」有用：「今天没同步」与
    「同步失败了」事后必须能分清，这正是原先只 print 一行的问题所在。
 
+### 8.3 项目登记库：换 Agent、换机器也能接手
+
+`nm-skills` 的台账只回答「本机、本仓库的这个任务现在谁在做」。换一个 Agent、换一台机器时，
+最先要问的却是：这个项目是干什么的、上一轮停在哪、这些事实是哪台机器跑出来的、后来推没推到
+GitHub、跟哪个库。这三件事由 **`.evolution/registry/`**（随私有库上云）回答。
+
+它挂在既有必经路径上，**不需要使用者记得登记**：
+
+| 触发点 | 阶段 | 记了什么 |
+|---|---|---|
+| `auto_router.py` 每次路由判定 | `route` | 任务原话、档位、成员计划 |
+| `nm_register.claim_task_atomic` | `claim` | 任务号、涉及文件、租约，**成功/被占/文件冲突三种结局都记** |
+| `nm_register.complete_task_atomic` | `done` | 改动、文件、用到的 Skill/工具 |
+| `nm_register.release_task_atomic` | `release` | 放弃原因 |
+| `sync_evolution.py` 推送成功 | `push` | 推到了哪个 GitHub 库、哪个 commit |
+
+```bash
+python scripts/project_registry.py find 点餐            # 模糊检索（不同 Agent 的叫法都能命中）
+python scripts/project_registry.py show --project .      # 打印接手摘要（profile.md）
+python scripts/project_registry.py event --stage note --project . --note "迁移卡在 X"
+python scripts/project_registry.py list --limit 20
+python scripts/project_registry.py rebuild                # 视图被合并搞乱时从事件流重算
+python scripts/project_registry.py doctor
+```
+
+四条设计取舍（每条都对应一个具体的翻车模式）：
+
+1. **事件流是唯一事实源**：`events-<主机名>.jsonl` 只追加；`project.json` / `profile.md` /
+   `index/*` 全是派生视图。多端 git 合并冲突只可能落在派生物上，`rebuild` 一次即对齐。
+2. **`pid` 只由身份派生、不含项目名**：git 远端归一后取 sha1，同一个仓库在两台机器克隆
+   下来会落到同一个 `pid`；把名字编进 `pid` 会让「shop-app」和「点餐系统」分裂成两个项目、
+   事件流各写一半（回归 `T8`/`T10b` 专门守这条）。
+3. **一机一文件**（同操作日志）：`events-<host>.jsonl`、`index/*-<host>.jsonl`。
+   `.gitignore` 只排除 `.push-<host>.json`（本机推送水位）与 `.errors-<host>.log`（失败留痕）。
+4. **登记失败绝不影响主流程**：钩子内部吞异常返回 `False`，`claim`/`route`/`done` 永远先
+   保证自己的返回值；失败写 `.errors-<host>.log`，由 `doctor` 暴露（不做静默黑洞）。
+   要关掉登记：`AUTO_SKILLS_REGISTRY_DISABLE=1`（本进程），或
+   `.evolution/config.yaml` 写 `registry: {enabled: false}`（落盘、下次生效）。
+
+目录规划（库可以无限长，按哈希分片，单目录不会被撑爆）：
+
+```
+.evolution/registry/
+├── hosts/<host>.json                       # 主机名 / IP / 系统 / 首次 / 最后活跃
+├── projects/<sha1前2位>/<sha1前10位>/      # 分片
+│   ├── project.json                        # 派生快照（可重建）
+│   ├── profile.md                          # 接手入口（人/Agent 都读这个）
+│   └── events-<host>.jsonl                 # 事实源（只追加，永不重写）
+└── index/{projects,aliases}-<host>.jsonl   # 快速检索（跨机器合并读取）
+```
+
 ---
 
 ## 9. 回归测试与自检 (Regression & Self-Check)
 
-改动本仓库后跑这四条，它们是**可执行的判据**，不是说明文字：
+改动本仓库后跑这五条，它们是**可执行的判据**，不是说明文字：
 
 ```bash
 # 1) 台账与文档一致性
@@ -488,7 +545,10 @@ python scripts/_test_failover.py
 # 3) 守卫的守卫：破坏文档/台账必须让上面第 1 条变红
 python scripts/_test_doc_tree_guards.py
 
-# 4) 部署同步：改了仓库还要分发到各 harness，否则改动不生效
+# 4) 项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 隔离零污染）
+python scripts/_test_project_registry.py
+
+# 5) 部署同步：改了仓库还要分发到各 harness，否则改动不生效
 python scripts/wizard_setup.py --deploy       # 重建快照 / 重新分发
 python scripts/wizard_setup.py --check-deploy # 只检查（陈旧/失效/含凭据时 exit 1）
 ```
@@ -664,7 +724,7 @@ agent 同一套入口。
 ├── USER.md              # 用户档案
 ├── MEMORY-archive.md    # 归档轨（主文件被替换/过期的旧条目）
 ├── USER-archive.md
-├── AGENTS.md            # 跨 agent 共享规则（收录自 ~/.codex/AGENTS.md）
+├── AGENTS.md            # 跨 agent 共享规则（优先收录 ~/.dsh/AGENTS.md，没有才用 ~/.codex/AGENTS.md）
 ├── daily/YYYY-MM-DD.md  # 每日日志：一天一个文件
 └── projects/<id>/       # 项目级 MEMORY.md / KEY.md / *-archive.md
 ```
@@ -677,7 +737,7 @@ python scripts/agent_memory.py append project --project "D:\\Github" --text "项
 python scripts/agent_memory.py search 污染清理         # 跨文件搜索，输出 相对路径:行号
 python scripts/agent_memory.py import                 # 从 agent 目录导入（幂等）
 python scripts/agent_memory.py export                 # 写回 agent 目录（私有层为准，覆盖前留档）
-python scripts/agent_memory.py import-agents          # 收录 ~/.codex/AGENTS.md 为共享规则
+python scripts/agent_memory.py import-agents          # 收录全局规则（优先 ~/.dsh/AGENTS.md）
 python scripts/agent_memory.py config --set sync.enabled=true
 ```
 
@@ -689,10 +749,26 @@ python scripts/agent_memory.py config --set sync.enabled=true
   `TODOS-*.md` / `daily/*.md` / `projects/<id>/{MEMORY,KEY}*.md`。DSH 的 `prompts.json`（9.9MB）、
   `*.bak-*`、`session-orch/`、以及 3 个项目级嵌套 `.git` 一律不进来 —— 它们要么是运行期状态，要么会把
   私有库撑爆，要么会在 git 里变成子仓库引用（gitlink）。黑名单的宿命就是漏，所以只写白名单。
-- **跨端同步默认关闭**。开关是 `memory/config.yaml` 的 `sync.enabled`；关闭时 `sync_evolution.py` 在
-  `git add -A` 之前把 `memory/` 写进 `.git/info/exclude`（**本机生效**），而不是写进 `.gitignore`
-  —— 后者是被同步的文件，写进去以后任何一台机器打开开关都会被挡住，改动本身还会进 diff。
-  双向验证：关闭时 `git status` 里 `memory/` 为 0 行；打开时出现 `?? memory/`；改回关闭后重新为 0 行。
+- **跨端同步默认关闭，本机已开**。开关是 `memory/config.yaml` 的 `sync.enabled`（默认 `false`，
+  新装机器不会悄悄把记忆推到别人的库里）。关闭时有两道闸，缺一不可：
+  ① `.git/info/exclude` 写入 `memory/`（**本机生效**，而不是写进被同步的 `.gitignore`——那样任何
+  一台机器打开开关都会被挡住、改动本身还会进 diff）；② **pathspec `:(exclude)memory` 同时作用在
+  `git add -A` 与 `git status` 上**。为什么必须要第二道：**info/exclude 只对未跟踪文件有效**，
+  而 `memory/` 一旦入库（用户开过同步就是已跟踪），关开关也拦不住 `git add -A` 把改动提交上去
+  ——这个漏洞被独立复查抓到过。只在 add 上挡、不在 status 上挡也不行：工作区会永远显示「有改动」，
+  `has_changes` 恒真、`did_work` 判空失效，噪音提交立刻回来。
+  判据（`_test_auto_sync_lock.py` 的 T9，含反向对照与两处变异检查）：关闭态下改一个**已跟踪**的
+  `memory/MEMORY.md`，`git status --porcelain` 全量能看到它、但带 pathspec 的 status 是 0 行、
+  `diff --cached` 里没有它、回执补轮照常成功；切回开启态同一处改动立刻进暂存。
+- **打开同步后，「调用即推送」会把 DSH 的九类记忆一起带上私有库**：每次 `sync_private_evolution`
+  在 `git add -A` **之前**调 `agent_memory.pull_from_dsh(journal=False)`，把
+  `projects/<id>/MEMORY.md`（项目日志）、`KEY.md`、`KEY-archive.md`、`daily/*.md`、`USER.md`、
+  `MEMORY.md`、`USER-archive.md`、`MEMORY-archive.md`、`AGENTS.md` 快照进 `memory/`，
+  再由同一轮 add+commit+push 上云。三条硬约束：① `journal=False`——import 里那句
+  `journal_record` 写的是 `journal/`，而 `journal/` 本身要被提交，写在 `git add -A` 之前就等于
+  「本轮必然有改动」，`did_work` 的判空守卫会失效、并发后到者每轮凭空产一个纯噪音提交；
+  ② **先比内容再比 mtime**——DSH 每轮都重写当天日志，只看 mtime 会把「内容没变只被 touch」
+  也算成一次改动；③ 快照失败只告警、绝不阻断其余内容推送。
 - **写入是追加式**，条目与 DSH 同格式：`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，条目之间单独一行 `§`。
   两个 agent 读同一份文件时格式不打架。
 
@@ -713,5 +789,7 @@ python scripts/agent_memory.py config --set sync.enabled=true
   对齐，而不是靠共享同一个目录。
 - 首次导入的坑：`init` 建的空 `MEMORY.md` / `USER.md` mtime 必然比源文件新，若只按 mtime 判会**永久挡住**
   真实内容。判据是「空占位（size=0）不算已有内容」，用例在 `_test_agent_memory.py` 第 6 段。
-- `~/.dsh/AGENTS.md` 在本机并不存在（实测），真正的规则文件是 `~/.codex/AGENTS.md`；`import-agents`
-  以它为准，路径可在 `config.yaml` 的 `agents.codex_agents` 改。
+- `~/.dsh/AGENTS.md` 是本机**真实在用**的全局规则（所有工作区生效），`import-agents` 以它为准；
+  `~/.dsh/AGENTS.md` 不存在时才退回 `~/.codex/AGENTS.md`。两者路径都能在 `config.yaml` 的
+  `agents.dsh_agents` / `agents.codex_agents` 改。（早前版本记的是「`~/.dsh/AGENTS.md` 不存在」，
+  那是当年的实测，现已不成立。）
