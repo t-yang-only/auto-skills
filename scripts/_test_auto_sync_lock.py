@@ -248,6 +248,43 @@ def main():
             except Exception:
                 pass
 
+        print("\n[T20] SYNC_DISABLE 按真值判（写 0/false 视为「明确没禁用」）")
+        # 非空即真会把 `AUTO_SKILLS_SYNC_DISABLE=0` 当成禁用——一个显式的 false 静默
+        # 关掉上传，事后只能靠「为什么这轮没同步」去猜。
+        se.EVOLUTION_DIR = tmp
+        spawned20 = {}
+
+        class _FakeProc20(object):
+            pid = 4343
+
+        def _fake_popen20(argv, **kwargs):
+            spawned20["argv"] = list(argv)
+            return _FakeProc20()
+
+        real_sub20 = se.subprocess
+        real_remote20 = se.get_private_remote_url
+        try:
+            se.subprocess = types.SimpleNamespace(Popen=_fake_popen20,
+                                                 DEVNULL=subprocess.DEVNULL)
+            se.get_private_remote_url = lambda: "https://example.invalid/private.git"
+            for val, expect in (("0", True), ("false", True), ("1", False), ("", True)):
+                if val:
+                    os.environ["AUTO_SKILLS_SYNC_DISABLE"] = val
+                    label = val
+                else:
+                    os.environ.pop("AUTO_SKILLS_SYNC_DISABLE", None)
+                    label = "<unset>"
+                r = se.auto_sync_private_evolution()
+                ck("SYNC_DISABLE=%s => 派生=%s" % (label, expect), r is expect, r)
+        finally:
+            se.subprocess = real_sub20
+            se.get_private_remote_url = real_remote20
+            os.environ.pop("AUTO_SKILLS_SYNC_DISABLE", None)
+            try:
+                (tmp / se.AUTO_SYNC_LOCK).unlink()
+            except Exception:
+                pass
+
         # -- 回执补轮（真 git 仓库，真 origin）------------------------------ #
         print("\n[T5] 回执补轮：只认回执路径，且真的推上 origin")
         git_ok = _git(["--version"], tmp).returncode == 0

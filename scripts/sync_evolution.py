@@ -963,11 +963,18 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
     try:
         # 隔离信号一个都不能漏：漏一个就把测试数据写进真私有库并推上 GitHub。
         # REGISTRY_DIR 尤其危险 —— _test_registry.py 只隔离它，却会真跑 route。
+        # 这五个都是**路径型**变量：非空即代表被隔离。
         for env in ("AUTO_SKILLS_DB_ISOLATE", "AUTO_SKILLS_STATS_DIR",
                     "AUTO_SKILLS_JOURNAL_DIR", "AUTO_SKILLS_REGISTRY_DIR",
-                    "AUTO_SKILLS_MEMORY_DIR", "AUTO_SKILLS_SYNC_DISABLE"):
+                    "AUTO_SKILLS_MEMORY_DIR"):
             if (os.environ.get(env) or "").strip():
                 return False
+        # SYNC_DISABLE 是**开关型**变量，必须按真值判、不能按「非空即真」：
+        # 显式写 `AUTO_SKILLS_SYNC_DISABLE=0`（或 false/off）的意思是「明确没禁用」，
+        # 当成禁用等于让一个 false 静默关掉上传，事后完全看不出为什么没同步。
+        if str(os.environ.get("AUTO_SKILLS_SYNC_DISABLE") or "").strip().lower() in (
+                "1", "true", "yes", "on", "y"):
+            return False
         if not get_private_remote_url():
             return False
         # 父进程不抢锁、也不把任何 token 交给子进程（见 docstring 第 3 条）：
