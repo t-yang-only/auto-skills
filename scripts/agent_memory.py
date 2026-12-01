@@ -163,6 +163,11 @@ def _inside_memory(path: Path) -> bool:
 def _expected_parent(root_res: Path, rel: str) -> Optional[Path]:
     """rel 应当落在哪个目录（**按字面拼**，不 resolve）。非记忆形状返回 None。"""
     parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        # `daily/.` / `daily/..` 一律拒绝。这是**纵深防御**：全路径比较本身已能挡住
+        # （`want` 保留未解析的 `..`，与解析后的 actual 不等）——变异 M33 实测 175/175
+        # 仍全绿，故不把它当独立守卫；保留是为了「比较方式以后改宽」时仍有这道闸。
+        return None
     if len(parts) == 1 and parts[0] not in (".", ".."):
         return root_res
     if len(parts) == 2 and parts[0] == "daily":
@@ -188,7 +193,7 @@ def _landing(rel: str) -> Optional[Path]:
     root_res = memory_dir().resolve()
     exp = _expected_parent(root_res, rel)
     if exp is None:
-        print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}")
+        print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}", file=sys.stderr)
         return None
     path = memory_dir() / rel
     want = exp / Path(rel).name
@@ -211,7 +216,9 @@ def _landing(rel: str) -> Optional[Path]:
     except OSError as exc:
         print(f"[ERROR] 落点无法探测，拒绝写入: {path}: {exc}", file=sys.stderr)
         return None
-    if st is not None and (path.is_symlink() or getattr(st, "st_nlink", 1) > 1):
+    # is_symlink 不能挂在 `st is not None` 之下：悬空链接的 stat() 抛 FileNotFoundError，
+    # 那样就永远跳过 symlink 检查（第 22 轮复核指出）。
+    if path.is_symlink() or (st is not None and getattr(st, "st_nlink", 1) > 1):
         # 硬链接（NTFS 上无管理员也能建）resolve 看不出来，写进去等于写到层外那个文件；
         # symlink 已被上面的全路径比较挡住，这里再判一次防平台差异。
         print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
@@ -384,7 +391,12 @@ def ensure_layout() -> List[str]:
     for sub in ("daily", "projects"):
         d = root / sub
         if not d.exists():
-            d.mkdir(parents=True, exist_ok=True)
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                # 悬空 junction / 权限问题：不要在这里抛栈（否则 init 直接失败）。
+                print(f"[ERROR] 目录创建失败 {sub}/: {exc}", file=sys.stderr)
+                continue
             created.append(f"{sub}/")
     if not (root / "config.yaml").exists():
         if _write(root / "config.yaml", DEFAULT_CONFIG):
@@ -927,7 +939,10 @@ def load_index(strict: bool = False) -> Dict[str, Dict[str, str]]:
             raise OSError(f"index.json 不是合法 JSON（{exc.msg}），拒绝当作空索引") from exc
         print("[ERROR] index.json 损坏，按空索引继续（不写回）", file=sys.stderr)
         return {"projects": {}}
-    if not isinstance(data, dict) or not isinstance(data.get("projects", {}), dict):
+    if (not isinstance(data, dict)
+            or not isinstance(data.get("projects", {}), dict)
+            or not isinstance(data.get("ids", {}), dict)
+            or not isinstance((data.get("projects") or {}).get("ids", {}), dict)):
         if strict:
             raise OSError("index.json 结构异常（projects 不是对象），拒绝当作空索引")
         print("[ERROR] index.json 结构异常，按空索引继续（不写回）", file=sys.stderr)
@@ -1180,8 +1195,8 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 "archived_dropped": 0}
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
-    _archive_delta = False       # 归档轨并集后是否真有新条目（有就不按 mtime 跳过）
     for f, rel in _rel_files(src, stats):
+        _archive_delta = False   # 每个文件独立：上一份归档的增量不能影响下一份的 mtime 判断
         bad_seg = _bad_project_seg(rel)
         if bad_seg is not None:
             # 不合规的项目名不能落盘：落地目录与 scope_file 的寻址规则不同源，
@@ -1212,9 +1227,14 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         if rel.endswith("-archive.md") and not force:
             # `--force` 是「我要照源侧覆盖」的逃生口：此时不做并集（否则永远清不掉）。
             merged = _merge_archive(target_text, src_text)
-            if merged != src_text:
-                src_text = merged       # 并集：对面独有的归档条目不能被覆盖掉
-                _archive_delta = True
+            if merged == target_text:
+                # 目标已含并集：直接算「无需改动」。不能拿 merged 与 **源** 比——
+                # 目标={A} 较新、源={A,B} 较旧时 merged 恰好等于源，会被 mtime 判成跳过，
+                # B 永远进不来（第 22 轮复核实测）。
+                stats["skipped"] += 1
+                continue
+            src_text = merged           # 并集：对面独有的归档条目不能被覆盖掉
+            _archive_delta = True
         if target.exists() and not force:
             # 空来源绝不覆盖有内容的私有层：DSH 侧被重置/清空（升级、重建 memories、
             # 写坏成 0 字节）时，这条快照会把已同步的记忆清空并推送上去，是单向且
@@ -1309,8 +1329,8 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
         # 把它当失败会让「再导一次」永远非零退出。
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
-    _archive_delta = False       # 归档轨并集后是否真有新条目（有就不按 mtime 跳过）
     for f, rel in _rel_files(memory_dir(), stats):
+        _archive_delta = False   # 每个文件独立（同 import）
         out = dst / rel
         try:
             src_text = _read_source(f)

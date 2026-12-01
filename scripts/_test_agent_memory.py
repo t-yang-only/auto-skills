@@ -1575,6 +1575,54 @@ def main() -> int:
             check("未闭合注释头时仍能切出条目（不被当成整份前言）",
                   len(am.split_entries(_broken)) == 1
                   and "有内容条目" in am.split_entries(_broken)[0], am.split_entries(_broken))
+
+            # (an) 归档增量不得跨文件泄漏：前一份归档通了，后面的项目 KEY 不能被旧源覆盖
+            _src_an = _base_b / "srcan"; (_src_an / "projects" / "p1").mkdir(parents=True)
+            (_mem_b / "projects" / "p1").mkdir(parents=True, exist_ok=True)
+            (_src_an / "MEMORY-archive.md").write_text(
+                _hdr_am + "\n§\n\n[id:an01aaaa] [2026-01-01] 源侧归档B\n", encoding="utf-8")
+            (_mem_b / "MEMORY-archive.md").write_text(
+                _hdr_am + "\n§\n\n[id:an02bbbb] [2026-01-01] 本地归档A\n", encoding="utf-8")
+            (_src_an / "projects" / "p1" / "KEY.md").write_text("OLDER_DSH_KEY\n", encoding="utf-8")
+            (_mem_b / "projects" / "p1" / "KEY.md").write_text("NEW_LOCAL_KEY\n", encoding="utf-8")
+            _old_t = time.time() - 3600
+            os.utime(_src_an / "projects" / "p1" / "KEY.md", (_old_t, _old_t))
+            _st_an = am.import_from(_src_an, journal=False)
+            check("归档增量不跨文件泄漏（较新的本地项目 KEY 不被旧源覆盖）",
+                  (_mem_b / "projects" / "p1" / "KEY.md").read_text(encoding="utf-8") == "NEW_LOCAL_KEY\n",
+                  _st_an)
+
+            # (ao) 归档并集：目标={A} 较新、源={A,B} 较旧 → B 仍必须并入
+            _src_ao = _base_b / "srcao"; _src_ao.mkdir()
+            (_mem_b / "MEMORY-archive.md").write_text(
+                _hdr_am + "\n§\n\n[id:ao01aaaa] [2026-01-01] 目标含A\n", encoding="utf-8")
+            (_src_ao / "MEMORY-archive.md").write_text(
+                _hdr_am + "\n§\n\n[id:ao01aaaa] [2026-01-01] 目标含A\n\n§\n\n[id:ao02bbbb] [2026-01-01] 源侧独有B\n",
+                encoding="utf-8")
+            _older = time.time() - 7200
+            os.utime(_src_ao / "MEMORY-archive.md", (_older, _older))
+            _st_ao = am.import_from(_src_ao, journal=False)
+            _arc_ao = (_mem_b / "MEMORY-archive.md").read_text(encoding="utf-8")
+            check("归档并集：源侧独有 B 在目标较新时仍并入",
+                  "源侧独有B" in _arc_ao and "目标含A" in _arc_ao, _st_ao)
+
+            # (ap) index.json 的 ids 类型异常：bind 返回非零且原文件字节不变（不裸抛）
+            _idx_bad = _mem_b / "projects" / "index.json"
+            _idx_bad.write_text('{"projects": {}, "ids": []}', encoding="utf-8")
+            _bad_bytes = _idx_bad.read_bytes()
+            try:
+                _rc_ap = am.main(["bind", r"D:\x\y", "--id", "ap000001"])
+            except Exception as exc:            # 裸抛也算失败
+                _rc_ap = f"raised {type(exc).__name__}"
+            check("index.json 的 ids 类型异常时 bind 返回非零且不写（不许裸抛）",
+                  isinstance(_rc_ap, int) and _rc_ap != 0
+                  and _idx_bad.read_bytes() == _bad_bytes, _rc_ap)
+
+            # (aq) 末段为 . 的落点形状必须拒绝（否则会返回目录本身）
+            # 用 `..` 而不是 `.`：`Path("daily/.").name == "daily"`，全路径比较本身就能挡住；
+            # 而 `daily/..` 会解析回记忆根、与 want 相等，必须靠前置的「末段不许是 . / ..」拦。
+            _lq = (am._landing("daily/.."), am._landing("projects/p1/.."))
+            check("_landing 拒绝 daily/.. 与 projects/p1/..", _lq[0] is None and _lq[1] is None, _lq)
         finally:
             am.memory_dir = _md_orig
             shutil.rmtree(_base_b, ignore_errors=True)
