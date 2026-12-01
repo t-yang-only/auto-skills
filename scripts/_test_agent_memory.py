@@ -1567,6 +1567,14 @@ def main() -> int:
             am._backup(_gbk_al, "tagal")
             check("非 UTF-8 文件不留档（旧留档原样保留、不写替换字符）",
                   _old_bk.read_text(encoding="utf-8") == "OLD-ARCHIVE-AL\n", _old_bk.read_text(encoding="utf-8")[:30])
+
+            # (am) 未闭合的 HTML 注释头不得把整份文件当「空」（否则 export 误判「私有层为空」）
+            _mem_am = am.memory_dir()
+            _hdr_am = am._entry_header((_mem_am / "MEMORY-archive.md").read_text(encoding="utf-8"))
+            _broken = _hdr_am.rstrip()[:-3] + "\n\n[id:ee550005] [2026-01-05] 有内容条目\n"
+            check("未闭合注释头时仍能切出条目（不被当成整份前言）",
+                  len(am.split_entries(_broken)) == 1
+                  and "有内容条目" in am.split_entries(_broken)[0], am.split_entries(_broken))
         finally:
             am.memory_dir = _md_orig
             shutil.rmtree(_base_b, ignore_errors=True)

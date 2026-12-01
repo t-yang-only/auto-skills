@@ -512,7 +512,12 @@ def _prologue_cut(text: str) -> int:
             i += 1
         if text.startswith("<!--", i):
             end = text.find("-->", i)
-            i = (end + 3) if end >= 0 else n
+            if end < 0:
+                # 未闭合的注释**不**当前言：否则整份文件都会被当成前言，
+                # `split_entries` 恒为空 → export 会把有内容的归档误判成「私有层为空」
+                # 直接跳过、import 则把它当空来源（第 22 轮实测）。
+                break
+            i = end + 3
             continue
         if text.startswith("#", i):
             nl = text.find("\n", i)
