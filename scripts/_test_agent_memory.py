@@ -26,6 +26,9 @@ _test_agent_memory.py — 私有记忆层（scripts/agent_memory.py）回归
 
 import os
 import shutil
+import contextlib
+import io
+import json
 import subprocess
 import sys
 import tempfile
@@ -942,17 +945,18 @@ def main() -> int:
             check("daily 被换成层外 junction 时 scope_file 返回 None", False,
                   "mklink 失败: " + (made.stderr or made.stdout).strip())
 
-        # (b) 根级六个作用域 + 归档落点必须统一经 _root_file（用 _inside_memory=False 验接线）
-        _orig_in = am._inside_memory
-        am._inside_memory = lambda _p: False
+        # (b) 根级六个作用域 + 归档落点必须统一经 _landing（第 20 轮把根级围栏从
+        #     `_inside_memory` 升级成「父目录必须正是该轨目录」，收口点随之改名）
+        _orig_ld = am._landing
+        am._landing = lambda _rel: None
         try:
             nulls = {s: am.scope_file(s) for s in
                      ("memory", "user", "agents", "archive-memory", "archive-user", "daily")}
             nulls["archive-target-memory"] = am._archive_target("memory")
             nulls["archive-target-user"] = am._archive_target("user")
         finally:
-            am._inside_memory = _orig_in
-        check("根级六作用域 + 归档落点全部经 _root_file 围栏",
+            am._landing = _orig_ld
+        check("根级六作用域 + 归档落点全部经 _landing 围栏",
               all(v is None for v in nulls.values()), nulls)
 
         # (c) _backup 读失败不得把上一次留档覆盖成空
@@ -1245,6 +1249,139 @@ def main() -> int:
               rc_ag == 1 and rc_ar == 1
               and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == before_agents,
               (rc_ag, rc_ar))
+
+        # (t) projects/ 被换成层外 junction：写 KEY / 写 index 都必须被拒（第 20 轮实测逃逸）
+        _base_t = Path(tempfile.mkdtemp(prefix="t20-")); _mem_t = _base_t / "mem"; _out_t = _base_t / "OUT"
+        _out_t.mkdir(); _md_orig = am.memory_dir
+        am.memory_dir = lambda: _mem_t
+        try:
+            am.ensure_layout()
+            shutil.rmtree(_mem_t / "projects", ignore_errors=True)
+            _mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(_mem_t / "projects"), str(_out_t)],
+                                 capture_output=True, text=True)
+            if _mk.returncode == 0:
+                _rc_t = am.main(["append", "key", "--project", "proj123", "--text", "越界T"])
+                _rc_b = am.main(["bind", str(_base_t), "--id", "tb000001"])
+                _leak = sorted(str(p.relative_to(_out_t)) for p in _out_t.rglob("*") if p.is_file())
+                check("projects/ 被换成层外 junction 时 append key 与 bind 都被拒、层外零文件",
+                      _rc_t != 0 and _rc_b != 0 and _leak == [], (_rc_t, _rc_b, _leak))
+            else:
+                check("projects/ 被换成层外 junction 时 append key 与 bind 都被拒、层外零文件",
+                      False, "mklink 失败: " + (_mk.stderr or _mk.stdout).strip())
+        finally:
+            am.memory_dir = _md_orig
+            shutil.rmtree(_base_t, ignore_errors=True)
+
+        # (u) projects/<id> 指回记忆根：import 不得跨轨覆写全局 MEMORY.md
+        _base_u = Path(tempfile.mkdtemp(prefix="u20-")); _mem_u = _base_u / "mem"
+        am.memory_dir = lambda: _mem_u
+        try:
+            am.ensure_layout()
+            _cross = _mem_u / "projects" / "cross"
+            _mk2 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_cross), str(_mem_u)],
+                                  capture_output=True, text=True)
+            _src_u = _base_u / "src"; (_src_u / "projects" / "cross").mkdir(parents=True)
+            (_src_u / "projects" / "cross" / "MEMORY.md").write_text(
+                "[aaaa1111] [2026-01-01] 跨轨注入\n", encoding="utf-8")
+            if _mk2.returncode == 0:
+                _st_u = am.import_from(_src_u, journal=False)
+                _global_txt = (_mem_u / "MEMORY.md").read_text(encoding="utf-8")
+                check("projects/<id> 指回记忆根时 import 被拒、全局 MEMORY.md 未被覆写",
+                      _st_u.get("failed", 0) >= 1 and "跨轨注入" not in _global_txt,
+                      (_st_u, _global_txt[:40]))
+            else:
+                check("projects/<id> 指回记忆根时 import 被拒、全局 MEMORY.md 未被覆写",
+                      False, "mklink 失败: " + (_mk2.stderr or _mk2.stdout).strip())
+
+            # (v) index.json 读失败时 bind 不得清空既有绑定（第 20 轮实测：一条不剩）
+            am.save_index({"projects": {"keep0001": {"path": r"D:\keep\one"}}, "ids": {}})
+            _o_rt_v = Path.read_text
+
+            def _boom_idx(self, *a, **k):
+                if self.name == "index.json":
+                    raise PermissionError(13, "simulated")
+                return _o_rt_v(self, *a, **k)
+
+            Path.read_text = _boom_idx
+            try:
+                _rc_v = am.main(["bind", r"D:\new\proj", "--id", "newv0001"])
+            finally:
+                Path.read_text = _o_rt_v
+            _kept = "keep0001" in (am.load_index().get("projects") or {})
+            check("index.json 读失败时 bind 返回非零且既有绑定保留",
+                  _rc_v != 0 and _kept, (_rc_v, _kept))
+
+            # (w) 记忆轨读失败：inject_build 不当空内容，errors 上报且可序列化
+            (_mem_u / "MEMORY.md").write_text("[cdcd1234] [2026-01-01] 有内容\n", encoding="utf-8")
+
+            def _boom_mem(self, *a, **k):
+                if self.name == "MEMORY.md":
+                    raise PermissionError(13, "simulated")
+                return _o_rt_v(self, *a, **k)
+
+            Path.read_text = _boom_mem
+            try:
+                _res_w = am.inject_build(None, branch="", budget=4000)
+            finally:
+                Path.read_text = _o_rt_v
+            _json_ok = True
+            try:
+                json.dumps(_res_w, ensure_ascii=False)
+            except Exception:
+                _json_ok = False
+            check("inject_build 读轨失败时 errors 非空、不当空内容、结果仍可 JSON 序列化",
+                  bool(_res_w.get("errors")) and _json_ok, _res_w.get("errors"))
+
+            # (x) 非 UTF-8 来源：拒绝写回替换字符（此前 errors="replace" 静默改写正文）
+            _src_x = _base_u / "srcx"; _src_x.mkdir()
+            (_src_x / "MEMORY.md").write_bytes("[11112222] [2026-01-01] 中文GBK".encode("gbk"))
+            (_mem_u / "MEMORY.md").write_text("[keep0002] [2026-01-01] 保留我\n", encoding="utf-8")
+            _st_x = am.import_from(_src_x, journal=False)
+            _body_x = (_mem_u / "MEMORY.md").read_text(encoding="utf-8")
+            check("非 UTF-8 来源被拒写（failed 计数、目标未被替换字符污染）",
+                  _st_x.get("failed", 0) >= 1 and "\ufffd" not in _body_x and "保留我" in _body_x,
+                  (_st_x, _body_x[:40]))
+        finally:
+            am.memory_dir = _md_orig
+            shutil.rmtree(_base_u, ignore_errors=True)
+
+        # (y) --branch 里的换行/§ 必须折叠：否则切出没有 id 的残片、那条记忆再也管不了
+        _base_y = Path(tempfile.mkdtemp(prefix="y20-")); _mem_y = _base_y / "mem"
+        am.memory_dir = lambda: _mem_y
+        try:
+            am.ensure_layout()
+            buf_y = io.StringIO()
+            with contextlib.redirect_stdout(buf_y):
+                am.main(["append", "memory", "--text", "hello", "--branch", "dev\n§\ninjected"])
+            _ents_y = am.split_entries((_mem_y / "MEMORY.md").read_text(encoding="utf-8"))
+            check("--branch 含换行/§ 时条目仍是 1 条且 id 可读",
+                  len(_ents_y) == 1 and bool(am.entry_id(_ents_y[0])),
+                  ([am.entry_id(e) for e in _ents_y], len(_ents_y)))
+
+            # (z) 文件以 `# 标题` 开头时首条 id 仍可读（否则按 id 归档/删除第一条永远不命中）
+            _keyz = _mem_y / "projects" / "k1k1" / "KEY.md"; _keyz.parent.mkdir(parents=True, exist_ok=True)
+            _keyz.write_text("# KEY\n\n[id:ffff9999] [2026-01-01] 首条\n", encoding="utf-8")
+            _ents_z = am.split_entries(_keyz.read_text(encoding="utf-8"))
+            check("`# 标题` 不再黏进首条：首条 id 可读且标题不在条目正文里",
+                  len(_ents_z) == 1 and am.entry_id(_ents_z[0]) == "ffff9999"
+                  and "# KEY" not in _ents_z[0], _ents_z)
+
+            # (aa) export：目标侧只有空表头的归档轨不得被 mtime 挡住真实历史
+            _hdr_y = (_mem_y / "MEMORY-archive.md").read_text(encoding="utf-8")
+            (_mem_y / "MEMORY-archive.md").write_text(
+                _hdr_y + "\n§\n\n[eeee5555] [2026-01-01] 私有归档真条目\n", encoding="utf-8")
+            _dst_y = _base_y / "dst"; _dst_y.mkdir()
+            (_dst_y / "MEMORY-archive.md").write_text(_hdr_y, encoding="utf-8")
+            _future = time.time() + 60
+            os.utime(_dst_y / "MEMORY-archive.md", (_future, _future))
+            _st_aa = am.export_to(_dst_y)
+            _exported = (_dst_y / "MEMORY-archive.md").read_text(encoding="utf-8")
+            check("export 目标侧只有空表头（mtime 更新）时仍导出真实归档",
+                  "私有归档真条目" in _exported, (_st_aa, _exported[:40]))
+        finally:
+            am.memory_dir = _md_orig
+            shutil.rmtree(_base_y, ignore_errors=True)
+
 
         # (r) 来源项目 id 不合规时不得落盘：落地目录与 scope_file 的寻址规则不同源
         #     （不合规名的派生 id 是 cwd 相对的），原样落盘就是孤儿——读不回、搜不到、

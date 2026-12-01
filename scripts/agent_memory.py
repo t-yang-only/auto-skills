@@ -158,6 +158,47 @@ def _inside_memory(path: Path) -> bool:
     except (ValueError, OSError):
         # ValueError=越界；OSError=解析失败（自环/权限），两者都按「不在层内」处理。
         return False
+
+
+def _expected_parent(root_res: Path, rel: str) -> Optional[Path]:
+    """rel 应当落在哪个目录（**按字面拼**，不 resolve）。非记忆形状返回 None。"""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
+    if len(parts) == 1 and parts[0] not in (".", ".."):
+        return root_res
+    if len(parts) == 2 and parts[0] == "daily":
+        return root_res / "daily"
+    if len(parts) == 2 and parts[0] == "projects" and parts[1] == "index.json":
+        return root_res / "projects"
+    if len(parts) == 3 and parts[0] == "projects" and SAFE_ID_RE.match(parts[1]):
+        return root_res / "projects" / parts[1]
+    return None
+
+
+def _landing(rel: str) -> Optional[Path]:
+    """记忆层内的相对落点 -> 可写路径；越界 / 跨轨 / 被链接改道一律 None。
+
+    为什么不能只判「解析后仍在层内」（`_inside_memory`）：若 `memory/projects`
+    本身被预置成指向层外的 junction，落点与根**同向解析**，检查恒真——实测
+    `append key` 直接把 KEY.md 写到层外、`bind` 把 index.json 写到层外。
+    这里改成比较「**解析后的父目录 == 该 rel 字面应在的目录**」：
+      · projects 被换成层外链接 -> 父目录落到层外，与字面值不等 ⇒ 拒绝；
+      · projects/<id> 指回记忆根（跨轨覆写全局 MEMORY.md）-> 同理拒绝；
+      · MEMORY.md 被换成指向层外文件的链接 -> 文件解析到层外，父目录也不等 ⇒ 拒绝。
+    """
+    root_res = memory_dir().resolve()
+    exp = _expected_parent(root_res, rel)
+    if exp is None:
+        print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}")
+        return None
+    path = memory_dir() / rel
+    try:
+        actual = path.resolve().parent
+    except OSError:
+        actual = None
+    if actual != exp:
+        print(f"[ERROR] 落点不在记忆层内（预置 junction/链接或跨轨），已拒绝: {path}")
+        return None
+    return path
 TOMBSTONE_FILE = "tombstones.jsonl"
 
 
@@ -168,7 +209,12 @@ def _read_source(path: Path) -> str:
     0 字节还报 copied（独立复核第 20 轮第三轮用替身复现）。真正的零字节文件仍然
     读得到空串，语义不受影响。
     """
-    return path.read_text(encoding="utf-8", errors="replace")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        # errors="replace" 会把非 UTF-8 字节静默换成 U+FFFD 再写回，等于永久改写
+        # 别人的正文（实测 GBK 中文整条变乱码、还报 copied=1）。
+        raise OSError(f"{path} 不是 UTF-8（{exc.reason}），拒绝按替换字符写回") from exc
 
 
 def _read_strict(path: Path) -> str:
@@ -178,9 +224,11 @@ def _read_strict(path: Path) -> str:
     随后写回就只剩新移入的那条——既有归档被整份抹掉（独立复查实测过）。
     """
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
+        return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
+    except UnicodeDecodeError as exc:
+        raise OSError(f"{path} 不是 UTF-8（{exc.reason}），拒绝按替换字符读写") from exc
 
 
 def _project_file(pid: str, name: str) -> Optional[Path]:
@@ -189,24 +237,23 @@ def _project_file(pid: str, name: str) -> Optional[Path]:
     `pid` 必须是单层安全名：`..`/`.`/绝对路径/带分隔符/带盘符一律拒绝——
     `memory_dir()/"projects"/".."` 会退化成记忆根，`key` 就会写进全局 `MEMORY.md`。
     """
-    root = memory_dir()
     if not pid or not SAFE_ID_RE.match(pid):
         return None
-    path = root / "projects" / pid / name
-    try:
-        path.resolve().relative_to((root / "projects").resolve())
-    except (ValueError, OSError):
-        return None
-    return path
+    # 换 `_landing`：它比「解析后仍在层内」强——`projects/` 或 `projects/<id>` 被预置成
+    # 层外/跨轨链接时，旧的相对判断两边同向解析、恒为真（第 20 轮实测可写到层外）。
+    return _landing(f"projects/{pid}/{name}")
 
 
 def _read(path: Path) -> str:
+    """宽松读：失败返回空串（只给展示类兜底；记忆内容一律 `_read_strict`）。
+
+    错误走 stderr：stdout 是 `inject --json` 之类机器可读通道，把 `[ERROR]` 打进
+    stdout 会让调用方 json.loads 直接炸（第 20 轮实测），而退出码还是 0。
+    """
     try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return ""
+        return _read_strict(path)
     except OSError as exc:
-        print(f"[ERROR] 读取失败 {path}: {exc}")
+        print(f"[ERROR] 读取失败 {path}: {exc}", file=sys.stderr)
         return ""
 
 
@@ -277,7 +324,11 @@ def set_config(dotted: str, value: str) -> Tuple[bool, str]:
     if len(parts) != 2:
         return False, "只支持 section.key 形式，如 sync.enabled"
     section, key = parts
-    text = _read(path)
+    try:
+        text = _read_strict(path)
+    except OSError as exc:
+        # 读失败不能当「没配置」去陪 DEFAULT_CONFIG：写回会把既有 sync.enabled 整份重置。
+        return False, f"配置读取失败，未写入：{exc}"
     if not text.strip():
         text = DEFAULT_CONFIG
     lines = text.splitlines()
@@ -343,7 +394,10 @@ def ensure_layout() -> List[str]:
 def make_entry(text: str, branch: str = "") -> str:
     """一条记忆的标准行：`[id:xxx] [日期] [git 分支] 正文`；分支可缺省=全部分支可见。"""
     body = " ".join(str(text).strip().split())
-    tag = f" [git {branch.strip()}]" if str(branch or "").strip() else ""
+    # 分支标记必须折叠空白并去掉 `[`/`]`：`--branch $'dev\n§\ninjected'` 会把独立一行
+    # 的 § 写进条目，切出没有 id 的残片——那条记忆从此无法按 id 管理（第 20 轮实测）。
+    br = " ".join(str(branch or "").replace("[", " ").replace("]", " ").split())
+    tag = f" [git {br}]" if br else ""
     return f"[id:{uuid.uuid4().hex[:8]}] [{datetime.now().strftime('%Y-%m-%d')}]{tag} {body}"
 
 
@@ -378,16 +432,18 @@ def append_daily(text: str, when: Optional[datetime] = None,
     跨分支回顾时没有它就会把「dev 上做的事」当成 main 上做的。
     """
     when = when or datetime.now()
-    path = memory_dir() / "daily" / f"{when.strftime('%Y-%m-%d')}.md"
+    rel = f"daily/{when.strftime('%Y-%m-%d')}.md"
+    landed = _landing(rel)
+    path = landed or (memory_dir() / rel)
     if not str(text).strip():
         return False, path
-    if not _inside_memory(path):
-        print(f"[ERROR] 日志落点不在记忆层内（预置 junction/链接），未写入: {path}")
+    if landed is None:
         return False, path
     prefix = ""
     if not path.exists():
         prefix = f"# {when.strftime('%Y-%m-%d')}\n\n"
-    br = (branch if branch is not None else _current_branch(Path.cwd())).strip()
+    br = " ".join(str(branch if branch is not None else _current_branch(Path.cwd()))
+                  .replace("[", " ").replace("]", " ").split())
     tag = f" [git {br}]" if br else ""
     line = f"- [{when.strftime('%H:%M')}]{tag} {' '.join(str(text).strip().split())}\n"
     return (_append_text(path, prefix + line)), path
@@ -423,23 +479,40 @@ def _current_branch(cwd: Optional[Path] = None) -> str:
     return ""
 
 
+def _prologue_cut(text: str) -> int:
+    """「前言」在（已去 BOM 的）文本里的结束下标：前导 HTML 注释块 + 紧跟的 `# 标题` 行。
+
+    为什么标题也算前言：`# KEY` 黏进首条后，`entry_id()` 在行首匹配不到 id，
+    「按 8 位 id 归档/删除第一条」永远命中不了（第 20 轮实测：首条 id 为 ''）。
+    前言必须**原样保留**在重写后的文件里，所以由 `_entry_header` 取回。
+    """
+    i, n = 0, len(text)
+    while True:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if text.startswith("<!--", i):
+            end = text.find("-->", i)
+            i = (end + 3) if end >= 0 else n
+            continue
+        if text.startswith("#", i):
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        break
+    return i
+
+
 def _entry_header(text: str) -> str:
-    """文件开头那段 HTML 注释（归档轨的说明头），保留它才不会被当成第一条记忆。"""
-    t = (text or "").lstrip("\ufeff").lstrip()
-    if not t.startswith("<!--"):
-        return ""
-    end = t.find("-->")
-    return (t[:end + 3] + "\n\n") if end >= 0 else ""
+    """文件开头那段前言（HTML 注释块 + `# 标题`），保留它才不会被当成第一条记忆。"""
+    t = (text or "").lstrip("\ufeff")
+    head = t[:_prologue_cut(t)].strip()
+    return (head + "\n\n") if head else ""
 
 
 def split_entries(text: str) -> List[str]:
-    """按单独一行的 `§` 切条目（跳过文件头的注释块）。"""
+    """按单独一行的 `§` 切条目（跳过前言：注释块与 `# 标题` 行）。"""
     body = (text or "").lstrip("\ufeff")
-    hdr_end = 0
-    if body.lstrip().startswith("<!--"):
-        end = body.find("-->")
-        hdr_end = (end + 3) if end >= 0 else 0
-    return [p.strip() for p in SEP_LINE_RE.split(body[hdr_end:]) if p.strip()]
+    return [p.strip() for p in SEP_LINE_RE.split(body[_prologue_cut(body):]) if p.strip()]
 
 
 def entry_branch(entry: str) -> str:
@@ -466,9 +539,13 @@ def entry_visible(entry: str, branch: str) -> bool:
 
 def read_entries(scope: str, project: Optional[str] = None) -> List[str]:
     path = scope_file(scope, project)
-    if path is None or not path.exists():
+    if path is None:
         return []
-    return split_entries(_read(path))
+    try:
+        return split_entries(_read_strict(path))
+    except OSError as exc:
+        print(f"[ERROR] 读取 {scope} 失败（未当空内容）: {exc}", file=sys.stderr)
+        return []
 
 
 ARCHIVE_REL_RE = re.compile(r"^projects/([^/]+)/(MEMORY|KEY)\.md$")
@@ -722,10 +799,18 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
         br = str(branch).strip()
     used = 0
     truncated = False
+    errors: List[str] = []
     sections: List[Dict[str, object]] = []
     for scope, title in INJECT_PLAN:
         path = scope_file(scope, project)
-        all_entries = split_entries(_read(path)) if path and path.exists() else []
+        all_entries: List[str] = []
+        if path is not None:
+            try:
+                all_entries = split_entries(_read_strict(path))
+            except OSError as exc:
+                # 读失败绝不能当「没有记忆」：那会让整轨在会话注入里静默归零。
+                errors.append(f"{scope}: {exc}")
+                print(f"[ERROR] 注入跳过 {scope} 轨（读取失败）: {exc}", file=sys.stderr)
         visible = [e for e in all_entries if entry_visible(e, br)]
         picked: List[str] = []
         for e in reversed(visible):        # 新条目优先保留
@@ -740,6 +825,8 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
                          "visible": len(visible), "total": len(all_entries)})
     lines = [f"<!-- auto-skills 五轨记忆注入 · 项目 {pid}（{how}） · 分支 {br or '未知'} "
              f"· 预算 {budget} 字符 · 已用 {used} -->"]
+    if errors:
+        lines.append(f"<!-- 读取失败 {len(errors)} 处（未当空内容）：{'; '.join(errors)[:300]} -->")
     for s in sections:
         lines.append("")
         lines.append(f"### {s['title']}")
@@ -751,7 +838,8 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
             lines.append(f"（共 {s['visible']} 条可见，按预算取最新 {len(s['entries'])} 条）")
     text = "\n".join(lines).rstrip() + "\n"
     return {"branch": br, "project": pid, "budget": budget, "used": used,
-            "truncated": truncated, "sections": sections, "text": text}
+            "truncated": truncated, "sections": sections, "text": text,
+            "errors": errors}
 
 
 # --------------------------------------------------------------------------- #
@@ -764,8 +852,19 @@ def index_path() -> Path:
     return memory_dir() / "projects" / "index.json"
 
 
-def load_index() -> Dict[str, Dict[str, str]]:
-    raw = _read(index_path())
+def load_index(strict: bool = False) -> Dict[str, Dict[str, str]]:
+    """读 index.json。`strict=True` 时读失败**抛出**。
+
+    写回前必须用 strict：读失败被当成空索引，`bind` 会把既有绑定整份清掉
+    （第 20 轮实测：PermissionError 后 bind 返回 0、index.json 里一条不剩）。
+    """
+    try:
+        raw = _read_strict(index_path())
+    except OSError:
+        if strict:
+            raise
+        print("[ERROR] 项目索引读取失败，按空索引继续（不写回）", file=sys.stderr)
+        return {"projects": {}}
     if not raw.strip():
         return {"projects": {}}
     try:
@@ -779,7 +878,11 @@ def load_index() -> Dict[str, Dict[str, str]]:
 
 
 def save_index(data: Dict[str, Dict[str, str]]) -> bool:
-    return _write(index_path(), json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    path = _landing("projects/index.json")
+    if path is None:
+        print("[ERROR] 索引落点不在记忆层内，未写入", file=sys.stderr)
+        return False
+    return _write(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
 def derive_id(path_like: str) -> str:
@@ -825,11 +928,7 @@ def _root_file(name: str) -> Optional[Path]:
     项目轨走 `_project_file`（单层安全 id + projects/ 之内两道闸），根级此前没有对应闸，
     于是 `MEMORY.md` / `daily/` 被换成层外链接时，append / archive / delete 会写到记忆层外。
     """
-    path = memory_dir() / name
-    if not _inside_memory(path):
-        print(f"[ERROR] 落点不在记忆层内（预置 junction/链接），已拒绝: {path}")
-        return None
-    return path
+    return _landing(name)
 
 
 def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
@@ -1024,10 +1123,12 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             print(f"[ERROR] 跳过 {rel}（来源项目 id {bad_seg!r} 不合规：只接受 "
                   f"[A-Za-z0-9_-][A-Za-z0-9_.-]{{0,63}}，导入后无法被 scope_file 寻址）")
             continue
-        target = memory_dir() / rel
-        if not _inside_memory(target):
+        # 与 `_project_file` 同一条闸：父目录必须正是该 rel 应在的目录，
+        # 否则 `projects/<id>` 指回记忆根就会跨轨覆写全局 MEMORY.md（第 20 轮实测）。
+        target = _landing(rel)
+        if target is None:
             stats["failed"] += 1
-            print(f"[ERROR] 跳过 {rel}（落点不在记忆层内，可能是预置的 junction/链接）")
+            print(f"[ERROR] 跳过 {rel}（落点不在该轨目录内，可能是预置的 junction/链接或跨轨）")
             continue
         try:
             # 严格读：单个文件读失败（占用/权限）只跳过该文件并计入 failed，
@@ -1157,8 +1258,12 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
                 stats["skipped"] += 1
                 print(f"  [=] {rel}：私有层为空、目标有内容，跳过（防止清空；确需清空请用 --force）")
                 continue
+            # 目标侧归档轨可能只是 init 建的空表头（或 0 字节占位）：它 mtime 更新会让
+            # export 永久跳过真实历史归档（与 import 侧同一条口径，第 20 轮实测）。
             try:
-                skip_by_mtime_out = out.stat().st_mtime >= f.stat().st_mtime
+                placeholder = ((bool(rel.endswith("-archive.md")) and not split_entries(out_text))
+                               or out.stat().st_size == 0)
+                skip_by_mtime_out = (not placeholder) and out.stat().st_mtime >= f.stat().st_mtime
             except OSError as exc:
                 stats["failed"] += 1
                 print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
@@ -1318,7 +1423,11 @@ def read_scope(scope: str, project: Optional[str] = None, tail: int = 0) -> str:
     except OSError as exc:
         print(f"[ERROR] 无法读取 {path}: {exc}")
         return ""
-    return _tail(_read(path), tail)
+    try:
+        return _tail(_read_strict(path), tail)
+    except OSError as exc:
+        print(f"[ERROR] 读取失败（未当空内容） {path}: {exc}", file=sys.stderr)
+        return ""
 
 
 def search(keyword: str, scopes: Optional[List[str]] = None) -> int:
@@ -1337,7 +1446,12 @@ def search(keyword: str, scopes: Optional[List[str]] = None) -> int:
         targets = [(f, r) for f, r in targets
                    if any(r == s or r.startswith(s.split("/")[0]) or r.startswith(s) for s in wanted)]
     for f, rel in targets:
-        for i, line in enumerate(_read(f).splitlines(), 1):
+        try:
+            raw = _read_strict(f)
+        except OSError as exc:
+            print(f"[ERROR] 跳过不可读文件（未当空内容） {rel}: {exc}", file=sys.stderr)
+            continue
+        for i, line in enumerate(raw.splitlines(), 1):
             if kw in line.lower():
                 print(f"{rel}:{i}: {line.strip()[:200]}")
                 hits += 1
@@ -1580,7 +1694,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if res in ("copied", "skipped") else 1
 
     if args.cmd == "bind":
-        data = load_index()
+        try:
+            data = load_index(strict=True)
+        except OSError as exc:
+            # 读失败绝不能当空索引写回：那会把既有绑定整份清掉（第 20 轮实测）。
+            print(f"[ERROR] 项目索引读取失败，未写入: {exc}")
+            return 1
         proj = data.setdefault("projects", {})
         pid = args.pid or derive_id(args.path)
         if args.pid and not SAFE_ID_RE.match(pid):
