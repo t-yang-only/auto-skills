@@ -99,6 +99,25 @@ def _db_note(where: str, exc: BaseException) -> None:
         pass
 
 
+def _bump_skill_usage(action: str) -> None:
+    """把一次 nm-skills 调用记进内部技能账本。
+
+    为什么台账命令也要记：agent 真正使唤这个母技能时走的是 claim/done
+    （registry 里 13:39~14:52 那串 claim/done 就是活证据），而不是 build_smart_plan。
+    只在路由处记，账本对真实流量会恒为 0——那正是上一版留下的盲区。
+
+    技能名统一记 nm-skills：它就是成员表里的那个内部技能，claim/done 是它的调用点。
+    永不外抛（台账是本业，统计是旁路）。
+    """
+    try:
+        import skill_usage
+        skill_usage.record_invocation(
+            ["nm-skills"], tier="COORDINATION", mode="nm",
+            focus="nm-skills", source="nm_register:%s" % action)
+    except Exception:
+        pass
+
+
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -461,6 +480,39 @@ def claim_task_atomic(
     tid = normalize_task_id(task_id, task_name)
     coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
 
+    # 项目登记（stage=claim）：**三种结局都记**（成功 / 被他人占用 / 文件冲突）。
+    # 只记成功会让接手方以为「没人碰过这个任务」，而实际上上一轮可能正是被别人占着
+    # 才没做——那恰恰是最该被看见的信息。登记失败绝不影响认领结果。
+    #
+    # 项目事实在**进锁之前**解析好：detect_project 会起一次 git 子进程（Windows 上
+    # 30~80ms）。留在锁内会让「被拒的那 N-1 个」在临界区里排队，正好撞上本文件
+    # 下面「落库移出临界区」那段注释记过的 10 秒锁预算教训。
+    try:
+        import project_registry as _pr
+        _reg_info = _pr.detect_project(str(root))
+    except Exception:
+        _pr = None
+        _reg_info = None
+
+    def _reg(res: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            if _pr is not None:
+                _pr.hook_claim(root, res, task_name, client, files=files,
+                               ttl_minutes=ttl_minutes, task_id=tid, project=_reg_info)
+        except Exception:
+            pass
+        # 上传挂在「登记之后」，而且**三种结局都挂**：被他人占用（BLOCKED_BY_OTHER_AGENT）
+        # 与文件冲突（FILE_CONFLICT）同样写了一条 claim 事件，只在成功分支上传，这两类
+        # 事件就会滞留到下一轮（实测：并发验收里 1 条 FILE_CONFLICT 认领事件一直留在本机，
+        # 工作区因此非空）。放在这里而不是各个调用点，是为了让所有出口共用同一个收尾——
+        # 每新增一个 return 分支都不会再漏。
+        try:
+            import skill_usage as _su
+            _su.maybe_auto_sync("nm_register:claim")
+        except Exception:
+            pass
+        return res
+
     with coordination_lock:
         task_lock_file = locks_dir / f"task_{tid}.json"
         now_ts = time.time()
@@ -483,14 +535,14 @@ def claim_task_atomic(
                         f"   租约有效: 剩余约 {rem_min} 分钟 (截止 {curr.get('expires_at')})\n"
                         f"   💡 防撞策略: 严禁多个 Agent 同时进行同一任务！请选择其他任务，或待其完成后再协作。"
                     )
-                    return {
+                    return _reg({
                         "success": False,
                         "task_id": tid,
                         "status": "BLOCKED_BY_OTHER_AGENT",
                         "holder": holder,
                         "remaining_minutes": rem_min,
                         "message": msg
-                    }
+                    })
                 else:
                     if now_ts >= expires_at:
                         print(f"[*] 任务 [{tid}] 原持有者【{holder}】的租约已超时，执行自动回收并重新认领...")
@@ -514,13 +566,13 @@ def claim_task_atomic(
                             f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {list(conflict_files)} "
                             f"正由任务 [{other_tid}] ({other_c.get('holder_id')}) 编辑中！请稍后再试。"
                         )
-                        return {
+                        return _reg({
                             "success": False,
                             "task_id": tid,
                             "status": "FILE_CONFLICT",
                             "conflict_files": list(conflict_files),
                             "message": msg
-                        }
+                        })
 
         # 成功获得认领权：分配严格单调 Agent ID
         agent_id = allocate_id_atomic(client, agent_dir, locks_dir)
@@ -573,17 +625,24 @@ def claim_task_atomic(
             project_root=str(root), client=os.environ.get("NM_CLIENT_ID", "CODE"))
     except Exception as _e:
         _db_note("claim_trace", _e)
+    _bump_skill_usage("claim")
 
     msg = f"🎉 【认领成功】任务 [{tid}] 已成功由 【{agent_id}】 独占锁定，租约有效期 {ttl_minutes} 分钟。"
     print(msg)
-    return {
+    # 必须先登记、后上传：本次 claim 的登记事件是在 _reg() 里面（hook_claim）
+    # 才写盘的，而 maybe_auto_sync 派生的是「几秒后才 git add -A」的子进程 ——
+    # 顺序写反时子进程先扫到账本行、扫不到登记事件，这条 claim 就滞留到下一轮。
+    # 实测（2026-12-01）：TingAll 那次 claim 的账本行进了 eb140d2，而同一轮的
+    # registry/projects/cd/*/events-*.jsonl 一直是 M，就是这里顺序错的直接后果。
+    result = _reg({
         "success": True,
         "agent_id": agent_id,
         "task_id": tid,
         "status": "IN_PROGRESS",
         "expires_at": claim_info["expires_at"],
         "message": msg
-    }
+    })
+    return result
 
 
 def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃") -> bool:
@@ -593,6 +652,33 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃") 
     agent_dir, locks_dir = get_agent_paths(root)
     tid = task_id.strip().upper()
     coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
+
+    # 项目登记（stage=release）：放弃/释放也是阶段事实——「这个任务被人碰过又放回去」
+    # 与「从来没人碰过」在接手时是完全不同的判断。
+    def _reg_release(hit: bool) -> bool:
+        """hit=True 表示确实释放了锁；False 表示本来就没有活跃锁。
+
+        两个结局都要记，但不能混为一谈：原先把「无锁可放」也当成「主动放弃」，
+        等于给一个从未存在过的任务编了一条放弃记录（真实数据里 T-SMOKE 的
+        release×3 就是这么来的）。
+
+        返回值恒为 True：`release_task_atomic` 原本就约定「无活跃锁」也算成功
+        （幂等释放），登记结果不该改变这个对外契约。
+        """
+        try:
+            import project_registry
+            project_registry.hook_release(root, tid, reason if hit else "无活跃锁",
+                                          result="released" if hit else "no_active_lock")
+        except Exception:
+            pass
+        # release 也写了一条登记事件，同样要触发上传：只在 claim/done 上传时，
+        # 「释放」这条事实会一直留本机（实测并发验收里 9 条 release 事件全部滞留）。
+        try:
+            import skill_usage as _su
+            _su.maybe_auto_sync("nm_register:release")
+        except Exception:
+            pass
+        return True
 
     with coordination_lock:
         lock_file = locks_dir / f"task_{tid}.json"
@@ -614,13 +700,13 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃") 
                 write_file(reg_file, "\n".join(lines) + "\n")
 
                 refresh_board_markdown(agent_dir, locks_dir)
-                return True
+                return _reg_release(True)
             except Exception as e:
                 print(f"[ERROR] 释放任务锁失败: {e}")
                 return False
         else:
             print(f"[!] 任务 [{tid}] 当前并无活跃锁")
-            return True
+            return _reg_release(False)
 
 
 def complete_task_atomic(
@@ -741,6 +827,22 @@ def complete_task_atomic(
             project_root=str(root), client=os.environ.get("NM_CLIENT_ID", "CODE"))
     except Exception as _e:
         _db_note("done_trace", _e)
+    _bump_skill_usage("done")
+
+    # 项目登记（stage=done）：完成事实必须落到登记库——下一个 Agent 只看 nm-skills
+    # 台账的话，能知道「这事做完了」，但看不出「这个项目整体走到哪一步」。
+    try:
+        import project_registry
+        project_registry.hook_done(root, tid, changes, files=files,
+                                   skills=skills, tools=tools)
+    except Exception:
+        pass
+
+    try:
+        import skill_usage as _su2
+        _su2.maybe_auto_sync("nm_register:done")
+    except Exception:
+        pass
 
     print(f"[OK] 任务 [{tid}] 已圆满完成！工作台账已更新，排他锁已安全释放。")
     return True

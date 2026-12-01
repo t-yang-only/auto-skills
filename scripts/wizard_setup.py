@@ -89,6 +89,9 @@ def scan_local_agents() -> List[Dict[str, Any]]:
 # 只覆盖"本轮连接成功"的根，所以那两处一直带着真实凭据留在磁盘上。
 # 因此清理必须独立成全量巡检，不依赖本轮连了哪些根。
 SECRET_FILES = ("config/db.password", "config/gateway.token", "config/gateway.url")
+# 注：gateway.token / gateway.url 已于 2026-11-12 删除（无任何代码读取）。名字
+# 仍留在这个列表里是**防复活**：万一旧副本回到某个 Agent 根的 config/ 下，本巡检
+# 依然会清掉并报 leaked。db.password 是当前唯一在用的落库凭据。
 
 
 def purge_deployed_secrets(verbose: bool = True) -> List[str]:
@@ -373,6 +376,9 @@ def build_dist() -> Path:
             # 让 copytree 把"正在写入的目标"当作源来读，直接 RecursionError
             # （实测踩过）。凡是在 SKILL_ROOT 之下放产物，都必须在这里排除。
             ".dist",
+            # 手工排障时的备份文件（*.bak-*）：既不该分发到 7 个根，也不该进快照。
+            # 实测漏排导致 3 个 .bak 被同步进全部 harness 根目录。
+            "*.bak", "*.bak-*", "*.orig", "*.rej",
         ),
     )
     # 关键：在快照里把 .evolution 指回真源。

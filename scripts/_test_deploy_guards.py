@@ -197,7 +197,9 @@ def main():
     # snapshot→真源 的 junction 读取。这条守卫防的是「以后有人又把凭据拷回
     # config/ 下」——那样会退回"七处各一份、改一处不同步"的老问题。
     LEGACY = ("config/db.password", "config/gateway.token", "config/gateway.url")
-    NEWREL = pathlib.Path(".evolution") / "secrets" / "gateway.token"
+    # NEWREL 用 db.password 代表「经私有层能读到凭据」：gateway.token 已于
+    # 2026-11-12 删除（无代码读取）。LEGACY 仍留着它的名字，防的是旧副本复活。
+    NEWREL = pathlib.Path(".evolution") / "secrets" / "db.password"
 
     def _scan(paths):
         with_legacy, missing_new, n = [], [], 0
@@ -249,7 +251,17 @@ def main():
     # **声明允许被同步的路径**（白名单）。实际跟踪面必须完全落在这里面。
     ALLOW = ("config.yaml", "README.md", ".gitignore",
              "custom_skills/", "obsidian_sync/", "profile/", "secrets/",
-             "handoffs/", "journal/")
+             "handoffs/", "journal/",
+             # memory/ 是「跨 agent 共用记忆层」：默认 sync.enabled=false 时
+             # 由 .git/info/exclude 挡在提交外（本机生效、不改共享 .gitignore），
+             # 用户打开同步后它才会真的进跟踪面，所以这里要预先放行。
+             "memory/",
+             # registry/ 与 stats/ 都是**有意跨端同步**的事实源，不是运行期状态：
+             # registry/ 是「换机器/换 Agent 接手」用的项目登记库（.evolution/.gitignore
+             # 里专门写明了「不排除」的理由：事件流一机一文件、单端只追加）；
+             # stats/ 是内部技能调用账本（skill-usage-<主机>.jsonl，同样一机一文件）。
+             # 白名单过期会让这条守卫对「合法同步面」恒红，久了就没人看它了。
+             "registry/", "stats/")
 
     if not (evo / ".git").exists():
         print("  [SKIP] 私有库未初始化（新装默认状态）—— 私有层断言不具判别力")

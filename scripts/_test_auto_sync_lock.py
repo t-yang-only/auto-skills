@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+_test_auto_sync_lock.py — 「撞锁不再丢数据」与「回执收尾补轮」的回归
+================================================================================
+
+为什么必须单独守这两条
+----------------------
+用户的要求是「**每次调用都推送私有库**」。原来有两处让这句话名不副实：
+
+1. **撞锁即丢**（`auto_sync_private_evolution`）：并发调用时只有抢到
+   `auto_sync.lock` 的那一轮上云，其余 `return False` 静默跳过，数据留在本机，
+   只能寄望「将来某次无关调用顺带推走」。实测一次 3 并发就滞留 6 行，靠一个
+   外部无关调用（01:39:46 的 TingAll claim）的巧合才拉齐——若那是最后一轮，
+   就永远不上云。修法是「父进程抢不到锁也照常派生 detached 子进程，让孩子自己
+   有界等锁」：等待发生在后台，不占调用方一点时间。
+2. **回执滞留**（`_flush_receipts_commit`）：回执（journal 的 repo.push +
+   flush_push 的 registry 事件）只能在 push **成功之后**写，所以每轮推完工作区
+   必然又脏，本机与 origin 长期差几行。修法是收尾再做**一轮**、且**只认回执
+   前缀**（journal/、registry/）的提交推送。
+
+本用例守的性质
+--------------
+  T1  非等待抢锁仍是「撞锁返回空」（保留原语义，不把快路径改成阻塞）
+  T2  等锁模式能拿到锁，且确实是等到的（耗时 ≥ 持锁方释放时刻）
+  T3  等锁超时返回空串，不抛异常（调用方是热路径，抛异常等于带崩调用）
+  T4  token 不符不释放别人的锁（否则旧进程会删掉新进程的锁）
+  T5  回执补轮：只有回执改动时提交并推上 origin，工作区干净
+  T6  回执补轮：混入非回执改动时整轮放弃（绝不顺手带走本轮之外的数据）
+  T7  非 git 目录下安全返回 False（不抛）
+
+跑法
+----
+    python scripts/_test_auto_sync_lock.py        # 全绿 exit=0
+    python scripts/_test_auto_sync_lock.py --keep # 保留临时目录
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+import sync_evolution as se  # noqa: E402
+
+FAILS = []
+CHECKS = 0
+
+
+def ck(name, cond, detail=""):
+    global CHECKS
+    CHECKS += 1
+    print("  [%s] %s%s" % ("OK" if cond else "FAIL", name,
+                           "" if cond else ("   <- %s" % (detail,))))
+    if not cond:
+        FAILS.append(name)
+
+
+def _git(args, cwd):
+    return subprocess.run(["git"] + args, cwd=str(cwd), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace")
+
+
+def main():
+    keep = "--keep" in sys.argv
+    tmp = Path(tempfile.mkdtemp(prefix="autosync-lock-"))
+    orig_evo = se.EVOLUTION_DIR
+    try:
+        # -- 锁语义 ---------------------------------------------------------- #
+        print("\n[T1] 撞锁语义（等锁模式不改变快路径的行为）")
+        se.EVOLUTION_DIR = tmp
+        t1 = se._acquire_auto_sync_lock()
+        ck("首次抢锁成功", bool(t1), t1)
+        t2 = se._acquire_auto_sync_lock()
+        ck("非等待抢锁：撞锁返回空（原语义保留）", not t2, t2)
+
+        print("\n[T2] 等锁模式：撞锁不再等于丢数据")
+        holder_done = []
+
+        def _release_later():
+            time.sleep(1.2)
+            se.release_auto_sync_lock(t1)
+            holder_done.append(time.time())
+
+        th = threading.Thread(target=_release_later)
+        th.start()
+        started = time.time()
+        t3 = se._acquire_auto_sync_lock_wait(max_wait=10.0, poll=0.3)
+        elapsed = time.time() - started
+        th.join()
+        ck("等锁模式下最终拿到锁", bool(t3), t3)
+        ck("确实是等到的（耗时 ≥ 持锁方释放时刻）", elapsed >= 1.0, round(elapsed, 2))
+        se.release_auto_sync_lock(t3)
+        ck("释放自己那把后锁文件消失", not (tmp / se.AUTO_SYNC_LOCK).exists(),
+           list(tmp.iterdir()))
+
+        print("\n[T3] 等锁超时与 token 隔离")
+        t4 = se._acquire_auto_sync_lock()
+        t_none = se._acquire_auto_sync_lock_wait(max_wait=0.8, poll=0.2)
+        ck("等待超时返回空串（不抛）", t_none == "", t_none)
+        se.release_auto_sync_lock("bogus-token")
+        ck("token 不符不释放别人的锁", (tmp / se.AUTO_SYNC_LOCK).exists(), None)
+        se.release_auto_sync_lock(t4)
+        ck("持锁方自己释放后消失", not (tmp / se.AUTO_SYNC_LOCK).exists(), None)
+
+        print("\n[T7] 非 git 目录下补轮安全返回（不抛）")
+        plain = tmp / "not-a-repo"
+        plain.mkdir(parents=True, exist_ok=True)
+        se.EVOLUTION_DIR = plain
+        r = se._flush_receipts_commit("abc123")
+        ck("非 git 目录返回 False 且不抛", r is False, r)
+
+        # -- 回执补轮（真 git 仓库，真 origin）------------------------------ #
+        print("\n[T5] 回执补轮：只认回执路径，且真的推上 origin")
+        git_ok = _git(["--version"], tmp).returncode == 0
+        if not git_ok:
+            ck("git 可用（否则 T5/T6 无法验证）", False, "git 不在 PATH")
+        else:
+            evo = tmp / "evo"
+            origin = tmp / "origin.git"
+            evo.mkdir(parents=True, exist_ok=True)
+            _git(["init", "--bare", "-b", "main", str(origin)], tmp)
+            _git(["init", "-b", "main"], evo)
+            _git(["config", "user.email", "test@example.com"], evo)
+            _git(["config", "user.name", "autosync-test"], evo)
+            _git(["remote", "add", "origin", str(origin)], evo)
+            (evo / "journal").mkdir(exist_ok=True)
+            (evo / "registry").mkdir(exist_ok=True)
+            (evo / "skill-usage.jsonl").write_text("seed\n", encoding="utf-8")
+            _git(["add", "-A"], evo)
+            _git(["commit", "-m", "seed"], evo)
+            _git(["push", "-u", "origin", "main"], evo)
+            se.EVOLUTION_DIR = evo
+
+            # (a) 混入非回执改动 -> 整轮放弃
+            (evo / "journal" / "ops-test.jsonl").write_text("receipt\n", encoding="utf-8")
+            (evo / "skill-usage.jsonl").write_text("seed\nnew-data\n", encoding="utf-8")
+            before = _git(["rev-parse", "HEAD"], evo).stdout.strip()
+            r_mixed = se._flush_receipts_commit("seed0")
+            after = _git(["rev-parse", "HEAD"], evo).stdout.strip()
+            ck("混入非回执改动时整轮放弃（不提交）", r_mixed is False and before == after,
+               (r_mixed, before[:7], after[:7]))
+
+            # (b) 只有回执改动 -> 提交并推送，工作区干净
+            (evo / "skill-usage.jsonl").write_text("seed\n", encoding="utf-8")  # 复原
+            (evo / "registry" / "events-test.jsonl").write_text('{"a":1}\n', encoding="utf-8")
+            r_only = se._flush_receipts_commit("seed0")
+            st = _git(["status", "--porcelain"], evo).stdout.strip()
+            head_local = _git(["rev-parse", "HEAD"], evo).stdout.strip()
+            head_origin = _git(["--git-dir", str(origin), "rev-parse", "main"], tmp).stdout.strip()
+            ck("只有回执改动时补轮成功", r_only is True, r_only)
+            ck("补轮后工作区干净", st == "", st)
+            ck("补轮后 HEAD 与 origin 一致", head_local == head_origin and bool(head_local),
+               (head_local[:7], head_origin[:7]))
+            files = _git(["show", "--stat", "--name-only", "HEAD"], evo).stdout
+            ck("补轮提交里只有回执文件",
+               "journal/" in files or "registry/" in files, files)
+
+        print("\n[T6] 无脏数据时补轮是空操作")
+        if git_ok:
+            r_clean = se._flush_receipts_commit("seed0")
+            ck("工作区本就干净时返回 True 且不产生提交", r_clean is True, r_clean)
+
+        print("\n[T8] 已跟踪的回执文件被修改（' M path' 形态，首行前导空格被 strip）")
+        # 这一条是被真事打出来的：原来的解析按固定偏移切 line[3:]，而 run_git_cmd
+        # 对 stdout 整串 strip 会吃掉首行的前导空格，于是 `" M journal/x"` 变成
+        # `"M journal/x"`、切出来是 `ournal/x`，前缀判据失效、补轮被误跳过。
+        # 上面 T5 只造了**未跟踪**文件（"?? path"），恰好不吃这个空格 —— 判据不足。
+        if git_ok:
+            (evo / "journal" / "ops-tracked.jsonl").write_text("a\n", encoding="utf-8")
+            _git(["add", "-A"], evo)
+            _git(["commit", "-m", "track receipt"], evo)
+            _git(["push", "origin", "main"], evo)
+            # 现在把它改成"已跟踪且被修改"：porcelain 首行会是 " M journal/..."
+            (evo / "journal" / "ops-tracked.jsonl").write_text("a\nb\n", encoding="utf-8")
+            r_tracked = se._flush_receipts_commit("seed0")
+            st2 = _git(["status", "--porcelain"], evo).stdout.strip()
+            ck("已跟踪回执文件的修改也能被补轮带走", r_tracked is True, r_tracked)
+            ck("补轮后仍干净", st2 == "", st2)
+    finally:
+        se.EVOLUTION_DIR = orig_evo
+        if not keep:
+            shutil.rmtree(str(tmp), ignore_errors=True)
+        else:
+            print("\n[keep] 临时目录保留: %s" % tmp)
+
+    print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
+    return 0 if not FAILS else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,2242 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+project_registry.py — 跨 Agent 项目登记库（落点 .evolution/registry/，随私有库上云）
+================================================================================
+
+为什么需要它
+------------
+nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与日志：它回答「这个任务现在
+谁在做」。但它回答不了换一个 Agent、换一台机器之后最先冒出来的三个问题：
+
+  1. 这个项目是干什么的、核心要点在哪？
+  2. 上一轮做到哪一步了，为什么停在那？
+  3. 这些事实是**哪台机器、哪个 Agent** 跑出来的，后来推没推到 GitHub？
+
+于是同一个项目在不同 Agent 眼里是三个不同的东西（名字不一样、路径不一样、进度不一样），
+接手成本全落在「重新读一遍代码」上。本模块把这三件事固化成一条**追加写入的事件流**，
+随 `.evolution/` 推送到 GitHub 私有库，任何 Agent 拉一次私有库就能查到。
+
+三条设计约束（决定了下面的全部结构）
+------------------------------------
+1. **事件是唯一事实源，其余全部是派生物。**
+   `events-<host>.jsonl` 只追加、永不重写；`project.json` / `profile.md` / `index/*`
+   都是可由事件重建的视图（`--rebuild`）。因此多台机器同时写、git 合并冲突时，
+   冲突只可能落在派生物上——重建即可，事实不会丢。
+
+2. **一机一文件。**（沿用 `op_journal.py` 的既有结论）
+   跨端同步的文件若被多台机器追加，git 里必然反复冲突；按主机名拆文件就把
+   「多端历史可查」与「单端只追加」同时拿到。所以事件流是 `events-<host>.jsonl`，
+   索引是 `index/*-<host>.jsonl`。
+
+3. **写库失败绝不影响主流程。**（沿用 `op_journal.record` 的纪律）
+   `hook_*` 与 `register_event` 内部吞掉一切异常并返回 False——登记一个项目
+   远没有「让 claim/done/route 正常返回」重要。失败痕迹写进本机
+   `.errors-<host>.log`（git 排除），由 `--doctor` 暴露，不做静默黑洞。
+
+目录结构（为什么这样分）
+------------------------
+    .evolution/registry/
+      README.md                       手写入口：怎么查、怎么接手
+      schema/v1.md                    字段契约
+      hosts/<host>.json               本机档案：主机名/IP/系统/首次/最后（每机只写自己那份）
+      projects/<shard>/<pid>/         shard = sha1(身份) 前 2 位 —— 十万级也不会把单目录撑爆
+          project.json                首次见到时的快照（可由事件重建）
+          profile.md                  人/Agent 可读摘要（**接手的入口文件**）
+          events-<host>.jsonl         事件流（追加，唯一事实源）
+      index/
+          projects-<host>.jsonl       pid → 路径/名称（快速列举）
+          aliases-<host>.jsonl        模糊名/别名 → pid（不同 Agent 的叫法都能检索到）
+          summary.md                  总览（重建产物）
+      .errors-<host>.log              本机写入失败留痕（git 排除）
+      .push-<host>.json               推送水位（git 排除）
+
+为什么 `pid` 同时带可读 slug 与哈希
+-----------------------------------
+纯 slug 会在两个同名项目（`D:\\a\\api`、`D:\\b\\api`）上撞车；纯哈希不可读、没法用
+`ls` 看懂。取 `"<slug>-<sha1(身份)[:6]>"`：slug 给人看，哈希保证唯一且稳定。
+身份优先用 git 远端（`git:github.com/org/repo`）——**同一个仓库在两台机器克隆下来
+会落到同一个 pid**，事件流天然合并；没有远端才退化成绝对路径。
+
+怎么被「自动」调用
+------------------
+不是靠使用者记得，而是挂在既有必经路径上（全部包在 try/except 里，禁用有开关）：
+  * `auto_router.py` 路由判定完成 → `stage=route`
+  * `nm_register.claim_task_atomic` → `stage=claim`（成功/被他人占用/文件冲突都记）
+  * `nm_register.complete_task_atomic` → `stage=done`
+  * `nm_register.release_task_atomic` → `stage=release`
+  * `sync_evolution.py` 推送成功 → `flush_push()` 给期间变动过的项目补 `stage=push`
+
+用法
+----
+    # 查：不同 Agent 用自己习惯的叫法都能命中
+    python scripts/project_registry.py find 点餐
+    python scripts/project_registry.py find D:\\proj\\api
+
+    # 看：直接给出接手摘要（含 nm-skills 台账位置与下一步建议）
+    python scripts/project_registry.py show --project D:\\proj\\api
+
+    # 手工登记一条线索（agent 之间交接「坑」与「下一步」就用它）
+    python scripts/project_registry.py event --stage note --project . --note "迁移到 v2 卡在 X"
+
+    # 维护
+    python scripts/project_registry.py list --limit 20
+    python scripts/project_registry.py rebuild
+    python scripts/project_registry.py doctor
+    python scripts/project_registry.py selftest
+
+隔离（测试必须用）
+------------------
+`AUTO_SKILLS_REGISTRY_DIR` 把整个登记库重定向到临时目录（与
+`AUTO_SKILLS_DB_ISOLATE` / `AUTO_SKILLS_JOURNAL_DIR` 同一思路：只影响本进程及子进程，
+崩溃即失效，不改任何配置文件）；`AUTO_SKILLS_REGISTRY_DISABLE=1` 直接停用。
+回归测试漏了隔离的代价是往**要跨端同步的私有库**里灌假项目记录，比数据库脏数据更难清。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SKILL_ROOT = SCRIPT_DIR.parent
+EVOLUTION_DIR = SKILL_ROOT / ".evolution"
+
+SCHEMA_VERSION = 1
+REGISTRY_DIR_ENV = "AUTO_SKILLS_REGISTRY_DIR"
+DISABLE_ENV = "AUTO_SKILLS_REGISTRY_DISABLE"
+
+# 阶段词表：词表本身是契约（守卫与文档都按它校验），新增阶段只加不改。
+STAGES: Dict[str, str] = {
+    "invoke": "技能被调用（进程级入口，尚未做判定）",
+    "route": "路由判定完成（档位/成员计划已定）",
+    "claim": "nm-skills 任务认领（含被拒与被拦截）",
+    "execute": "执行阶段（显式登记）",
+    "verify": "验证阶段（测试/审查的结论）",
+    "release": "任务锁释放（放弃或提前释放）",
+    "done": "任务完成（工作登记表已落盘）",
+    "push": "已推送到 GitHub 私有库（由 sync_evolution 回填）",
+    "note": "自由备注（接手线索、坑、下一步）",
+}
+
+# 触发 profile.md 重渲染的阶段：高频的 route 不重写，避免每次调用都多一次 IO。
+_PROFILE_STAGES = ("claim", "done", "push", "verify", "release", "note")
+
+_BAD_PATH_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_SLUG_KEEP = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
+
+# 自由文本里的凭据：`route` 的任务原话是**用户顺手打出来的**（「把 sk-xxx 换掉」
+# 「连 mysql://root:pw@host 那个库」），不经确认就会被写进登记库并跨端同步。
+# 这不是"用户主动提交"，所以必须在出口做一次最小化遮蔽，而不是指望用户不写。
+_SECRET_RE = re.compile(
+    # 前面必须是"词的开始"：否则 `TASK-2026-12-01T09:14:02` 里从 `SK-` 开始就被当成
+    # sk- 凭据整段遮成 `TA***`（实测把 66 条事件的任务号吃掉了，可追溯性全丢）。
+    # 凭据总是独立出现（空格/引号/括号之后），给它加个前导边界不会漏掉真凭据。
+    r"(?<![A-Za-z0-9_\-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+    r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,})"
+    # 凭据段可能含 `@`（如 `https://user:p@ss@host/...`），也可能只有一段 token
+    # 而没有冒号（`https://glpat-xxx@gitlab.com/...`）——都要按「authority 里最后
+    # 一个 @ 之前」整段吃掉，否则会在首个 @ 处截断，把密码后半截留在明文里。
+    r"|(?<=://)[^/\s\"']+@",
+    re.I,
+)
+
+
+def _redact(text: Any, limit: int = 0) -> str:
+    """遮蔽自由文本里的凭据并按需截断（`limit=0` 表示不截断）。"""
+    s = _SECRET_RE.sub("***", str(text or ""))
+    return s[:limit] if limit and limit > 0 else s
+
+
+def _shorten(text: Any, limit: int, mark: str = "…") -> str:
+    """截断摘要类文本，并让「截断了」这件事在文本里看得见。
+
+    为什么不能直接 `[:60]`：summary.md 是索引，硬切会让读者把半截词当成事实本身
+    （实测出现过 `…名下仓库的元`——半截词，看不出是截断）。这里优先停在空白/标点上，
+    只有当截断窗口内一个边界都没有（一长串中文没有空格）时才硬切：中文没有可退的
+    词边界，硬切是唯一选择，但至少带省略号。
+    """
+    s = str(text or "")
+    if limit <= 0 or len(s) <= limit:
+        return s
+    cut = s[:max(1, limit - len(mark))]
+    for i in range(len(cut) - 1, max(0, len(cut) - 24), -1):
+        if cut[i] in " \t\r\n,.;:!?，。；：、！？)）]】」\"'":
+            cut = cut[:i]
+            break
+    return cut.rstrip() + mark
+
+
+# --------------------------------------------------------------------------- #
+# 基础工具
+# --------------------------------------------------------------------------- #
+
+def registry_dir() -> Path:
+    """登记库根目录。环境变量优先（测试隔离），否则 .evolution/registry。"""
+    env = os.environ.get(REGISTRY_DIR_ENV, "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return EVOLUTION_DIR / "registry"
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _ts_key(at: Any) -> float:
+    """事件时间 → 可比较的数字。
+
+    为什么不能直接用字符串比：`at` 是**本机时区**的 ISO8601，字典序在跨时区时会错序
+    （`T04:47:50+08:00` 会排在更晚的 `T21:00:00+00:00` 前面）——那会让「最后活跃」
+    倒挂、`flush_push` 的水位漏记回执。解析失败按 0 处理（不抛，这是热路径）。
+    """
+    try:
+        return datetime.fromisoformat(str(at or "")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def host_key() -> str:
+    """主机名 → 文件名安全键。跨机器共用私有库时，它就是「这份事件是谁写的」的标识。"""
+    raw = ""
+    try:
+        raw = socket.gethostname() or ""
+    except Exception:
+        raw = ""
+    key = re.sub(r"[^0-9A-Za-z._-]+", "-", raw).strip("-._").lower()
+    return key[:48] or "unknown-host"
+
+
+def _tun_ip(ip: str) -> bool:
+    """代理 TUN 的 fake-ip 网段（198.18.0.0/15）。记机器指纹时不能把它当本机 IP。
+
+    实测本机：UDP 探测与 gethostbyname 都可能先返回 `198.18.0.1`（FlClash TUN 抢了默认
+    路由），只取「第一个能拿到的地址」会把代理网卡写进登记库，跨端看就完全不可信了。
+    """
+    try:
+        a, b = ip.split(".")[0], ip.split(".")[1]
+        return a == "198" and b in ("18", "19")
+    except Exception:
+        return False
+
+
+def host_ips() -> List[str]:
+    """本机全部候选 IPv4（去重、去回环、去 TUN），按「更像物理内网」排序。"""
+    cands: List[str] = []
+    try:
+        for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = item[4][0]
+            if ip and ip not in cands:
+                cands.append(ip)
+    except Exception:
+        pass
+    for probe in ("10.255.255.255", "223.5.5.5", "8.8.8.8"):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect((probe, 1))
+                ip = s.getsockname()[0]
+                if ip and ip not in cands:
+                    cands.append(ip)
+            finally:
+                s.close()
+        except Exception:
+            continue
+
+    def rank(ip: str) -> int:
+        if _tun_ip(ip):
+            return 90
+        if ip.startswith("127.") or ip.startswith("169.254."):
+            return 80
+        if ip.startswith("192.168."):
+            return 0
+        if ip.startswith("10."):
+            return 1
+        if ip.startswith("172."):
+            try:
+                if 16 <= int(ip.split(".")[1]) <= 31:
+                    return 2
+            except Exception:
+                pass
+        return 10
+
+    return sorted([ip for ip in cands if ip], key=rank)
+
+
+def host_ip() -> str:
+    """主 IPv4：优先物理内网段，绝不返回 TUN 的 fake-ip。"""
+    ips = host_ips()
+    return ips[0] if ips else ""
+
+
+_MACHINE: Dict[str, str] = {}
+
+
+def machine_block() -> Dict[str, str]:
+    """本机指纹。进程内缓存一次：`host_ips()` 会做 `getaddrinfo(gethostname())`，
+    在 DNS/NetBIOS 异常时会阻塞数秒，而这条路径挂在 claim/route 上 —— 崩溃能被
+    try 住，**慢**不能。"""
+    if _MACHINE:
+        return dict(_MACHINE)
+    blk = {
+        "host": host_key(),
+        "ip": host_ip(),
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "arch": platform.machine(),
+        "python": platform.python_version(),
+        "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+    }
+    _MACHINE.update({k: v for k, v in blk.items() if v})
+    return dict(_MACHINE)
+
+
+def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
+                 _key: str = "") -> Any:
+    """递归遮蔽所有字符串叶子。只遮几个具名字段是不够的：`hook_claim` 会把任务原话
+    同时写进 `nm.task_name`，`route`/`verify`/`key_points` 也都是自由文本入口。"""
+    limits = limits or {}
+    if isinstance(obj, dict):
+        return {k: _redact_tree(v, limits, k) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_tree(v, limits, _key) for v in obj]
+    if isinstance(obj, str):
+        return _redact(obj, limits.get(_key, 0))
+    return obj
+
+
+def _atomic_write(path: Path, text: str) -> bool:
+    """先写临时文件再 os.replace —— 崩溃时不会留下半截 JSON。
+
+    失败要留痕：磁盘满 / 只读挂载 / ACL 拒绝都会走这里，静默返回 False 就等于
+    「事实源写失败了但没人知道」，与本模块开头承诺的「不做静默黑洞」直接矛盾。
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 唯一临时名：并发写同一目标时，固定 `.tmp` 会互相截断（Windows 上还可能让
+        # os.replace 抛共享冲突，视图更新被静默丢弃 —— 那就等于事实在、视图不更新）。
+        tmp = path.with_name("%s.%d.%s.tmp" % (path.name, os.getpid(),
+                                               uuid.uuid4().hex[:8]))
+        # 目标被别的进程/杀软打开时，Windows 的 MoveFileExW 需要删除权，会抛
+        # PermissionError —— 尤其在并发 route 时。重试两次即可吃掉绝大多数瞬时占用。
+        for attempt in range(3):
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text)
+                os.replace(str(tmp), str(path))
+                return True
+            except Exception:
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+        return False
+    except Exception as e:
+        _note_error("atomic_write(%s)" % path.name, e)
+        return False
+
+
+def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
+    """单行单次写入：多进程并发追加时靠 O_APPEND 保证整行不撕裂。失败同样要留痕。"""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(obj, ensure_ascii=False, sort_keys=False) + "\n"
+        # 上一次崩溃/外部工具可能把文件截成半行。若不管，这一条会**粘在残片后面**，
+        # `json.loads` 失败 → 新写入的这条真实事件也一起被跳过：事实源静默丢两条。
+        need_nl = False
+        try:
+            if path.exists() and path.stat().st_size > 0:
+                with open(path, "rb") as rf:
+                    rf.seek(-1, os.SEEK_END)
+                    need_nl = rf.read(1) != b"\n"
+        except Exception:
+            need_nl = False
+        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            if need_nl:
+                f.write("\n")
+                _note_error("append_jsonl(%s)" % path.name,
+                            ValueError("事件流尾部是半行，已补换行后追加"))
+            f.write(line)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        return True
+    except Exception as e:
+        _note_error("append_jsonl(%s)" % path.name, e)
+        return False
+
+
+def _tail_lines(path: Path, limit: int, max_bytes: int = 96 * 1024) -> List[str]:
+    """只读文件尾部若干行。事件流会无限增长，任何「全量读」都不能出现在热路径上。"""
+    try:
+        size = path.stat().st_size
+        if size <= 0:
+            return []
+        block = min(size, max_bytes)
+        with open(path, "rb") as f:
+            f.seek(size - block)
+            data = f.read().decode("utf-8", "replace")
+        lines = [ln for ln in data.splitlines() if ln.strip()]
+        if block < size and lines:
+            lines = lines[1:]  # 首行可能是被截断的半个 JSON，丢掉
+        return lines[-limit:]
+    except Exception:
+        return []
+
+
+ROTATE_ENV = "AUTO_SKILLS_REGISTRY_ROTATE_BYTES"
+DEFAULT_ROTATE_BYTES = 8 * 1024 * 1024
+
+
+def _rotate_bytes() -> int:
+    try:
+        v = int(os.environ.get(ROTATE_ENV, "") or DEFAULT_ROTATE_BYTES)
+    except Exception:
+        return DEFAULT_ROTATE_BYTES
+    return max(0, v)
+
+
+def _rotate_events_if_needed(pdir: Path, ep: Path) -> None:
+    """事件流按体积轮转：把整份文件搬进 `history/<host>/`，**从不删除任何事实**。
+
+    为什么目录名必须是 `history/` 而不是 `archive/`：`.evolution/.gitignore` 里有一条
+    无前导斜杠的 `archive/`，它会匹配任意层级的同名目录 —— 轮转出来的事件会被静默
+    排除出私有库，等于丢事实。
+
+    读者（`_events_of` / `rebuild` / `flush_push`）统一走 `_event_files()`，会把
+    `history/` 一起读进来，所以轮转对「时间线」与「重建」是透明的。
+    """
+    try:
+        limit = _rotate_bytes()
+        if limit <= 0 or not ep.exists() or ep.stat().st_size < limit:
+            return
+        stamp = datetime.now().strftime("%Y%m")
+        hist = pdir / "history" / host_key()
+        dst = hist / ("events-%s.jsonl" % stamp)
+        n = 1
+        while dst.exists():          # 同月重复轮转：加序号，绝不覆盖
+            n += 1
+            dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        # 用 link 而不是 replace：两个进程同时轮转时，replace 会**无条件覆写**目标，
+        # 把先归档的那整份历史吃掉；link 遇已存在会抛 FileExistsError，换序号再来。
+        linked = False
+        for _ in range(50):
+            try:
+                os.link(str(ep), str(dst))
+                linked = True
+                break
+            except FileExistsError:
+                n += 1
+                dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
+        if linked:
+            ep.unlink()
+    except Exception as e:
+        _note_error("rotate_events", e)
+
+
+def _event_files(pdir: Path) -> List[Path]:
+    """本项目的全部事件文件：根目录还在写的 + `history/` 里已轮转的。"""
+    out: List[Path] = []
+    try:
+        out.extend(sorted(pdir.glob("events-*.jsonl")))
+        hist = pdir / "history"
+        if hist.is_dir():
+            out.extend(sorted(hist.glob("*/events-*.jsonl")))
+    except Exception:
+        pass
+    return out
+
+
+def _host_of_event_file(p: Path) -> str:
+    """事件文件属于哪台机器。轮转后的形状是 `history/<host>/events-<stamp>.jsonl`。"""
+    if p.parent.parent.name == "history":
+        return p.parent.name
+    return p.name[len("events-"):-len(".jsonl")]
+
+
+def _note_error(where: str, exc: BaseException) -> None:
+    """失败留痕：写本机 .errors-<host>.log（git 排除），由 --doctor 暴露。"""
+    try:
+        p = registry_dir() / (".errors-%s.log" % host_key())
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with open(p, "a", encoding="utf-8", newline="\n") as f:
+            f.write("%s\t%s\t%s: %s\n" % (
+                now_iso(), where, type(exc).__name__, str(exc)[:300]))
+    except Exception:
+        pass
+
+
+def sanitize_slug(text: str, limit: int = 40) -> str:
+    """项目名 → 目录名片段。保留中文（Windows/UTF-8 都可用），去掉路径非法字符。"""
+    s = _BAD_PATH_CHARS.sub("-", str(text or "").strip())
+    s = _SLUG_KEEP.sub("-", s)
+    s = re.sub(r"-{2,}", "-", s).strip("-._")
+    return s[:limit] or "project"
+
+
+# --------------------------------------------------------------------------- #
+# 开关
+# --------------------------------------------------------------------------- #
+
+def _cfg_registry_enabled() -> Optional[bool]:
+    """读 .evolution/config.yaml 的 registry.enabled。读不到就返回 None（按默认开）。
+
+    刻意不强依赖 PyYAML：技能链路上跑的可能是不带 yaml 的解释器（已有先例），
+    而这里只需要一个布尔量。有 yaml 就用 yaml（更准），没有就走行扫描。
+    """
+    cfg = EVOLUTION_DIR / "config.yaml"
+    if not cfg.exists():
+        return None
+    try:
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(text) or {}
+        node = data.get("registry") if isinstance(data, dict) else None
+        if isinstance(node, dict) and "enabled" in node:
+            return bool(node.get("enabled"))
+        return None
+    except Exception:
+        pass
+    # 行扫描兜底：只认「registry: 段落下缩进的 enabled:」
+    in_reg = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_reg = raw.split(":")[0].strip() == "registry"
+            continue
+        if in_reg:
+            k, _, v = raw.strip().partition(":")
+            if k.strip() == "enabled":
+                return v.strip().lower() in ("true", "1", "yes", "on")
+    return None
+
+
+def is_enabled() -> bool:
+    if os.environ.get(DISABLE_ENV, "").strip() in ("1", "true", "yes", "on"):
+        return False
+    v = _cfg_registry_enabled()
+    return True if v is None else bool(v)
+
+
+# --------------------------------------------------------------------------- #
+# 项目识别（身份 / 名字 / 作用 / 要点）
+# --------------------------------------------------------------------------- #
+
+def _scrub_url(url: str) -> str:
+    """剥离 URL authority 里的 userinfo：`https://user:token@host/org/repo` → `https://host/org/repo`。
+
+    为什么这一步是**上线前必须**的：登记的是**任意项目**的 git 远端，而
+    `git clone https://me:ghp_xxx@github.com/org/repo` 是很常见的形态。这个字段会写进
+    `project.json`、每条事件、`profile.md`，然后随 `.evolution/` 推到 GitHub —— 一旦
+    带 token 落盘并推送，就等于把凭据写进了 git 历史，只能去轮换。
+    `normalize_remote()` 早就剥了（身份键只用归一化值），漏的是**展示字段**。
+    scp 形态 `git@host:org/repo` 里的 `git@` 是用户名不是凭据，保留。
+
+    注意用 `[^/\\s]+@` 贪婪到 authority 里**最后一个** `@`：密码本身可能含 `@`
+    （`https://u:p@ss@host/x`），只吃到首个 `@` 会把 `ss@host/x` 留成明文。
+    """
+    s = str(url or "").strip()
+    return re.sub(r"(?<=://)[^/\s]+@", "", s)
+
+
+def _config_candidates(gitdir: Path) -> List[Path]:
+    """`.git/config` 的候选位置。worktree 的 `.git` 文件指向 `.git/worktrees/<name>`，
+    真正的 config 在它 `commondir` 指的目录下（不在该子目录里）。"""
+    out = [gitdir / "config"]
+    try:
+        cd = gitdir / "commondir"
+        if cd.is_file():
+            p = Path(cd.read_text(encoding="utf-8", errors="replace").strip())
+            if not p.is_absolute():
+                p = (gitdir / p).resolve()
+            out.append(p / "config")
+    except Exception:
+        pass
+    return out
+
+
+def _read_git_url(gitdir: Path) -> str:
+    """读 `[remote "origin"] url`。要容忍注释行、`url = "..."` 引号形态与 commondir。"""
+    for cfg in _config_candidates(gitdir):
+        try:
+            if not cfg.exists():
+                continue
+            text = cfg.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        block = re.search(r'\[remote\s+"origin"\](.*?)(?=\n\[|\Z)', text, re.S)
+        if not block:
+            continue
+        for line in block.group(1).splitlines():
+            s = line.strip()
+            if not s or s.startswith(("#", ";")):
+                continue
+            k, _, v = s.partition("=")
+            if k.strip().lower() != "url":
+                continue
+            return _scrub_url(v.strip().strip('"').strip("'"))
+    return ""
+
+
+def _git_dir_of(top: Path) -> Optional[Path]:
+    g = top / ".git"
+    try:
+        if g.is_dir():
+            return g
+        if g.is_file():
+            txt = g.read_text(encoding="utf-8", errors="replace").strip()
+            if txt.lower().startswith("gitdir:"):
+                p = Path(txt.split(":", 1)[1].strip())
+                return p if p.is_absolute() else (top / p).resolve()
+    except Exception:
+        return None
+    return None
+
+
+def normalize_remote(url: str) -> str:
+    """把 https / ssh / scp 三种写法归一成 `host/org/repo`，让两台机器的克隆认成同一个项目。"""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    u = u.replace("\\", "/")
+    m = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://([^/]+)/(.+)$", u)  # scheme://host/path
+    if m:
+        host, path = m.group(1), m.group(2)
+        # `user:token@` 与 `:port` 都不是身份的一部分：
+        # https://github.com:443/o/r 与 git@github.com:o/r 必须是同一个项目。
+        host = re.sub(r":\d+$", "", host.split("@")[-1])
+    else:
+        m = re.match(r"^(?:[^@/]+@)?([^:/]+)[:/](.+)$", u)          # git@host:org/repo
+        if not m:
+            return u.rstrip("/").lower()
+        host, path = m.group(1), m.group(2)
+    path = re.sub(r"/+", "/", path).strip("/")
+    if path.lower().endswith(".git"):
+        path = path[:-4]
+    return ("%s/%s" % (host, path)).lower()
+
+
+def _git_probe(path: Path) -> Dict[str, str]:
+    """拿 toplevel / branch / head。**两次调用**，别合并。
+
+    合并成一次 `rev-parse --show-toplevel --abbrev-ref HEAD --short HEAD` 有个隐蔽后果：
+    仓库已配 origin 但**还没有首个 commit** 时 `--short HEAD` 返回 128，整条命令失败，
+    于是连 `--show-toplevel` 也一起丢 —— 身份退化成绝对路径，同一仓库的两个克隆从此
+    分裂成两个项目。
+    """
+    out = {"top": "", "branch": "", "head": ""}
+    try:
+        p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
+        if p.returncode == 0:
+            lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+            if lines:
+                out["top"] = lines[0]
+    except Exception:
+        pass
+    try:
+        p = subprocess.run(["git", "-C", str(path), "rev-parse",
+                            "--abbrev-ref", "HEAD", "--short", "HEAD"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
+        if p.returncode == 0:
+            lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
+            if len(lines) > 0:
+                out["branch"] = lines[0]
+            if len(lines) > 1:
+                out["head"] = lines[1]
+    except Exception:
+        pass
+    return out
+
+
+def _git_remote_via_cli(path: Path) -> str:
+    """`_read_git_url` 读不到时再问 git（worktree / 特殊配置）。只有这条兜底路径
+    才多起一个子进程——热路径上它几乎不会走到。"""
+    try:
+        p = subprocess.run(["git", "-C", str(path), "config", "--get", "remote.origin.url"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
+        if p.returncode == 0:
+            return _scrub_url((p.stdout or "").strip())
+    except Exception:
+        pass
+    return ""
+
+
+def _read_text_head(path: Path, limit: int = 8192) -> str:
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _guess_from_readme(top: Path) -> Tuple[str, str, List[str]]:
+    """从 README 里取：名字（首个标题）、一句话作用、要点（子标题）。读不到就返回空。"""
+    name, purpose, points = "", "", []
+    for cand in ("README.md", "README.MD", "readme.md", "README.rst", "README.txt"):
+        f = top / cand
+        if not f.exists():
+            continue
+        text = _read_text_head(f)
+        if not text:
+            continue
+        lines = text.splitlines()
+        buf: List[str] = []
+        for ln in lines:
+            s = ln.strip()
+            if s.startswith("#"):
+                title = s.lstrip("#").strip()
+                if not name:
+                    name = title
+                elif title and len(points) < 5 and len(title) <= 60:
+                    points.append(title)
+                buf = []
+                continue
+            if s and not s.startswith(("![", "[!", "<", "|", "```", "---", "===", ">")):
+                if not purpose and len(s) > 8:
+                    purpose = s
+        break
+    if purpose:
+        purpose = re.sub(r"\s+", " ", purpose).strip()[:200]
+    return name, purpose, points
+
+
+def _guess_from_manifest(top: Path) -> Tuple[str, str]:
+    """package.json / pyproject.toml / Cargo.toml / go.mod 里的名字与描述。"""
+    for fn, pat_name, pat_desc in (
+        ("package.json", r'"name"\s*:\s*"([^"]+)"', r'"description"\s*:\s*"([^"]*)"'),
+        ("composer.json", r'"name"\s*:\s*"([^"]+)"', r'"description"\s*:\s*"([^"]*)"'),
+        ("pyproject.toml", r'^\s*name\s*=\s*"([^"]+)"', r'^\s*description\s*=\s*"([^"]*)"'),
+        ("Cargo.toml", r'^\s*name\s*=\s*"([^"]+)"', r'^\s*description\s*=\s*"([^"]*)"'),
+        ("go.mod", r"^module\s+(\S+)", None),
+    ):
+        f = top / fn
+        if not f.exists():
+            continue
+        text = _read_text_head(f)
+        if not text:
+            continue
+        nm = re.search(pat_name, text, re.M)
+        de = re.search(pat_desc, text, re.M) if pat_desc else None
+        name = nm.group(1).strip() if nm else ""
+        desc = de.group(1).strip() if de else ""
+        if name or desc:
+            return name, desc[:200]
+    return "", ""
+
+
+def detect_project(project_dir: Optional[str] = None) -> Dict[str, Any]:
+    """把一个目录解析成登记用的项目事实（不写盘）。任何异常都不外抛。"""
+    try:
+        p = Path(project_dir or os.getcwd()).expanduser()
+        try:
+            p = p.resolve()
+        except Exception:
+            pass
+    except Exception:
+        p = Path.cwd()
+
+    info: Dict[str, Any] = {
+        "path": str(p),
+        "top": str(p),
+        "remote": "",
+        "branch": "",
+        "head": "",
+        "name": "",
+        "purpose": "",
+        "key_points": [],
+        "slug_source": "",
+    }
+    g = _git_probe(p)
+    top = Path(g["top"]) if g.get("top") else p
+    info["top"] = str(top)
+    info["branch"] = g.get("branch", "")
+    info["head"] = g.get("head", "")
+
+    gd = _git_dir_of(top)
+    if gd is not None:
+        url = _read_git_url(gd)
+        if not url:
+            # worktree / 特殊引号与注释形态下，文件解析可能拿不到；再问一次 git。
+            url = _git_remote_via_cli(top)
+        if url:
+            info["remote"] = _scrub_url(url)
+            info["remote_normalized"] = normalize_remote(url)
+
+    rd_name, rd_purpose, rd_points = _guess_from_readme(top)
+    mf_name, mf_desc = _guess_from_manifest(top)
+
+    # 名字优先级：清单文件（最权威）→ README 标题 → 远端仓库名 → 目录名
+    remote_repo = ""
+    if info.get("remote_normalized"):
+        remote_repo = info["remote_normalized"].rstrip("/").split("/")[-1]
+    info["name"] = _redact(mf_name or rd_name or remote_repo or top.name, 120)
+    info["purpose"] = _redact(mf_desc or rd_purpose, 200)
+    info["key_points"] = [_redact(x, 120) for x in rd_points if x != info["name"]][:5]
+    info["slug_source"] = top.name or info["name"]
+    return info
+
+
+def identity_of(info: Dict[str, Any]) -> str:
+    """身份键：有 git 远端就按仓库（跨机合并），否则按绝对路径（本机唯一）。"""
+    norm = (info.get("remote_normalized") or "").strip()
+    if norm:
+        return "git:" + norm
+    return "path:" + str(info.get("top") or info.get("path") or "").lower()
+
+
+def pid_of(identity: str) -> Tuple[str, str]:
+    """返回 (pid, shard)。pid 只由身份派生，**刻意不含项目名**。
+
+    为什么名字不能进 pid：项目名是「不同 Agent 的叫法」——同一个人今天叫 shop-app、
+    明天叫「点餐系统」；把名字编进 pid，同一个项目就会分裂成两个目录，事件流各写一半，
+    正是本功能要消灭的那种状态（回归 `_test_project_registry.py` 的 T8 就是踩这条）。
+    可读性交给 profile.md / summary.md / `list` 的 name 列；pid 只负责唯一与稳定。
+    """
+    digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()
+    return digest[:10], digest[:2]
+
+
+def slug_of(info: Dict[str, Any], display_name: str = "") -> str:
+    """给人看的名字片段（写进 project.json / profile.md，不参与身份计算）。"""
+    return sanitize_slug(display_name or info.get("name")
+                         or info.get("slug_source") or "project")
+
+
+def project_dir_of(pid: str, shard: str) -> Path:
+    return registry_dir() / "projects" / shard / pid
+
+
+# --------------------------------------------------------------------------- #
+# 核心写入
+# --------------------------------------------------------------------------- #
+
+def _project_json_for(pid: str, identity: str, slug: str, info: Dict[str, Any],
+                      name: str, purpose: str, purpose_source: str,
+                      points: List[str], aliases: List[str],
+                      stage: str) -> Dict[str, Any]:
+    return {
+        "v": SCHEMA_VERSION,
+        "pid": pid,
+        "identity": identity,
+        "slug": slug,
+        "names": [name] if name else [],
+        "aliases": aliases,
+        "purpose": purpose,
+        "purpose_source": purpose_source,
+        "key_points": points,
+        "paths": [info.get("path", "")],
+        "tops": [info.get("top", "")],
+        "hosts": [host_key()],
+        "repo": {
+            "remote": info.get("remote", ""),
+            "normalized": info.get("remote_normalized", ""),
+        },
+        "created_at": now_iso(),
+        "created_by": {"host": host_key(), "stage": stage},
+    }
+
+
+def _merge_fill_project_json(path: Path, info: Dict[str, Any], name: str,
+                             purpose: str, purpose_source: str,
+                             points: Iterable[str],
+                             aliases: Iterable[str]) -> bool:
+    """把新观察到的事实并进已存在的 project.json（只增不减；冲突可被 --rebuild 覆盖）。
+
+    返回「是否真的有改动」并**只在该写的时候写盘**。理由有两个，缺一不可：
+      1. 热路径：每次 route/claim/done 都重写一份 JSON，等于给 git 制造大量无意义 diff，
+         也让多端合并更容易撞上同一个文件；
+      2. 语义：事件流才是事实，project.json 只是首次见到时的快照——没有新事实就不该变。
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("project.json 不是对象")
+    except Exception as e:
+        # 解析失败最常见的来源是**多机 git 合并冲突**（project.json 是唯一被多机同写的
+        # 文件）。留着它只会让后续每次事件都静默 return False，而 profile.md 仍从事件流
+        # 正常渲染 → 看起来一切正常。改名让下一次事件重建，同时把坏档留作证据。
+        try:
+            path.rename(path.with_name(path.name + ".broken-%s" % host_key()))
+        except Exception:
+            pass
+        _note_error("merge_fill(%s)" % path.name, e)
+        return False
+
+    changed = {"hit": False}
+
+    def _union(key: str, values: Iterable[str]) -> None:
+        cur = data.get(key)
+        cur = list(cur) if isinstance(cur, list) else []
+        for v in values:
+            v = str(v or "").strip()
+            if v and v not in cur:
+                cur.append(v)
+                changed["hit"] = True
+        data[key] = cur
+
+    if name:
+        _union("names", [name])
+    _union("aliases", aliases)
+    # 手工填写的作用优先于自动推导；自动推导的值可以被后来的自动推导覆盖
+    # （启发式改好了要能生效，否则脏值会永久留着 —— 首版就踩了这条）。
+    if purpose:
+        prev_src = str(data.get("purpose_source") or "")
+        # manual → manual 也要允许更新：否则第一次写错就永久改不掉，
+        # `event --purpose "新描述"` 会静默无效。
+        if purpose_source == "manual" and (prev_src != "manual"
+                                          or data.get("purpose") != purpose):
+            data["purpose"] = purpose
+            data["purpose_source"] = "manual"
+            changed["hit"] = True
+        elif not data.get("purpose") or (prev_src == "auto" and purpose_source == "auto"
+                                         and data.get("purpose") != purpose):
+            data["purpose"] = purpose
+            data["purpose_source"] = purpose_source or "auto"
+            changed["hit"] = True
+    if points:
+        _union("key_points", points)
+        data["key_points"] = _dedupe_points(data.get("key_points") or [])
+    _union("paths", [info.get("path", "")])
+    _union("tops", [info.get("top", "")])
+    _union("hosts", [host_key()])
+    repo = data.get("repo") if isinstance(data.get("repo"), dict) else {}
+    if info.get("remote") and not repo.get("remote"):
+        repo["remote"] = info["remote"]
+        changed["hit"] = True
+    if info.get("remote_normalized") and not repo.get("normalized"):
+        repo["normalized"] = info["remote_normalized"]
+        changed["hit"] = True
+    if repo:
+        data["repo"] = repo
+    if not changed["hit"]:
+        return False
+    return _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def register_event(
+    stage: str,
+    project_dir: Optional[str] = None,
+    *,
+    actor: str = "",
+    task: str = "",
+    note: str = "",
+    name: str = "",
+    purpose: str = "",
+    key_points: Optional[Iterable[str]] = None,
+    aliases: Optional[Iterable[str]] = None,
+    nm: Optional[Dict[str, Any]] = None,
+    route: Optional[Dict[str, Any]] = None,
+    verify: Optional[Dict[str, Any]] = None,
+    pushed: Optional[Dict[str, Any]] = None,
+    result: str = "",
+    project: Optional[Dict[str, Any]] = None,
+    force_pid: Optional[Tuple[str, str]] = None,
+) -> bool:
+    """登记一条事件。hot path 只做：解析项目（可能 1 次 git 子进程）+ 追加 1 行 + 两个小文件。"""
+    if stage not in STAGES:
+        stage = "note"
+    if not is_enabled():
+        return False
+    # 自由文本从入口就截断：`event --note` 是公共入口，没有长度上限时会写出 >96KB 的单行，
+    # 而 `_tail_lines` 只读文件尾部 96KB —— 单行超长会把最后一条事件整条丢掉（含 profile
+    # 被空事实覆盖）。hook_* 各自截 300 是对的，但公共入口不能指望调用方自觉。
+    # 脱敏必须在这里做：project.json / index/*.jsonl / profile.md 都是拿这几个值
+    # 直接落盘的，等写事件时（原来在 L1040）才 _redact 已经晚了 —— 明文先进了
+    # 私有库，再推上 GitHub。事件脱敏只是补第二道，不能当第一道。
+    note = _redact(str(note or ""), 4000)
+    purpose = _redact(str(purpose or ""), 400)
+    result = _redact(str(result or ""), 400)
+    task = _redact(str(task or ""), 400)
+    key_points = [_redact(str(x), 2000) for x in (key_points or [])][:12]
+    aliases = [_redact(str(x), 120) for x in (aliases or [])][:12]
+    try:
+        root = registry_dir()
+        root.mkdir(parents=True, exist_ok=True)
+
+        info = project if isinstance(project, dict) else detect_project(project_dir)
+        identity = identity_of(info)
+        display_name = (name or info.get("name") or "").strip()
+        if force_pid:
+            # 回填/迁移场景：调用方已经知道它是哪个项目，不能再按「路径」重算身份 ——
+            # 那条路径可能是另一台机器的（本机不存在 → 会凭空多出一个重复项目）。
+            pid, shard = str(force_pid[0]), str(force_pid[1])
+        else:
+            pid, shard = pid_of(identity)
+        slug = slug_of(info, display_name)
+        pdir = project_dir_of(pid, shard)
+        first_sight = not pdir.exists()
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        pts = [str(x).strip() for x in (key_points or []) if str(x).strip()]
+        als = [str(x).strip() for x in (aliases or []) if str(x).strip()]
+        # 见过的名字只取「最后一段目录名」。原先用 split("\\")[-1] / split("/")[-1]
+        # 两个分支，在 Windows 路径上第二个分支会返回**整条绝对路径**，于是绝对路径被
+        # 当成别名写进索引（真实数据里出现过，且每次事件都重复追加一次）。
+        _top = str(info.get("top") or info.get("path") or "")
+        _base = Path(_top).name if _top else ""
+        seen_name = [x for x in (display_name, _base) if x]
+
+        pj = pdir / "project.json"
+        # 注意：`_load_project_json()` 收的是**项目目录**，不是 project.json 路径。
+        # 传错会让每次事件都读到空快照 → known 恒空 → 别名索引每个事件重复追加一遍
+        # （两份独立评审都独立指到了这个现象，根因就是这一行）。
+        prev = _load_project_json(pdir)
+        known = set(prev.get("aliases") or []) | set(prev.get("names") or [])
+        if first_sight or not pj.exists():
+            _atomic_write(pj, json.dumps(
+                _project_json_for(pid, identity, slug, info, display_name,
+                                  purpose or info.get("purpose", ""),
+                                  "manual" if purpose else "auto",
+                                  pts or list(info.get("key_points") or []), als, stage),
+                ensure_ascii=False, indent=2) + "\n")
+        else:
+            _merge_fill_project_json(pj, info, display_name,
+                                     purpose or info.get("purpose", ""),
+                                     "manual" if purpose else "auto",
+                                     pts or list(info.get("key_points") or []),
+                                     list(als) + seen_name)
+
+        event: Dict[str, Any] = {
+            "v": SCHEMA_VERSION,
+            "at": now_iso(),
+            "stage": stage,
+            "pid": pid,
+            "path": info.get("path", ""),
+            "top": info.get("top", ""),
+            "machine": machine_block(),
+        }
+        for key, val in (("actor", actor), ("task", task), ("note", note),
+                         ("result", result), ("name", display_name),
+                         ("purpose", purpose or info.get("purpose", ""))):
+            if val:
+                event[key] = val
+        # purpose 的来源必须进事实源，不能只写在 project.json 里：
+        # 渲染层要靠它判断「这条是手写的还是从 README 自动摘的」。只存快照时，
+        # 那份快照一旦被合并冲突/旧版本写坏，手写的值就再也认不出来，自动摘录
+        # 立刻反超（本项目的「作用行变残句」就是这么发生的）。事件流才是权威。
+        event["purpose_source"] = "manual" if purpose else "auto"
+        if pts:
+            event["key_points"] = pts
+        if als:
+            event["aliases"] = als
+        if info.get("remote") or info.get("head"):
+            event["repo"] = {
+                "remote": info.get("remote", ""),
+                "normalized": info.get("remote_normalized", ""),
+                "branch": info.get("branch", ""),
+                "head": info.get("head", ""),
+            }
+            event["repo"] = {k: v for k, v in event["repo"].items() if v}
+        if nm:
+            event["nm"] = {k: v for k, v in nm.items() if v not in (None, "", [], {})}
+        if route:
+            event["route"] = route
+        if verify:
+            event["verify"] = verify
+        if pushed:
+            event["pushed"] = pushed
+        event = {k: v for k, v in event.items() if v not in (None, "", [], {})}
+
+        # 所有字符串叶子统一遮蔽（含 nm.task_name / key_points / aliases / route / verify）：
+        # 只遮 4 个具名字段是不够的 —— `hook_claim` 会把任务原话同时写进 nm.task_name，
+        # 那里就成了明文凭据通道。长度上限也在这里给，别让单行撑爆事件流。
+        event = _redact_tree(event, {"task": 400, "note": 4000, "result": 400,
+                                     "purpose": 400, "task_name": 400, "changes": 400,
+                                     "name": 120, "alias": 120, "key_points": 2000})
+
+        ep = pdir / ("events-%s.jsonl" % host_key())
+        _rotate_events_if_needed(pdir, ep)
+        if not _append_jsonl(ep, event):
+            # 事实源写失败必须出声：否则接手方看到的时间线缺一段，却以为那段时间没人干活。
+            _note_error("append_event(%s)" % stage, OSError("append failed: %s" % ep))
+            return False
+
+        # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件
+        idx = root / "index"
+        # `not prev` 兜住「目录已建、事件还没写成功」的中间态（上次崩在 mkdir 之后）：
+        # 那种情况 first_sight 已是 False，若只看 first_sight，这个项目**永远进不了索引**，
+        # `list` 从此看不到它。
+        if first_sight or not prev or not (idx / ("projects-%s.jsonl" % host_key())).exists():
+            _append_jsonl(idx / ("projects-%s.jsonl" % host_key()),
+                          {"at": event["at"], "pid": pid, "shard": shard,
+                           "path": info.get("path", ""), "name": display_name})
+        for a in [x for x in dict.fromkeys(list(als) + seen_name) if x and x not in known]:
+            known.add(a)   # 同一批里的重复也要挡住，否则一次事件写下两行同样的别名
+            _append_jsonl(idx / ("aliases-%s.jsonl" % host_key()),
+                          {"at": event["at"], "pid": pid, "alias": a,
+                           "alias_norm": a.lower()})
+
+        # 本机档案：每机只写自己那份，不会被别人并发写
+        _touch_host(root, info)
+
+        if first_sight or stage in _PROFILE_STAGES:
+            _atomic_write(pdir / "profile.md", render_profile(pid, pdir))
+        return True
+    except (KeyboardInterrupt, SystemExit):
+        # 中断不该被"登记失败"吞掉：CLI 批量调用时那会把 Ctrl-C 变成 exit 1 并延迟一拍。
+        raise
+    except BaseException as e:  # noqa: BLE001 —— 登记失败绝不能打断主流程
+        try:
+            _note_error("register_event(%s)" % stage, e)
+        except Exception:
+            pass
+        return False
+
+
+def _touch_host(root: Path, info: Dict[str, Any]) -> None:
+    hp = root / "hosts" / ("%s.json" % host_key())
+    data: Dict[str, Any] = {}
+    try:
+        if hp.exists():
+            data = json.loads(hp.read_text(encoding="utf-8")) or {}
+            if not isinstance(data, dict):
+                data = {}
+    except Exception:
+        data = {}
+    # 每次 route 都重写这份 JSON，等于每次技能调用都给私有库造一份 diff；
+    # last_seen 精确到小时已经足够回答「这台机器还在不在」。
+    try:
+        _prev = datetime.fromisoformat(str(data.get("last_seen") or ""))
+        if (datetime.now().astimezone() - _prev).total_seconds() < 3600:
+            return
+    except Exception:
+        pass
+    m = machine_block()
+    data.setdefault("first_seen", now_iso())
+    data["last_seen"] = now_iso()
+    data.update(m)
+    alembic = data.get("clients")
+    alembic = alembic if isinstance(alembic, list) else []
+    for a in ("auto_router", "nm_register"):
+        if a not in alembic:
+            alembic.append(a)
+    data["clients"] = alembic
+    data.setdefault("registry_root", "")
+    data["registry_root"] = str(root)
+    _atomic_write(hp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+# --------------------------------------------------------------------------- #
+# 渲染（profile.md 是「接手入口」，所以它必须能独立看懂）
+# --------------------------------------------------------------------------- #
+
+def _all_lines(path: Path) -> List[str]:
+    """整文件读（只给 rebuild / show 这类显式、低频的命令用）。
+
+    `_tail_lines` 的 96KB/尾部窗口是**热路径**的省法；一旦用它做「重建」，就等于
+    宣称「事件流是唯一事实源」却只从最后 200 条恢复事实——超过 200 条的老名字、
+    老路径、首条时间会凭空消失。
+    """
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return [ln for ln in f.read().splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def _events_of(pdir: Path, limit: int = 200, full: bool = False) -> List[Dict[str, Any]]:
+    recs: List[Dict[str, Any]] = []
+    try:
+        for p in _event_files(pdir):
+            lines = _all_lines(p) if full else _tail_lines(p, limit)
+            for ln in lines:
+                try:
+                    r = json.loads(ln)
+                except Exception:
+                    continue
+                if isinstance(r, dict):
+                    recs.append(r)
+    except Exception:
+        pass
+    recs.sort(key=lambda r: _ts_key(r.get("at")))
+    return recs if full else recs[-limit:]
+
+
+def _load_project_json(pdir: Path) -> Dict[str, Any]:
+    try:
+        d = json.loads((pdir / "project.json").read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _is_cap_len(n: int) -> bool:
+    """这个长度像不像「被 cap 截断」的残尾。
+
+    两种缩水都要容忍：截断点落在空白上被 strip 掉几个字符；脱敏把 sk-xxx 换成 ***
+    又短一截。所以不是死等 120/400，而是给每个 cap 留一段容差带。
+    代价：一条正好 100~120 字符的合法要点，如果恰是另一条更长要点的前缀，
+    会被当成截断副本合并掉（极罕见，且内容没丢，只是少了重复那条）。
+    """
+    return (100 <= n <= 120) or (380 <= n <= 400) or (1980 <= n <= 2000)
+
+
+def _dedupe_points(values) -> List[str]:
+    """去掉「截断前缀」形态的重复要点。
+
+    事件流/历史写入时会把字符串叶子截到 120/400 字符，于是同一条长要点可能同时存在
+    全量版与截断版；两者内容前缀相同、字面不同，逐字比较的 union 会把它们都留下，
+    profile 里就出现两条一模一样的要点。这里保留更长的那条。
+    """
+    out: List[str] = []
+    for v in values:
+        v = str(v or "").strip()
+        if not v or v in out:
+            continue
+        # 长度按 strip 后算：截断点正好落在空白上会少 1 个字符，用原始长度判会漏。
+        shorter = [q for q in out if _is_cap_len(len(q.strip())) and v.startswith(q.strip())]
+        if shorter:
+            out = [q for q in out if q not in shorter]
+            out.append(v)
+            continue
+        if any(_is_cap_len(len(v)) and q.startswith(v) for q in out):
+            continue
+        out.append(v)
+    return out
+
+
+def _merge_facts(pdir: Path, full: bool = False) -> Dict[str, Any]:
+    """从事件流 + project.json 汇总出渲染所需的全部事实（事件优先，project.json 兜底）。"""
+    pj = _load_project_json(pdir)
+    evs = _events_of(pdir, full=full)
+    names: List[str] = list(pj.get("names") or [])
+    aliases: List[str] = list(pj.get("aliases") or [])
+    paths: List[str] = list(pj.get("paths") or [])
+    hosts: List[str] = list(pj.get("hosts") or [])
+    points: List[str] = _dedupe_points(pj.get("key_points") or [])
+    purpose = str(pj.get("purpose") or "")
+    # 手工写的 purpose（purpose_source=manual）必须压过事件里自动抓取的那条。
+    # register_event 写 project.json 时已经用同一判据护住了 manual，但「渲染」这一层
+    # 原来只看「最后一条非空 purpose 胜出」——而 route/claim/done 每轮都会带一条从
+    # README/SKILL 摘出来的 auto purpose，于是用户写的一句话被摘录片段盖掉，且摘录
+    # 常停在「……往往面临严重混乱：」这种没写完的冒号上（实测 106 字符截断）。
+    manual_purpose = purpose if str(pj.get("purpose_source") or "") == "manual" else ""
+    identity_hint = ""
+    latest_purpose = ""
+    stages: Dict[str, int] = {}
+    last_push: Dict[str, Any] = {}
+    last_nm: Dict[str, Any] = {}
+    first_at = last_at = ""
+
+    for e in evs:
+        st = str(e.get("stage") or "")
+        if st:
+            stages[st] = stages.get(st, 0) + 1
+        at = str(e.get("at") or "")
+        if at:
+            first_at = first_at or at
+            last_at = at
+        # identity 也要能从事件流恢复：project.json 被合并冲突写坏时，否则会退化成
+        # 「按本机路径算身份」——同一仓库在两台机器上就再也不会合并到同一个 pid。
+        if not identity_hint:
+            norm = str(((e.get("repo") or {}).get("normalized")) or "")
+            if norm:
+                identity_hint = "git:" + norm
+            elif e.get("top"):
+                identity_hint = "path:" + str(e["top"]).lower()
+        if e.get("purpose"):
+            latest_purpose = str(e["purpose"])   # 最后一条非空 purpose 胜出
+            if str(e.get("purpose_source") or "") == "manual":
+                # 事件自己记着「这条是手写的」，所以手工作用能从事实源恢复 ——
+                # 不依赖 project.json 里的这一位（那份快照会被合并冲突/旧版本写坏）。
+                manual_purpose = latest_purpose
+        for k, sink in (("name", names), ("aliases", aliases)):
+            v = e.get(k)
+            if isinstance(v, str) and v and v not in sink:
+                sink.append(v)
+            elif isinstance(v, list):
+                for x in v:
+                    if x and x not in sink:
+                        sink.append(x)
+        if e.get("path") and e["path"] not in paths:
+            # 分发快照（.dist/snapshot）与私有库自身不是"项目的路径"：它们只是同一份
+            # 内容经 junction 被别的 cwd 访问时被记下来的别名，收进 profile 的
+            # 「其他路径」会让接手方以为存在第二个真实目录（复查实测踩到过）。
+            _p = str(e["path"]).replace("/", "\\").lower()
+            if "\\.dist\\" not in _p and ".dist\\snapshot" not in _p:
+                paths.append(e["path"])
+        h = (e.get("machine") or {}).get("host")
+        if h and h not in hosts:
+            hosts.append(h)
+        for x in (e.get("key_points") or []):
+            # 截断副本的归并只认 _dedupe_points 一处：这里再抄一份判据，
+            # 改了一处忘了另一处，重复条目就会重新长回来。
+            if isinstance(x, str) and x.strip():
+                points = _dedupe_points(points + [x.strip()])
+        if not purpose and e.get("purpose"):
+            purpose = str(e["purpose"])
+        if e.get("pushed"):
+            last_push = dict(e["pushed"])
+            last_push["at"] = at
+        if e.get("nm"):
+            last_nm = dict(e["nm"])
+            last_nm["at"] = at
+
+    return {
+        "pj": pj, "events": evs, "names": names, "aliases": aliases,
+        # 这里再滤一次 .dist：路径既来自事件（上面已滤）也来自 project.json 的旧快照，
+        # 只在事件侧滤，历史脏值会一直留在 profile 的「其他路径」里（复查实测）。
+        "paths": [p for p in paths
+                  if ".dist\\" not in str(p).replace("/", "\\").lower()],
+        "hosts": hosts, "points": points[:8],
+        "purpose": (manual_purpose or latest_purpose or purpose), "identity_hint": identity_hint,
+        # 来源一并给出：rebuild 必须能看出「这条是手写的」，否则它按快照里的
+        # purpose_source 判非 manual，就会用 detect_project 的摘录把手工作用覆盖掉。
+        "purpose_source": ("manual" if manual_purpose
+                           else ("auto" if (latest_purpose or purpose) else "")),
+        "stages": stages, "first_at": first_at, "last_at": last_at,
+        "last_push": last_push, "last_nm": last_nm,
+    }
+
+
+def render_profile(pid: str, pdir: Path, full: bool = False) -> str:
+    f = _merge_facts(pdir, full=full)
+    top = (f["paths"] or [""])[0]
+    display = (f["names"] or [pid])[0]
+    lines: List[str] = []
+    lines.append("# %s（`%s`）" % (display, pid))
+    lines.append("")
+    lines.append("> 本文件由 `project_registry.py` 从事件流生成，**改它无效**（重建即覆盖）。"
+                 "要补事实请用 `project_registry.py event --note ...`。")
+    lines.append("")
+    lines.append("| 项 | 值 |")
+    lines.append("| --- | --- |")
+    lines.append("| 项目目录 | `%s` |" % (top or "未记录"))
+    for extra in f["paths"][1:4]:
+        lines.append("| 其他路径 | `%s` |" % extra)
+    lines.append("| 身份键 | `%s` |" % (f["pj"].get("identity") or ""))
+    repo = (f["pj"].get("repo") or {})
+    lines.append("| Git 远端 | `%s` |" % (repo.get("remote") or "无（本地项目）"))
+    lines.append("| 作用 | %s |" % (f["purpose"] or "**待补充**（用 event --purpose 写一句）")
+                 .replace("|", "\\|"))
+    lines.append("| 见过它的机器 | %s |" % (", ".join("`%s`" % h for h in f["hosts"]) or "-"))
+    lines.append("| 首次 / 最后 | %s / %s |" % (f["first_at"] or "-", f["last_at"] or "-"))
+    lines.append("| 阶段计数 | %s |" % (", ".join("%s×%d" % (k, v)
+                                                  for k, v in sorted(f["stages"].items())) or "-"))
+    if f["last_push"]:
+        lines.append("| 已推送 | `%s` @ `%s`（%s） |" % (
+            f["last_push"].get("repo", "?"),
+            (f["last_push"].get("commit") or "?")[:12],
+            f["last_push"].get("at", "?")))
+    else:
+        lines.append("| 已推送 | 尚未推送（仅在本地私有库） |")
+    if f["last_nm"]:
+        lines.append("| 最近认领 | `%s`（%s） |" % (
+            f["last_nm"].get("task_id", "?"), f["last_nm"].get("at", "?")))
+    lines.append("")
+    lines.append("## 核心要点")
+    if f["points"]:
+        for p in f["points"]:
+            lines.append("- %s" % p)
+    else:
+        lines.append("- （尚未登记；接手时把你读出来的关键点用 `event --stage note --note` 补上）")
+    lines.append("")
+    lines.append("## 已知叫法（不同 Agent 用哪个名字都能检索到）")
+    als = [a for a in f["aliases"] if a not in f["names"]]
+    lines.append(("- " + "、".join(als)) if als else "- （暂无别名）")
+    lines.append("")
+    lines.append("## 阶段时间线（最近 15 条）")
+    lines.append("")
+    if f["events"]:
+        lines.append("| 时间 | 阶段 | 行为者 | 说明 |")
+        lines.append("| --- | --- | --- | --- |")
+        for e in f["events"][-15:]:
+            who = e.get("actor") or (e.get("machine") or {}).get("host", "")
+            desc = e.get("note") or e.get("task") or e.get("result") or ""
+            if e.get("nm"):
+                desc = ("%s %s" % (desc, e["nm"].get("task_id", ""))).strip()
+            desc = str(desc).replace("|", "\\|")[:120]
+            lines.append("| %s | `%s` | %s | %s |" % (
+                e.get("at", ""), e.get("stage", ""), who, desc))
+    else:
+        lines.append("（无事件）")
+    lines.append("")
+    lines.append("## 接手步骤（给下一个 Agent）")
+    lines.append("")
+    lines.append("1. 读上面「阶段时间线」的最后一条 —— 那就是上一轮停下的位置。")
+    lines.append("2. 查本仓库的 nm-skills 台账，确认没有别人正在做：")
+    lines.append("   `python <skills>/scripts/nm_register.py board --root \"%s\"`" % (top or "."))
+    lines.append("3. 有在跑的锁就换任务或等它释放；没有就 `claim` 后开工（会自动记进本文件）。")
+    lines.append("4. 发现本文件缺事实（作用/要点/坑）就用 `event --stage note --note` 补，"
+                 "别直接改这个文件。")
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+# --------------------------------------------------------------------------- #
+# 检索
+# --------------------------------------------------------------------------- #
+
+def _inside_root(p: Path) -> bool:
+    """路径包含性：任何写点都必须落在登记库根目录内。
+
+    为什么需要：`Path.is_dir()` **会跟随符号链接/junction**。若 `projects/<shard>/<pid>`
+    是指向库外的链接（同仓库同步到 Linux/macOS 端时符号链接会被真实还原），
+    `rebuild` 与 `register_event` 就会通过它写到库外。
+    """
+    try:
+        return p.resolve().is_relative_to(registry_dir().resolve())
+    except Exception:
+        return False
+
+
+def _all_project_dirs() -> List[Path]:
+    root = registry_dir() / "projects"
+    if not root.exists():
+        return []
+    return sorted([p for p in root.glob("*/*") if p.is_dir() and _inside_root(p)])
+
+
+def _read_jsonl_index(pattern: str, max_lines: int = 50000) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    idx = registry_dir() / "index"
+    if not idx.exists():
+        return out
+    for p in sorted(idx.glob(pattern)):
+        for ln in _tail_lines(p, max_lines, max_bytes=8 * 1024 * 1024):
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if isinstance(rec, dict):
+                out.append(rec)
+    return out
+
+
+def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """模糊检索：别名 > 目录名/项目名 > 路径 > 作用。查询本身也被归一化（去符号、小写）。"""
+    q = str(query or "").strip().lower()
+    if not q:
+        return []
+    q_compact = re.sub(r"[\s_\-/\\]+", "", q)
+
+    def hit(text: str) -> int:
+        t = str(text or "").lower()
+        if not t:
+            return 0
+        tc = re.sub(r"[\s_\-/\\]+", "", t)
+        if t == q or tc == q_compact:
+            return 100
+        if q in t or (q_compact and q_compact in tc):
+            return 60
+        return 0
+
+    scored: Dict[str, Tuple[int, Dict[str, Any]]] = {}
+
+    # 1) 别名索引（跨机器：index/aliases-*.jsonl）
+    for rec in _read_jsonl_index("aliases-*.jsonl"):
+        pid = rec.get("pid")
+        if not pid:
+            continue
+        s = hit(rec.get("alias")) or hit(rec.get("alias_norm"))
+        if s:
+            cur = scored.get(pid)
+            if not cur or s > cur[0]:
+                scored[pid] = (s, {"pid": pid, "alias": rec.get("alias", "")})
+
+    # 2) 路径/名称索引
+    for rec in _read_jsonl_index("projects-*.jsonl"):
+        pid = rec.get("pid")
+        if not pid:
+            continue
+        s = max(hit(rec.get("name")), hit(rec.get("path")))
+        if s:
+            cur = scored.get(pid)
+            if not cur or s > cur[0]:
+                scored[pid] = (s, {"pid": pid, "alias": rec.get("name", "")})
+
+    # 3) 兜底：索引缺失/过期时直接扫 project.json（有界）
+    if len(scored) < limit:
+        for pdir in _all_project_dirs()[:5000]:
+            pj = _load_project_json(pdir)
+            pid = pj.get("pid") or pdir.name
+            if pid in scored:
+                continue
+            s = 0
+            for nm in (pj.get("names") or []) + (pj.get("aliases") or []):
+                s = max(s, hit(nm))
+            for pth in (pj.get("paths") or []) + (pj.get("tops") or []):
+                s = max(s, hit(pth))
+            s = max(s, hit(pj.get("purpose")))
+            if s:
+                scored[pid] = (s, {"pid": pid, "alias": ""})
+
+    rows: List[Dict[str, Any]] = []
+    for pid, (score, meta) in scored.items():
+        pdir = _find_pdir(pid)
+        if pdir is None:
+            continue
+        f = _merge_facts(pdir)
+        rows.append({
+            "pid": pid,
+            "score": score,
+            "name": (f["names"] or [pid])[0],
+            "matched_alias": meta.get("alias", ""),
+            "path": (f["paths"] or [""])[0],
+            "purpose": f["purpose"],
+            "last_at": f["last_at"],
+            "last_stage": (f["events"][-1].get("stage") if f["events"] else ""),
+            "profile": str(pdir / "profile.md"),
+        })
+    rows.sort(key=lambda r: (-r["score"], -_ts_key(r["last_at"]), r["pid"]))
+    return rows[:limit]
+
+
+def _find_pdir(pid: str) -> Optional[Path]:
+    # pid 会被 `show --pid` 与跨机同步来的索引当作输入传进来（**不可信输入**）：
+    # 校验成纯十六进制 10 位，否则 `glob("*/%s" % pid)` 里的 `..` 会把 pdir 抬到库外。
+    if not re.fullmatch(r"[0-9a-f]{10}", str(pid or "")):
+        return None
+    root = registry_dir() / "projects"
+    if not root.exists():
+        return None
+    for p in root.glob("*/%s" % pid):
+        if p.is_dir() and _inside_root(p):
+            return p
+    return None
+
+
+def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
+    seen: Dict[str, Dict[str, Any]] = {}
+    for rec in _read_jsonl_index("projects-*.jsonl"):
+        pid = rec.get("pid")
+        if not pid:
+            continue
+        cur = seen.get(pid)
+        if not cur or str(rec.get("at", "")) > str(cur.get("at", "")):
+            seen[pid] = rec
+    rows = []
+    for pid, rec in seen.items():
+        pdir = _find_pdir(pid)
+        if pdir is None:
+            continue
+        f = _merge_facts(pdir)
+        rows.append({
+            "pid": pid,
+            "name": (f["names"] or [pid])[0],
+            "path": (f["paths"] or [""])[0],
+            "purpose": f["purpose"],
+            "last_at": f["last_at"],
+            "stages": f["stages"],
+            "profile": str(pdir / "profile.md"),
+        })
+    rows.sort(key=lambda r: _ts_key(r["last_at"]), reverse=True)
+    return rows[:limit] if limit else rows
+
+
+# --------------------------------------------------------------------------- #
+# 维护：重建 / 推送回填 / 体检
+# --------------------------------------------------------------------------- #
+
+def rebuild() -> Dict[str, Any]:
+    """从事件流重算全部派生物：project.json / profile.md / 索引 / 总览。
+
+    这是「冲突善后」与「事实回填」的唯一入口：任何被 git 合并搞乱的视图，
+    跑一次 rebuild 就与事实流对齐。
+    """
+    root = registry_dir()
+    dirs = _all_project_dirs()
+    hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    projects: List[Dict[str, Any]] = []
+
+    for pdir in dirs:
+        # 重建必须读**全量**事件：`_events_of` 默认只回最后 200 条，用它重建就等于
+        # 宣称「事件流是唯一事实源」却只从尾部恢复 —— 超过 200 条的老名字/老路径/
+        # 首条时间会凭空消失。
+        f = _merge_facts(pdir, full=True)
+        pid = f["pj"].get("pid") or pdir.name
+        pj = {
+            "v": SCHEMA_VERSION,
+            "pid": pid,
+            "identity": f["pj"].get("identity") or f.get("identity_hint") or "",
+            "slug": f["pj"].get("slug") or sanitize_slug((f["names"] or ["project"])[0]),
+            "names": f["names"],
+            "aliases": [a for a in f["aliases"] if a not in f["names"]],
+            "purpose": f["purpose"],
+            # 来源跟着**事实源**走，不只看快照：事件流里标了 manual 时，即便
+            # project.json 的 purpose_source 被合并冲突/旧版本写坏，也要认回手工作用。
+            # 否则下面那段「非 manual 就用 detect_project 重算」会拿 README 摘录
+            # 把用户写的一句话覆盖掉（复查实测的退化路径）。
+            "purpose_source": (f.get("purpose_source")
+                               or f["pj"].get("purpose_source") or "auto"),
+            "key_points": f["points"],
+            "paths": [p for p in f["paths"] if p],
+            "tops": [t for t in (f["pj"].get("tops") or []) if t],
+            "hosts": f["hosts"],
+            "repo": f["pj"].get("repo") or {},
+            "stages": f["stages"],
+            "first_at": f["first_at"],
+            "last_at": f["last_at"],
+            "last_push": f["last_push"],
+            "last_nm": f["last_nm"],
+        }
+        # 派生字段跟着启发式走：README 解析规则改好之后 rebuild 应当把它重算一遍；
+        # 手工写的（purpose_source=manual）永不覆盖。否则首版把 `>` 引用块当简介的
+        # 脏值会永久留在登记库里（首版实测就踩了）。
+        if pj.get("purpose_source") != "manual":
+            top = (pj.get("tops") or pj.get("paths") or [""])[0]
+            if top and Path(top).is_dir():
+                _fresh = detect_project(top)
+                if _fresh.get("purpose"):
+                    pj["purpose"] = _fresh["purpose"]
+                if _fresh.get("key_points"):
+                    pj["key_points"] = list(_fresh["key_points"])
+        # rebuilt_at 只在内容真的变了才更新：否则每次 rebuild 都产生一份无意义 diff，
+        # 与「派生视图不该给跨端私有库添噪音」的初衷冲突。
+        _prev_built = ""
+        _prev_body: Dict[str, Any] = {}
+        try:
+            _prev_raw = (pdir / "project.json").read_text(encoding="utf-8")
+            _prev_body = json.loads(_prev_raw) or {}
+            if isinstance(_prev_body, dict):
+                _prev_built = str(_prev_body.pop("rebuilt_at", "") or "")
+            else:
+                _prev_body = {}
+        except Exception:
+            _prev_body = {}
+        _now_body = {k: v for k, v in pj.items() if k != "rebuilt_at"}
+        pj["rebuilt_at"] = _prev_built if (_prev_body and _prev_body == _now_body) else now_iso()
+        _atomic_write(pdir / "project.json", json.dumps(pj, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write(pdir / "profile.md", render_profile(pid, pdir, full=True))
+        projects.append(pj)
+
+        # 同一项目可能有多个事件文件（根目录在写的 + history/ 已轮转的），
+        # 按 pid 去重，否则索引里会出现同一项目的多行。
+        for p in _event_files(pdir):
+            bucket = hosts_seen.setdefault(_host_of_event_file(p), {})
+            bucket[pid] = pj
+
+    # 索引按主机重建：**每台机器只重建自己那份**。
+    #
+    # 之前会遍历所有 host 并覆写 `index/*-<other_host>.jsonl`，写进去的还是跨机共享的
+    # paths[0] 与全量别名 —— 两台机器各跑一次 rebuild，这些文件内容就不同，git 里
+    # 必然冲突，正好破坏「一机一文件」这条约束。他机索引由他机自己 rebuild。
+    idx = root / "index"
+    idx.mkdir(parents=True, exist_ok=True)
+    mine = host_key()
+    for h, pid_map in hosts_seen.items():
+        if h != mine:
+            continue
+        ev = []
+        al = []
+        for pid, pj in pid_map.items():
+            pdir = _find_pdir(pid)
+            if pdir is None:
+                continue
+            # `at` 取该主机全部事件文件里最新的一条（轮转后根目录文件可能为空）。
+            last = ""
+            for p in _event_files(pdir):
+                if _host_of_event_file(p) != h:
+                    continue
+                for ln in _tail_lines(p, 1):
+                    try:
+                        at = str(json.loads(ln).get("at", ""))
+                    except Exception:
+                        at = ""
+                    if _ts_key(at) > _ts_key(last):
+                        last = at
+            ev.append({"at": last, "pid": pid,
+                       "shard": pid[:2],
+                       "path": (pj["paths"] or [""])[0], "name": (pj["names"] or [""])[0]})
+            for a in list(pj["names"]) + list(pj["aliases"]):
+                if a:
+                    al.append({"at": last, "pid": pid, "alias": a,
+                               "alias_norm": a.lower()})
+        _atomic_write(idx / ("projects-%s.jsonl" % h),
+                      "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in ev))
+        _atomic_write(idx / ("aliases-%s.jsonl" % h),
+                      "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in al))
+
+    _atomic_write(idx / "summary.md", render_summary(projects))
+    return {"projects": len(projects), "hosts": sorted(hosts_seen.keys())}
+
+
+def render_summary(projects: List[Dict[str, Any]]) -> str:
+    lines = ["# 项目登记总览（重建产物）", "",
+             "共 **%d** 个项目。查某个项目请用 `project_registry.py find <关键词>`；"
+             "接手前先读该项目目录下的 `profile.md`。" % len(projects), ""]
+    if not projects:
+        lines.append("（登记库为空）")
+        return "\n".join(lines) + "\n"
+    # 列名必须与取数口径一致：这一列取的是「出现次数最多的阶段」（见下面的
+    # sorted(..., -kv[1])），原来标成「最后阶段」会让读者把它当成时间线上的最后一环。
+    lines.append("| 项目 | 目录 | 作用 | 阶段(最多) | 最后活跃 |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    rows = sorted(projects, key=lambda p: _ts_key(p.get("last_at")), reverse=True)
+    for pj in rows[:300]:
+        name = (pj.get("names") or [pj.get("pid", "")])[0]
+        purpose = _shorten((pj.get("purpose") or "").replace("|", "\\|"), 60)
+        stages = pj.get("stages") or {}
+        last_stage = ""
+        if stages:
+            last_stage = sorted(stages.items(), key=lambda kv: -kv[1])[0][0]
+        lines.append("| %s | `%s` | %s | `%s` | %s |" % (
+            name, (pj.get("paths") or [""])[0], purpose, last_stage, pj.get("last_at", "")))
+    if len(rows) > 300:
+        lines.append("")
+        lines.append("（仅列最近 300 个，共 %d 个）" % len(rows))
+    return "\n".join(lines) + "\n"
+
+
+def flush_push(repo: str = "", branch: str = "", commit: str = "",
+               until: str = "") -> Dict[str, Any]:
+    """把「自上次推送水位以来有变动的项目」各补一条 stage=push 事件。
+
+    由 sync_evolution 推送成功后调用。水位存 `.push-<host>.json`（git 排除）：
+    它是**每台机器各自的游标**，跨端同步只会互相覆盖。
+    """
+    root = registry_dir()
+    state_p = root / (".push-%s.json" % host_key())
+    last_at = ""
+    try:
+        if state_p.exists():
+            last_at = str(json.loads(state_p.read_text(encoding="utf-8")).get("last_at") or "")
+    except Exception:
+        last_at = ""
+
+    # `until` = 本次推送**暂存完成**的时刻（由 sync_evolution 传入）。只给「暂存之前
+    # 就已存在」的事件盖已推送回执：否则 git add 之后并发写进来的事件会被错误地标成
+    # 「已推送」——那比漏记更坏，它让云端事实看起来比实际更完整。
+    t0 = until or now_iso()
+    repo = _scrub_url(repo)      # 私有库 URL 自己也可能带 userinfo，不能写进回执
+    touched: List[str] = []
+    failed = False
+    for pdir in _all_project_dirs():
+        mine = [p for p in _event_files(pdir) if _host_of_event_file(p) == host_key()]
+        if not mine:
+            continue
+        fresh = False
+        for ev_p in mine:
+            for ln in _tail_lines(ev_p, 500):
+                try:
+                    r = json.loads(ln)
+                except Exception:
+                    continue
+                if (_ts_key(r.get("at")) > _ts_key(last_at)
+                        and _ts_key(r.get("at")) <= _ts_key(t0)
+                        and r.get("stage") != "push"):
+                    fresh = True
+                    break
+            if fresh:
+                break
+        if not fresh:
+            continue
+        # 用**已知 pid** 回填，不按历史路径重新识别：paths[0] 可能是另一台机器的路径，
+        # 重新识别会 (a) 记到别的项目上，或 (b) 在本机凭空多出一个内容重复的项目目录。
+        f = _merge_facts(pdir)
+        base = (f["paths"] or [""])[0]
+        ok = register_event(
+            "push",
+            project={"path": base, "top": base, "name": (f["names"] or [""])[0],
+                     "purpose": "", "key_points": []},
+            force_pid=(pdir.name, pdir.parent.name),
+            actor="sync_evolution", result="pushed",
+            pushed={"repo": repo, "branch": branch, "commit": commit, "at": t0},
+        )
+        if ok:
+            touched.append(pdir.name)
+        else:
+            failed = True
+    # 有项目回填失败就**不动水位**：否则这一批的推送回执永久丢失，且没有任何信号
+    # （profile 会永远停在「尚未推送」，与事实相反）。
+    if not failed:
+        _atomic_write(state_p, json.dumps({"last_at": t0, "repo": repo, "commit": commit},
+                                          ensure_ascii=False, indent=2) + "\n")
+    return {"pushed_projects": len(touched), "pids": touched, "repo": repo,
+            "commit": commit, "incomplete": failed}
+
+
+def _gitignore_report(msgs: List[str]) -> bool:
+    """私有库 .gitignore 的成对性：该提交的要提交，该排除的要排除。"""
+    ok = True
+    gi = EVOLUTION_DIR / ".gitignore"
+    if not gi.exists():
+        msgs.append("[WARN] 找不到 .evolution/.gitignore")
+        return ok
+    try:
+        txt = gi.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        txt = ""
+    if re.search(r"^registry/\s*$", txt, re.M):
+        ok = False
+        msgs.append("[FAIL] .evolution/.gitignore 整个忽略了 registry/ —— 登记库不会上云")
+    elif "registry/.push-*.json" not in txt:
+        msgs.append("[WARN] .gitignore 未排除推送水位 registry/.push-*.json（每机不同，应排除）")
+    else:
+        msgs.append("gitignore         : 登记库会提交，推送水位已排除")
+    return ok
+
+
+def doctor() -> Tuple[bool, List[str]]:
+    """体检：开关/落点/权限/事件与视图是否一致/失败留痕/私有库是否忽略了登记库。"""
+    msgs: List[str] = []
+    ok = True
+
+    root = registry_dir()
+    msgs.append("registry_dir      : %s" % root)
+    msgs.append("enabled           : %s" % is_enabled())
+    msgs.append("host              : %s" % host_key())
+    msgs.append("machine           : %s" % json.dumps(machine_block(), ensure_ascii=False))
+
+    # gitignore 检查必须**先于**「登记库是否已存在」的早退：全新机器上登记库还没建，
+    # 而「整个 registry/ 被忽略」这个致命配置错误恰恰最需要在那一刻被发现
+    # （早先这里先 return，正好跳过了唯一能抓到它的检查）。
+    ok = _gitignore_report(msgs) and ok
+    if not root.exists():
+        msgs.append("[WARN] 登记库尚未创建（还没有任何事件被写入过）")
+        return ok, msgs
+
+    try:
+        probe = root / ".doctor-probe"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        msgs.append("writable          : True")
+    except Exception as e:
+        ok = False
+        msgs.append("[FAIL] 登记库不可写: %s" % e)
+
+    dirs = _all_project_dirs()
+    msgs.append("projects          : %d" % len(dirs))
+    hosts = sorted(p.stem for p in (root / "hosts").glob("*.json")) if (root / "hosts").exists() else []
+    msgs.append("hosts             : %s" % (", ".join(hosts) or "-"))
+
+    no_events, stale_profile = 0, 0
+    for pdir in dirs:
+        if not list(pdir.glob("events-*.jsonl")):
+            no_events += 1
+        if not (pdir / "profile.md").exists():
+            stale_profile += 1
+    if no_events:
+        ok = False
+        msgs.append("[FAIL] %d 个项目目录没有事件流（脏目录，建议 rebuild 后清理）" % no_events)
+    if stale_profile:
+        ok = False
+        msgs.append("[FAIL] %d 个项目缺 profile.md（跑一次 rebuild）" % stale_profile)
+
+    # 视图滞后：route 是高频阶段，不触发落盘渲染，所以 profile.md 落后是正常的；
+    # 但落后太多就意味着有人正在读一份过时的时间线（`show` 会重渲，`rebuild` 会全刷）。
+    stale_view = 0
+    for pdir in dirs:
+        prof = pdir / "profile.md"
+        evs = sorted(pdir.glob("events-*.jsonl"))
+        if not (prof.exists() and evs):
+            continue
+        try:
+            if max(p.stat().st_mtime for p in evs) > prof.stat().st_mtime + 2:
+                stale_view += 1
+        except Exception:
+            pass
+    if stale_view:
+        msgs.append("[WARN] %d 个项目的 profile.md 落后于事件流（`show` 会重渲，或跑 rebuild）"
+                    % stale_view)
+
+    err = root / (".errors-%s.log" % host_key())
+    if err.exists():
+        n = len(_tail_lines(err, 1000))
+        msgs.append("errors(this host) : %d 行 -> %s" % (n, err))
+        if n:
+            # 有失败就变红：这条日志只增不减，若永远只当信息行打印，长期失败会让
+            # 「体检通过」与事实脱钩（本项目已多次踩过「静默失败看起来一切正常」）。
+            ok = False
+            msgs.append("[FAIL] 本机登记失败 %d 行 -> %s" % (n, err))
+            msgs.append("  最近一条: %s" % (_tail_lines(err, 1) or [""])[0][:200])
+
+    # project.json 是唯一被多机同写的文件：git 合并冲突会让它不可解析，此后每次事件
+    # 都静默 return False，而 profile.md 仍从事件流正常渲染 —— 看起来一切正常。必须报出来。
+    bad_pj: List[str] = []
+    idx_pids = {r.get("pid") for r in _read_jsonl_index("projects-*.jsonl")}
+    missing_idx: List[str] = []
+    for pdir in dirs:
+        f = pdir / "project.json"
+        if f.exists():
+            try:
+                json.loads(f.read_text(encoding="utf-8"))
+            except Exception as e:
+                bad_pj.append("%s(%s)" % (pdir.name, str(e)[:40]))
+        if pdir.name not in idx_pids:
+            missing_idx.append(pdir.name)
+    if bad_pj:
+        ok = False
+        msgs.append("[FAIL] %d 个项目 project.json 不可解析（git 合并冲突？跑 rebuild）: %s"
+                    % (len(bad_pj), bad_pj[:3]))
+    if missing_idx:
+        ok = False
+        msgs.append("[FAIL] %d 个项目不在索引里（list 看不到，跑 rebuild）: %s"
+                    % (len(missing_idx), missing_idx[:3]))
+    return ok, msgs
+
+
+# --------------------------------------------------------------------------- #
+# 钩子（挂在既有必经路径上，绝不抛出）
+# --------------------------------------------------------------------------- #
+
+def hook_route(query: str, plan: Dict[str, Any], actor: str = "auto_router",
+               project_dir: Optional[str] = None) -> bool:
+    try:
+        route = {}
+        if isinstance(plan, dict):
+            for k in ("task_tier", "tier_reason", "token_saving_mode", "primary_focus",
+                      "pipeline", "members", "intent"):
+                v = plan.get(k)
+                if isinstance(v, list):
+                    names = []
+                    for item in v[:8]:
+                        if isinstance(item, dict):
+                            nm = item.get("name") or item.get("skill") or item.get("member")
+                            if nm:
+                                names.append(str(nm))
+                        elif isinstance(item, str):
+                            names.append(item)
+                    if names:
+                        route[k] = names
+                elif isinstance(v, bool):
+                    # 只收 str 会把开关型字段整条丢掉：`token_saving_mode` 实际是
+                    # bool，于是摘要里全是 `mode=-`，事后查不出当时走的是不是省 token 档。
+                    route[k] = "true" if v else "false"
+                elif isinstance(v, (int, float)):
+                    route[k] = str(v)
+                elif isinstance(v, str) and v:
+                    route[k] = v
+        # 只存结构化摘要，不存用户原话。registry/ 整棵树都会推上用户自己的 GitHub
+        # 私有库（events / project.json / profile.md 都落盘），而同一件事在
+        # skill_usage.py 里只记 query_len —— 两处口径必须一致，否则「账本脱敏、
+        # 登记库明文」只是把泄漏挪了个地方（实测 profile.md 里原样躺着三条用户原话）。
+        # 需要人读的「这个项目在做什么」由 `event --purpose` 承担，不该由原话承担。
+        digest = "route mode=%s tier=%s qlen=%d" % (
+            str(route.get("token_saving_mode") or "-")[:24],
+            str(route.get("task_tier") or "-")[:24],
+            len(str(query or "")),
+        )
+        return register_event("route", project_dir=project_dir, actor=actor,
+                              task=digest, route=route)
+    except BaseException as e:  # noqa: BLE001
+        try:
+            _note_error("hook_route", e)
+        except Exception:
+            pass
+        return False
+
+
+def hook_claim(root: Any, res: Dict[str, Any], task_name: str, client: str,
+               files: str = "", ttl_minutes: int = 0,
+               task_id: str = "", project: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        nm = {
+            "task_id": task_id or (res.get("task_id") if isinstance(res, dict) else "") or "",
+            "task_name": task_name,
+            "client": client,
+            "files": [f.strip() for f in str(files or "").split(",") if f.strip()],
+            "ttl_minutes": ttl_minutes or None,
+            "status": (res.get("status") if isinstance(res, dict) else "") or "",
+            "holder": (res.get("holder") if isinstance(res, dict) else "") or "",
+        }
+        result = "success" if (isinstance(res, dict) and res.get("success")) else \
+                 (str(res.get("status", "")).lower() if isinstance(res, dict) else "failed")
+        return register_event("claim", project_dir=str(root), actor=client,
+                              task=task_name, nm=nm, result=result, project=project)
+    except BaseException as e:  # noqa: BLE001
+        try:
+            _note_error("hook_claim", e)
+        except Exception:
+            pass
+        return False
+
+
+def hook_done(root: Any, task_id: str, changes: str, files: str = "",
+              skills: str = "", tools: str = "",
+              project: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        return register_event(
+            "done", project_dir=str(root), actor="nm_register", task=task_id,
+            result="done", project=project,
+            nm={"task_id": task_id, "changes": str(changes)[:300],
+                "files": [f.strip() for f in str(files or "").split(",") if f.strip()],
+                "skills": skills, "tools": tools},
+        )
+    except BaseException as e:  # noqa: BLE001
+        try:
+            _note_error("hook_done", e)
+        except Exception:
+            pass
+        return False
+
+
+def hook_release(root: Any, task_id: str, reason: str = "",
+                 result: str = "released",
+                 project: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        return register_event("release", project_dir=str(root), actor="nm_register",
+                              task=task_id, note=reason, result=result,
+                              nm={"task_id": task_id}, project=project)
+    except BaseException as e:  # noqa: BLE001
+        try:
+            _note_error("hook_release", e)
+        except Exception:
+            pass
+        return False
+
+
+# --------------------------------------------------------------------------- #
+# 自检（不依赖 pytest；给人与子代理一个「一次跑通」的入口）
+# --------------------------------------------------------------------------- #
+
+def selftest() -> int:
+    import tempfile
+    import shutil
+
+    fails: List[str] = []
+
+    def ck(name: str, cond: bool, detail: str = "") -> None:
+        print("  [%s] %s%s" % ("OK" if cond else "FAIL", name,
+                               "" if cond else "   <- %s" % (detail,)))
+        if not cond:
+            fails.append(name)
+
+    tmp = Path(tempfile.mkdtemp(prefix="registry-selftest-"))
+    old_env = os.environ.get(REGISTRY_DIR_ENV)
+    old_dis = os.environ.get(DISABLE_ENV)
+    os.environ[REGISTRY_DIR_ENV] = str(tmp / "registry")
+    os.environ.pop(DISABLE_ENV, None)
+    proj = tmp / "demo-project"
+    proj.mkdir(parents=True, exist_ok=True)
+    (proj / "README.md").write_text(
+        "# 点餐系统\n\n门店点餐与后厨联动。\n\n## 模块\n\n## 部署\n", encoding="utf-8")
+
+    try:
+        print("[1] 首次登记")
+        ck("register_event(route) 成功", register_event(
+            "route", project_dir=str(proj), actor="selftest", task="初始化"))
+        dirs = _all_project_dirs()
+        ck("项目目录已创建", len(dirs) == 1, dirs)
+        pdir = dirs[0]
+        ck("events 有 1 行", len(_tail_lines(pdir / ("events-%s.jsonl" % host_key()), 10)) == 1)
+        ck("project.json 已生成", (pdir / "project.json").exists())
+        ck("profile.md 已生成", (pdir / "profile.md").exists())
+        prof = (pdir / "profile.md").read_text(encoding="utf-8")
+        ck("profile 含项目目录", str(proj) in prof)
+        ck("profile 含 nm-skills 接手步骤", "nm_register.py board" in prof)
+        ck("profile 含 README 推出的作用", "门店点餐" in prof, prof[:200])
+        ck("hosts/<host>.json 已生成",
+           (tmp / "registry" / "hosts" / ("%s.json" % host_key())).exists())
+
+        print("[2] 追加不改身份")
+        ck("register_event(claim) 成功", register_event(
+            "claim", project_dir=str(proj), actor="CODE", task="T-1",
+            nm={"task_id": "T-1", "files": ["a.py"], "ttl_minutes": 45}, result="success"))
+        ck("仍是同一个项目目录", len(_all_project_dirs()) == 1)
+        ck("events 有 2 行",
+           len(_tail_lines(pdir / ("events-%s.jsonl" % host_key()), 10)) == 2)
+        ck("claim 触发 profile 重渲染", "T-1" in (pdir / "profile.md").read_text(encoding="utf-8"))
+
+        print("[3] 别名让不同叫法都能检索")
+        ck("登记别名", register_event(
+            "note", project_dir=str(proj), actor="selftest",
+            note="接手线索", aliases=["点餐", "order-food"]))
+        rows = find_projects("点餐")
+        ck("按中文别名命中", bool(rows) and rows[0]["path"] == str(proj), rows[:1])
+        rows2 = find_projects("order-food")
+        ck("按英文别名命中", bool(rows2) and rows2[0]["pid"] == rows[0]["pid"], rows2[:1])
+        rows3 = find_projects("demo-project")
+        ck("按目录名命中", bool(rows3), rows3[:1])
+
+        print("[4] 重建不丢事实")
+        before = _merge_facts(pdir)
+        st = rebuild()
+        ck("rebuild 报 1 个项目", st.get("projects") == 1, st)
+        after = _merge_facts(pdir)
+        ck("名字与别名集合不变",
+           (set(before["names"]) | set(before["aliases"]))
+           == (set(after["names"]) | set(after["aliases"])),
+           (before["names"], before["aliases"], after["names"], after["aliases"]))
+        ck("summary.md 生成", (tmp / "registry" / "index" / "summary.md").exists())
+        ck("rebuild 后仍能检索", bool(find_projects("点餐")))
+
+        print("[5] 推送回填（幂等）")
+        r1 = flush_push(repo="https://github.com/x/y.git", commit="abc1234", branch="main")
+        ck("第一次回填 1 个项目", r1.get("pushed_projects") == 1, r1)
+        r2 = flush_push(repo="https://github.com/x/y.git", commit="abc1234", branch="main")
+        ck("第二次回填 0（水位生效、不重复记）", r2.get("pushed_projects") == 0, r2)
+        prof2 = (pdir / "profile.md").read_text(encoding="utf-8")
+        ck("profile 显示已推送仓库", "github.com/x/y" in prof2, prof2[:400])
+        ck("profile 显示推送 commit", "abc1234" in prof2)
+
+        print("[6] 开关与失败留痕")
+        os.environ[DISABLE_ENV] = "1"
+        n_before = len(_tail_lines(pdir / ("events-%s.jsonl" % host_key()), 50))
+        ck("停用后不写入", register_event("note", project_dir=str(proj), note="x") is False)
+        n_after = len(_tail_lines(pdir / ("events-%s.jsonl" % host_key()), 50))
+        ck("事件行数未变", n_before == n_after, (n_before, n_after))
+        os.environ.pop(DISABLE_ENV, None)
+
+        ok, msgs = doctor()
+        print("[7] doctor")
+        for m in msgs:
+            print("      " + m)
+        ck("doctor 通过", ok, msgs)
+    finally:
+        if old_env is None:
+            os.environ.pop(REGISTRY_DIR_ENV, None)
+        else:
+            os.environ[REGISTRY_DIR_ENV] = old_env
+        if old_dis is None:
+            os.environ.pop(DISABLE_ENV, None)
+        else:
+            os.environ[DISABLE_ENV] = old_dis
+        shutil.rmtree(str(tmp), ignore_errors=True)
+
+    print("\nRESULT: %s" % ("PASS" if not fails else "FAIL %s" % fails))
+    return 0 if not fails else 1
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(
+        description="跨 Agent 项目登记库（.evolution/registry/，随私有库上云）")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_ev = sub.add_parser("event", help="登记一条事件")
+    p_ev.add_argument("--stage", default="note", choices=sorted(STAGES.keys()))
+    p_ev.add_argument("--project", default=None, help="项目目录，默认当前目录")
+    p_ev.add_argument("--actor", default="cli")
+    p_ev.add_argument("--task", default="")
+    p_ev.add_argument("--note", default="")
+    p_ev.add_argument("--name", default="", help="模糊项目名（不同 Agent 叫法不同，都记下来）")
+    p_ev.add_argument("--purpose", default="", help="一句话作用")
+    p_ev.add_argument("--point", action="append", default=[], help="核心要点，可重复")
+    p_ev.add_argument("--alias", action="append", default=[], help="别名，可重复")
+    p_ev.add_argument("--result", default="")
+
+    p_find = sub.add_parser("find", help="模糊检索项目")
+    p_find.add_argument("query")
+    p_find.add_argument("--limit", type=int, default=10)
+    p_find.add_argument("--json", action="store_true")
+
+    p_show = sub.add_parser("show", help="打印接手摘要（profile.md）")
+    p_show.add_argument("--project", default=None)
+    p_show.add_argument("--pid", default=None)
+
+    p_list = sub.add_parser("list", help="列出项目")
+    p_list.add_argument("--limit", type=int, default=30)
+    p_list.add_argument("--json", action="store_true")
+
+    sub.add_parser("rebuild", help="从事件流重建全部派生物")
+    sub.add_parser("doctor", help="体检")
+    sub.add_parser("selftest", help="端到端自检（临时目录，不碰真实登记库）")
+
+    p_push = sub.add_parser("flush-push", help="推送成功后回填 push 事件（由 sync_evolution 调用）")
+    p_push.add_argument("--repo", default="")
+    p_push.add_argument("--branch", default="")
+    p_push.add_argument("--commit", default="")
+    p_push.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "event":
+        ok = register_event(args.stage, project_dir=args.project, actor=args.actor,
+                            task=args.task, note=args.note, name=args.name,
+                            purpose=args.purpose, key_points=args.point,
+                            aliases=args.alias, result=args.result)
+        print("OK" if ok else "SKIP/FAILED（登记库已停用或写入失败，见 --doctor）")
+        return 0 if ok else 1
+
+    if args.cmd == "find":
+        rows = find_projects(args.query, limit=args.limit)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            if not rows:
+                print("未命中：%s" % args.query)
+            for r in rows:
+                print("- %s  [%s]\n    路径: %s\n    作用: %s\n    最近: %s (%s)\n    摘要: %s" % (
+                    r["name"], r["pid"], r["path"], r["purpose"] or "-",
+                    r["last_at"] or "-", r["last_stage"] or "-", r["profile"]))
+        return 0 if rows else 1
+
+    if args.cmd == "show":
+        pdir = None
+        if args.pid:
+            pdir = _find_pdir(args.pid)
+        else:
+            info = detect_project(args.project)
+            pid, shard = pid_of(identity_of(info))
+            pdir = project_dir_of(pid, shard)
+        if pdir is None or not pdir.exists():
+            print("未登记：%s" % (args.pid or args.project or os.getcwd()))
+            return 1
+        prof = pdir / "profile.md"
+        # 每次 show 都重渲：route 是高频阶段、不触发落盘渲染，读旧文件会让人
+        # 看到一条缺了最近调用的事件时间线（第一次实测就撞上了这个）。
+        _atomic_write(prof, render_profile(pdir.name, pdir, full=True))
+        print(prof.read_text(encoding="utf-8"))
+        return 0
+
+    if args.cmd == "list":
+        rows = list_projects(limit=args.limit)
+        if args.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+        else:
+            for r in rows:
+                print("%-10s %-30s %s" % (r["last_at"][:10] or "-", r["name"][:30],
+                                          r["path"]))
+            print("\n共 %d 条（--limit 可调）" % len(rows))
+        return 0
+
+    if args.cmd == "rebuild":
+        st = rebuild()
+        print(json.dumps(st, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "flush-push":
+        st = flush_push(repo=args.repo, branch=args.branch, commit=args.commit)
+        print(json.dumps(st, ensure_ascii=False) if args.json else
+              "已为 %d 个项目补记推送（repo=%s commit=%s）" % (
+                  st["pushed_projects"], st["repo"] or "-", st["commit"] or "-"))
+        return 0
+
+    if args.cmd == "doctor":
+        ok, msgs = doctor()
+        for m in msgs:
+            print(m)
+        print("\nRESULT: %s" % ("PASS" if ok else "FAIL"))
+        return 0 if ok else 1
+
+    if args.cmd == "selftest":
+        return selftest()
+
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
