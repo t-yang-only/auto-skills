@@ -184,7 +184,7 @@ def _project_file(pid: str, name: str) -> Optional[Path]:
     path = root / "projects" / pid / name
     try:
         path.resolve().relative_to((root / "projects").resolve())
-    except ValueError:
+    except (ValueError, OSError):
         return None
     return path
 

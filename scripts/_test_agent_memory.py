@@ -764,25 +764,30 @@ def main() -> int:
                                capture_output=True, text=True).returncode == 0
     except Exception:
         made3 = False
+    if not made3:
+        # 无 mklink（或非 Windows）时回退 symlink：这段必须在 if made3 之前，
+        # 否则建好链接后不会回头跑下面的导入校验（第 15 轮复查抓到的死代码）。
+        try:
+            os.symlink(str(outside3), str(junc3), target_is_directory=True)
+            made3 = True
+        except Exception:
+            made3 = False
     if made3:
         src_j3 = tmp / "dsh-junc"
         (src_j3 / "projects" / "juncproj").mkdir(parents=True, exist_ok=True)
         am.append_entry(src_j3 / "projects" / "juncproj" / "KEY.md", "越界探针J")
         st_j3 = am.import_from(src_j3, journal=False)
-        check("junction 预置越界时导入被拒、外部无写入",
+        check("junction/symlink 预置越界时导入被拒、外部无写入",
               st_j3.get("failed", 0) >= 1 and not (outside3 / "KEY.md").exists(), st_j3)
         try:
-            os.rmdir(str(junc3))
+            if junc3.is_symlink():
+                junc3.unlink()
+            else:
+                os.rmdir(str(junc3))
         except Exception:
             pass
     else:
         _outside_file3 = outside3 / "KEY.md"
-        if os.name != "nt" and not made3:
-            try:
-                os.symlink(str(outside3), str(junc3), target_is_directory=True)
-                made3 = True
-            except Exception:
-                made3 = False
         check("无法创建 junction/symlink 时，_inside_memory 仍判外部路径为层外",
               am._inside_memory(_outside_file3) is False, str(_outside_file3))
 
