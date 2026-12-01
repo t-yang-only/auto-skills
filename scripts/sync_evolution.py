@@ -535,9 +535,10 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         try:
             from agent_memory import pull_from_dsh
             st = pull_from_dsh(journal=False)
-            if st.get("copied"):
+            if st.get("copied") or st.get("failed"):
+                tail = f"，失败 {st['failed']}" if st.get("failed") else ""
                 print(f"[*] 记忆快照：更新 {st['copied']} 个文件"
-                      f"（跳过 {st.get('skipped', 0)}，规则 {st.get('agents_md')}）")
+                      f"（跳过 {st.get('skipped', 0)}{tail}，规则 {st.get('agents_md')}）")
         except Exception as exc:  # noqa: BLE001 - 快照失败不能拖垮推送
             print(f"[WARN] 记忆快照失败（继续推送其余内容）: {exc}")
     else:
@@ -768,7 +769,6 @@ AUTO_SYNC_LOCK = "auto_sync.lock"
 AUTO_SYNC_TTL = 180  # 秒：锁比这更老就视为上一轮已死，可重入
 # 撞锁后的有界等待参数。等待总上限必须明显小于 TTL：等到的若是一个死进程留下的锁，
 # TTL 未到就抢不走，白等到超时。90s / 5s = 最多重试 18 次。
-AUTO_SYNC_WAIT_ENV = "AUTO_SYNC_WAIT"
 AUTO_SYNC_WAIT_MAX = 90.0
 AUTO_SYNC_WAIT_POLL = 5.0
 
@@ -892,6 +892,50 @@ def _acquire_auto_sync_lock() -> Optional[str]:
     return None
 
 
+def _restamp_lock_pid(token: str, pid: int) -> None:
+    """把锁的「持有者 pid」改写成真正在干活的那个进程；永不抛异常。
+
+    为什么必须改写（实测出来的竞态）：`auto_sync_private_evolution` 在**调用方进程**里
+    抢锁（锁里记的是它的 pid），随后把上传交给 detached 子进程。而调用方典型形状是
+    「一次 CLI 调用」——派生子进程后立刻退出（skill_usage.py 的调用即推送就是这种）。
+    父进程一退，锁里那个 pid 就死了，下一个调用者据此判定「上一轮已死、可以回收」，
+    直接抢锁再派一个子进程：两个 `git push` 并行，正是这把锁要防的事。
+
+    实测复现：父进程写过锁后退出、真实持锁的子进程仍在跑，此时 `_acquire_auto_sync_lock()`
+    返回了 token（应为 None）——互斥在它最该生效的并发场景里失效。
+
+    改写后「死没死」与「有没有人在上传」重新指向同一个进程：子进程活着就不回收，
+    子进程死了才回收。`ts` 保持创建时刻不变，TTL 仍按「锁被持有多久」计算。
+    只在 token 与自己一致时才改（绝不改别人的锁）。
+    """
+    if not token or not pid:
+        return
+    lock = EVOLUTION_DIR / AUTO_SYNC_LOCK
+    tmp = None
+    try:
+        raw = lock.read_text(encoding="utf-8").strip()
+        holder = json.loads(raw) if raw else {}
+        if not isinstance(holder, dict) or holder.get("token") != token:
+            return
+        try:
+            ts = float(holder.get("ts") or 0) or datetime.now().timestamp()
+        except Exception:
+            ts = datetime.now().timestamp()
+        payload = json.dumps({"pid": int(pid), "token": token, "ts": ts})
+        tmp = lock.with_name(lock.name + ".pid-" + uuid.uuid4().hex[:8])
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, lock)
+        tmp = None
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
 def _acquire_auto_sync_lock_wait(max_wait: float = AUTO_SYNC_WAIT_MAX,
                                  poll: float = AUTO_SYNC_WAIT_POLL) -> str:
     """有界等待抢锁：撞锁不再等于「这一轮不上云」。
@@ -945,6 +989,9 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
          _JOURNAL_DIR 指到临时目录，那时推上去的是别人的真实私有库。
       3. 同一时刻只允许一个上传：_acquire_auto_sync_lock 原子抢锁，
          同时派生多个 git push 会互相抢 index.lock，结果全失败。
+         锁的持有者 pid 必须在派生后改写成子进程（`_restamp_lock_pid`）：调用方
+         通常紧接着退出，锁里若留着它的 pid，下一个调用者会把这条锁判成「已死」
+         而抢走——互斥在最该生效的并发场景里失效（实测复现过）。
       4. 派生失败要立刻放锁：否则接下来 AUTO_SYNC_TTL 秒内所有调用都被一张
          「其实没人在上传」的锁挡住，上传彻底停摆。
     """
@@ -976,8 +1023,6 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
         kwargs["stderr"] = log
         child_env = dict(os.environ)
         child_env["AUTO_SYNC_TOKEN"] = token   # 子进程只释放自己这把锁
-        if not token:
-            child_env[AUTO_SYNC_WAIT_ENV] = "1"   # 没抢到锁：让孩子自己有界等待
         kwargs["env"] = child_env
         if os.name == "nt":
             # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：父进程立刻返回，
@@ -985,7 +1030,14 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
             kwargs["creationflags"] = 0x00000008 | 0x00000200
         else:
             kwargs["start_new_session"] = True
-        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--auto"], **kwargs)
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--auto"], **kwargs)
+        # 锁里的持有者必须改成真正干活的那个进程：调用方（本进程）通常紧接着就退出，
+        # 锁里若留着它的 pid，下一个调用者会把这条锁判成「上一轮已死」而抢走，
+        # 结果是两个 push 并行（实测复现）。改写的窗口在 Popen 返回之后、本函数返回之前，
+        # 此时本进程一定还活着，不存在「谁都不认」的时刻。
+        if token and getattr(proc, "pid", 0):
+            _restamp_lock_pid(token, proc.pid)
         return True
     except Exception:
         # 派生失败必须立刻放锁：否则接下来 AUTO_SYNC_TTL 秒内所有调用都被一张
@@ -1055,11 +1107,16 @@ def main():
         # 每轮调用后的静默上传：失败只留痕，绝不打断调用方；无论成败都要放锁，
         # 而且只放自己那把（token 校验），否则超时退出的旧进程会删掉新进程的锁。
         token = os.environ.get("AUTO_SYNC_TOKEN", "")
-        if not token and os.environ.get(AUTO_SYNC_WAIT_ENV, "") == "1":
-            # 父进程没抢到锁（并发调用）：在这里有界等待，然后自己推。
-            # 等到就推、等不到才放弃；放弃的只是「本轮上传这一个动作」，数据仍在
-            # 工作区，下次调用会带走它 —— 但那就退化成原来的「靠下一轮顺手」了，
-            # 所以上限给到 TTL 的一半，足以覆盖正常推送耗时（实测单轮 < 3s）。
+        if token:
+            # 父进程已把锁交到手上；这里再改写成自己的 pid。父进程若在 Popen 与改写
+            # 之间恰好被杀，锁里就还留着它的 pid（已死），下一个调用者会误判「上一轮
+            # 已死」而抢锁 —— 自己再盖一次，把这个窗口也封掉。
+            _restamp_lock_pid(token, os.getpid())
+        else:
+            # 没有外部交来的锁就**必须自己抢**：早先只有父进程设了 AUTO_SYNC_WAIT
+            # 才抢锁，于是「手动/其它入口直接跑 --auto」会完全无锁上传，与并发的
+            # 另一路 push 抢 index.lock。等不到就放弃这一轮（数据仍在工作区）。
+            # 上限给到 TTL 的一半，足以覆盖正常推送耗时（实测单轮 < 3s）。
             token = _acquire_auto_sync_lock_wait()
             if not token:
                 print("[auto] 等锁超时，本轮未上传（数据仍在工作区）",

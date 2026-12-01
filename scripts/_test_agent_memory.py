@@ -238,6 +238,40 @@ def main() -> int:
         am.journal_record = _orig_journal
     check("journal=True 时仍写一条（显式导入要留痕）", len(journal_calls2) == 1, str(journal_calls2))
 
+    # ---- 空来源守卫：DSH 侧被重置/写坏成 0 字节时不得清空已同步的私有层 --------
+    # 真实危害路径：DSH 升级或重建 memories 会把文件写空，快照照着复制 => 私有层被清空
+    # 并提交推送；`archive/` 留档不进版本库（私有库 .gitignore 排除），救不回远端。
+    print("\n[空来源守卫]")
+    victim = mem / "MEMORY.md"
+    before20 = victim.read_text(encoding="utf-8")
+    check("前置：私有层 MEMORY.md 确实有内容", bool(before20.strip()), repr(before20[:40]))
+    (fake_dsh / "MEMORY.md").write_text("", encoding="utf-8")
+    future20 = time.time() + 60
+    os.utime(fake_dsh / "MEMORY.md", (future20, future20))   # 就算源更新也不许清空
+    st20 = am.import_from(fake_dsh, journal=False)
+    check("空来源被跳过（copied=0）", st20["copied"] == 0, str(st20))
+    check("私有层内容一个字节都没动",
+          victim.read_text(encoding="utf-8") == before20, None)
+    am.import_from(fake_dsh, force=True, journal=False)
+    check("--force 仍是逃生口（显式清空能生效）",
+          victim.read_text(encoding="utf-8") == "", repr(victim.read_text(encoding="utf-8")[:20]))
+
+    # ---- 计数诚实性：写失败不得计入「写入」 ------------------------------------
+    # 汇总行是「快照到底生效没有」的唯一凭据；把失败算成写入等于自证成功。
+    print("\n[计数诚实性]")
+    m21 = tmp / "mem-failcheck"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(m21)
+    am.ensure_layout()
+    (m21 / "MEMORY.md").unlink()
+    (m21 / "MEMORY.md").mkdir()          # 目标路径是目录 -> 写入必然失败
+    src21 = tmp / "dsh-failcheck"
+    src21.mkdir(parents=True, exist_ok=True)
+    (src21 / "MEMORY.md").write_text("new\n", encoding="utf-8")
+    st21 = am.import_from(src21, force=True, journal=False)
+    check("写入失败不计入 copied", st21.get("copied") == 0, str(st21))
+    check("写入失败单独计入 failed", st21.get("failed") == 1, str(st21))
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()

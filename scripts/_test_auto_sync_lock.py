@@ -35,6 +35,7 @@ _test_auto_sync_lock.py — 「撞锁不再丢数据」与「回执收尾补轮�
     python scripts/_test_auto_sync_lock.py --keep # 保留临时目录
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -115,6 +116,57 @@ def main():
         se.EVOLUTION_DIR = plain
         r = se._flush_receipts_commit("abc123")
         ck("非 git 目录返回 False 且不抛", r is False, r)
+
+        print("\n[T19] 锁的持有者必须是真正在干活的进程（父进程退出不得被当成死锁）")
+        # 真实现状：`auto_sync_private_evolution` 在**调用方进程**里抢锁，再把上传交给
+        # detached 子进程；调用方典型形状是一次 CLI 调用——派生子进程后立刻退出。
+        # 父进程一退，锁里那个 pid 就死了，下一个调用者据此「回收」并再派一路 push，
+        # 互斥在最该生效的并发场景里失效（改动前实测：持锁子进程仍在跑时抢锁成功）。
+        parent19 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
+        real19 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        tok19 = ""
+        # T7 把 EVOLUTION_DIR 挪到了子目录：这里必须显式指回 tmp，否则锁写到外层、
+        # 被测函数读写内层，等于两条平行世界（第一版就是这样假红/假绿的）。
+        se.EVOLUTION_DIR = tmp
+        lock19 = se.EVOLUTION_DIR / se.AUTO_SYNC_LOCK
+        try:
+            tok19 = "tok19-%d" % os.getpid()
+            lock19.write_text(
+                json.dumps({"pid": parent19.pid, "token": tok19, "ts": time.time()}),
+                encoding="utf-8")
+            parent19.wait()
+            ck("前置：父进程已退出，锁里记的正是这条死 pid",
+               not se._pid_alive(parent19.pid), parent19.pid)
+            ck("前置：真正持锁的子进程还活着", real19.poll() is None, real19.pid)
+
+            se._restamp_lock_pid(tok19, real19.pid)
+            holder19 = json.loads(lock19.read_text(encoding="utf-8"))
+            ck("持有者已改写成子进程 pid", holder19.get("pid") == real19.pid, holder19)
+            ck("改身份不改 token（仍只认自己那把）",
+               holder19.get("token") == tok19, holder19)
+            ck("子进程活着时下一个调用者抢不到锁（互斥成立）",
+               se._acquire_auto_sync_lock() is None, None)
+
+            se._restamp_lock_pid("bogus-token", os.getpid())
+            holder19b = json.loads(lock19.read_text(encoding="utf-8"))
+            ck("token 不符绝不改写（不碰别人的锁）",
+               holder19b.get("pid") == real19.pid, holder19b)
+
+            real19.kill()
+            real19.wait()
+            tok19c = se._acquire_auto_sync_lock()
+            ck("子进程真死后锁可被回收（不必等满 TTL）", bool(tok19c), tok19c)
+            se.release_auto_sync_lock(tok19c)
+        finally:
+            for _p in (parent19, real19):
+                try:
+                    _p.kill()
+                except Exception:
+                    pass
+            try:
+                lock19.unlink()
+            except Exception:
+                pass
 
         # -- 回执补轮（真 git 仓库，真 origin）------------------------------ #
         print("\n[T5] 回执补轮：只认回执路径，且真的推上 origin")

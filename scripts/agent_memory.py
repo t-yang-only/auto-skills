@@ -448,17 +448,27 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     光看 mtime 会把「内容没变只被 touch」也算成一次改动，凭空制造提交。
     """
     src = Path(source) if source else dsh_memories()
-    stats = {"copied": 0, "skipped": 0, "missing": 0}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0}
     if not src.is_dir():
         print(f"[ERROR] 来源目录不存在: {src}")
-        return {"copied": 0, "skipped": 0, "missing": 1}
+        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0}
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src):
         target = memory_dir() / rel
         src_text = _read(f)
         if target.exists() and not force:
-            if _read(target) == src_text:
+            target_text = _read(target)
+            # 空来源绝不覆盖有内容的私有层：DSH 侧被重置/清空（升级、重建 memories、
+            # 写坏成 0 字节）时，这条快照会把已同步的记忆清空并推送上去，是单向且
+            # 会跨端的丢数据。私有层里那份 `archive/` 留档不进版本库，救不回远端。
+            # 确需清空时用 --force（跳过全部「要不要覆盖」判断）。
+            if not src_text.strip() and target_text.strip():
+                stats["skipped"] += 1
+                print(f"  [=] {rel}：来源为空、私有层有内容，跳过"
+                      f"（防止清空已同步记忆；确需清空请用 --force）")
+                continue
+            if target_text == src_text:
                 stats["skipped"] += 1
                 continue
             # 空占位（init 建的空 MEMORY.md/USER.md）不算「已有内容」：
@@ -466,46 +476,63 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             if target.stat().st_size > 0 and f.stat().st_mtime <= target.stat().st_mtime:
                 stats["skipped"] += 1
                 continue
-        stats["copied"] += 1
         print(("  [dry] " if dry else "  [+] ") + rel)
         if dry:
             continue
         if target.exists():
             _backup(target, tag)
-        if not _write(target, src_text):
+        # 只有真的写进去才算「写入」：先计数再写会让「拒绝访问/占用」也报成成功，
+        # 而这条汇总正是事后判断「快照有没有生效」的唯一凭据。
+        if _write(target, src_text):
+            stats["copied"] += 1
+        else:
+            stats["failed"] += 1
             print(f"[ERROR] 导入失败: {rel}")
     if not dry and journal:
         journal_record("memory", ok=True, action="import", source=str(src),
-                       files=stats["copied"], skipped=stats["skipped"])
-    print(f"[OK] import: 写入 {stats['copied']} / 跳过 {stats['skipped']}（来源 {src}）")
+                       files=stats["copied"], skipped=stats["skipped"],
+                       failed=stats["failed"])
+    _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
+    print(f"[OK] import: 写入 {stats['copied']} / 跳过 {stats['skipped']}{_tail_note}（来源 {src}）")
     return stats
 
 
 def export_to(target: Optional[Path], dry: bool = False, force: bool = False) -> Dict[str, int]:
     """把私有记忆层的文件写回某个 agent 的记忆目录（私有层为准）。覆盖前留档。"""
     dst = Path(target) if target else dsh_memories()
-    stats = {"copied": 0, "skipped": 0}
+    stats = {"copied": 0, "skipped": 0, "failed": 0}
     if not dst.exists():
         print(f"[ERROR] 目标目录不存在: {dst}")
-        return {"copied": 0, "skipped": 1}
+        return {"copied": 0, "skipped": 1, "failed": 0}
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(memory_dir()):
         out = dst / rel
+        src_text = _read(f)
         if out.exists() and not force:
+            # 空来源不得抹掉目标侧内容（与 import 同一条守卫：防止一次 0 字节的
+            # 私有层文件把 agent 自己正在用的记忆清空）。确需清空用 --force。
+            if not src_text.strip() and _read(out).strip():
+                stats["skipped"] += 1
+                print(f"  [=] {rel}：私有层为空、目标有内容，跳过（防止清空；确需清空请用 --force）")
+                continue
             if out.stat().st_mtime >= f.stat().st_mtime:
                 stats["skipped"] += 1
                 continue
-        stats["copied"] += 1
         print(("  [dry] " if dry else "  [>] ") + rel)
         if dry:
             continue
         if out.exists():
             _backup(out, tag)
-        if not _write(out, _read(f)):
+        if _write(out, src_text):
+            stats["copied"] += 1
+        else:
+            stats["failed"] += 1
             print(f"[ERROR] 导出失败: {rel}")
     if not dry:
-        journal_record("memory", ok=True, action="export", target=str(dst), files=stats["copied"])
-    print(f"[OK] export: 写入 {stats['copied']} / 跳过 {stats['skipped']}（目标 {dst}）")
+        journal_record("memory", ok=True, action="export", target=str(dst),
+                       files=stats["copied"], failed=stats["failed"])
+    _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
+    print(f"[OK] export: 写入 {stats['copied']} / 跳过 {stats['skipped']}{_tail_note}（目标 {dst}）")
     return stats
 
 
@@ -526,12 +553,20 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None) -> str:
         return "missing"
     dst = memory_dir() / "AGENTS.md"
     text = _read(src)
-    if dst.exists() and not dry:
-        if _read(dst) == text:
+    if dst.exists():
+        dst_text = _read(dst)
+        if dst_text == text:
             print(f"[=] AGENTS.md 已是最新（来源 {src}）")
             return "skipped"
+        # 空来源不得清空已同步的全局规则：AGENTS.md 是「所有工作区生效」的规则文件，
+        # 被一次 0 字节快照清掉会连同私有库一起跨端失效（与 import_from 同一守卫）。
+        if not text.strip() and dst_text.strip():
+            print(f"[WARN] 来源 AGENTS.md 为空、私有层有内容：跳过（防止清空共享规则；来源 {src}）")
+            return "skipped"
         if src.stat().st_mtime <= dst.stat().st_mtime and not source:
-            print(f"[=] AGENTS.md 已是最新（来源 {src}）")
+            # 不覆盖是刻意的（私有层那份更新），但文案不能说「已是最新」：内容其实不同，
+            # 这种口径差会让「为什么我的规则没被同步」变得查不出来。
+            print(f"[=] AGENTS.md 未覆盖（来源 mtime 不新于私有层，来源 {src}）")
             return "skipped"
     if dry:
         print(f"  [dry] AGENTS.md  <- {src}")
@@ -552,10 +587,10 @@ def pull_from_dsh(journal: bool = False) -> Dict[str, int]:
 
     每一步都独立兜底：记忆没能快照成功，也不能让私有库的其余内容推不上去。
     """
-    stats = {"copied": 0, "skipped": 0, "missing": 0, "agents_md": "skipped"}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "agents_md": "skipped"}
     try:
         one = import_from(None, journal=journal)
-        for k in ("copied", "skipped", "missing"):
+        for k in ("copied", "skipped", "missing", "failed"):
             stats[k] += int(one.get(k, 0) or 0)
     except Exception as exc:  # noqa: BLE001 - 快照失败不阻断推送
         print(f"[WARN] 记忆文件快照失败: {exc}")
