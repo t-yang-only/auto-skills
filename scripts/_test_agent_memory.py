@@ -1382,6 +1382,196 @@ def main() -> int:
             am.memory_dir = _md_orig
             shutil.rmtree(_base_y, ignore_errors=True)
 
+        # (ab) 同目录 symlink 改道：MEMORY.md 指向 config.yaml 时父目录仍相等，
+        #      只判父目录会放行 → append 把记忆追加进配置文件（第 21 轮实测）
+        _base_b = Path(tempfile.mkdtemp(prefix="ab21-")); _mem_b = _base_b / "mem"
+        am.memory_dir = lambda: _mem_b
+        try:
+            am.ensure_layout()
+            _cfg = _mem_b / "config.yaml"
+            _cfg_before = _cfg.read_text(encoding="utf-8")
+            _lnk = _mem_b / "MEMORY.md"
+            _made_lnk = False
+            try:
+                if _lnk.exists() or _lnk.is_symlink():
+                    _lnk.unlink()
+                os.symlink(_cfg, _lnk)
+                _made_lnk = True
+            except OSError:
+                _made_lnk = False
+            if _made_lnk:
+                _rc_ab = am.main(["append", "memory", "--text", "不该进配置"])
+                check("MEMORY.md 被换成同目录 config.yaml 的 symlink 时 append 被拒、配置未被污染",
+                      _rc_ab != 0 and _cfg.read_text(encoding="utf-8") == _cfg_before,
+                      (_rc_ab, _cfg.read_text(encoding="utf-8")[:40]))
+            else:
+                check("MEMORY.md 被换成同目录 config.yaml 的 symlink 时 append 被拒、配置未被污染",
+                      False, "symlink 建不出来（需开发者模式/管理员），本机未验")
+
+            # (ac) NTFS 硬链接：resolve 看不出来，靠 st_nlink>1 拒绝
+            _out_hl = _base_b / "OUT"; _out_hl.mkdir()
+            _victim = _out_hl / "victim.md"; _victim.write_text("层外原文\n", encoding="utf-8")
+            if _lnk.is_symlink():
+                _lnk.unlink()
+            elif _lnk.exists():
+                _lnk.unlink()
+            _made_hl = False
+            try:
+                os.link(_victim, _lnk)
+                _made_hl = True
+            except OSError:
+                _made_hl = False
+            if _made_hl:
+                _rc_ac = am.main(["append", "memory", "--text", "不该写到层外"])
+                check("MEMORY.md 是层外文件的硬链接时 append 被拒、层外文件未变",
+                      _rc_ac != 0 and _victim.read_text(encoding="utf-8") == "层外原文\n",
+                      (_rc_ac, _victim.read_text(encoding="utf-8")[:30]))
+            else:
+                check("MEMORY.md 是层外文件的硬链接时 append 被拒、层外文件未变",
+                      False, "硬链接建不出来（卷不支持），本机未验")
+
+            # (ad) 落点被拒时 inject --json 仍输出合法 JSON，并把错误列进 errors
+            _pj_b = _mem_b / "projects"
+            shutil.rmtree(_pj_b, ignore_errors=True)
+            _outj = _base_b / "OUTJ"; _outj.mkdir()
+            _mkj = subprocess.run(["cmd", "/c", "mklink", "/J", str(_pj_b), str(_outj)],
+                                  capture_output=True, text=True)
+            if _mkj.returncode == 0:
+                _buf_ad = io.StringIO()
+                with contextlib.redirect_stdout(_buf_ad):
+                    _rc_ad = am.main(["inject", "--project", "p1x", "--branch", "main", "--json"])
+                try:
+                    _dat_ad = json.loads(_buf_ad.getvalue()); _ok_ad = bool(_dat_ad.get("errors"))
+                except Exception:
+                    _dat_ad, _ok_ad = {}, False
+                check("落点被拒时 inject --json 仍是合法 JSON 且 errors 非空",
+                      _ok_ad, _buf_ad.getvalue()[:60])
+            else:
+                check("落点被拒时 inject --json 仍是合法 JSON 且 errors 非空",
+                      False, "mklink 失败")
+
+            # (ae) index.json 损坏：bind 返回非零且原文件字节不变（此前会清库）
+            if _pj_b.is_symlink() or os.path.isdir(_pj_b):
+                try:
+                    os.rmdir(_pj_b)          # junction 用 rmdir 移除（rmtree 清不掉）
+                except OSError:
+                    shutil.rmtree(_pj_b, ignore_errors=True)
+            am.ensure_layout()
+            _idx = _mem_b / "projects" / "index.json"
+            _idx.write_text("{broken json <<<", encoding="utf-8")
+            _idx_before = _idx.read_bytes()
+            _rc_ae = am.main(["bind", r"D:\new\proj", "--id", "newae001"])
+            check("index.json 损坏时 bind 返回非零且原文件字节不变",
+                  _rc_ae != 0 and _idx.read_bytes() == _idx_before, (_rc_ae, _idx.read_text(encoding="utf-8")[:30]))
+
+            # (af) 墓碑不可读：必须抛错（旧代码先 .exists() 就静默当空 → 已删条目复活）
+            _o_rt_af, _o_ex_af = Path.read_text, Path.exists
+
+            def _boom_tomb(self, *a, **k):
+                if self.name == "tombstones.jsonl":
+                    raise PermissionError(13, "simulated")
+                return _o_rt_af(self, *a, **k)
+
+            def _false_ex_tomb(self, *a, **k):
+                if self.name == "tombstones.jsonl":
+                    return False
+                return _o_ex_af(self, *a, **k)
+
+            Path.read_text, Path.exists = _boom_tomb, _false_ex_tomb
+            try:
+                _raised_af = False
+                try:
+                    am._tomb_load()
+                except OSError:
+                    _raised_af = True
+            finally:
+                Path.read_text, Path.exists = _o_rt_af, _o_ex_af
+            check("墓碑不可读时抛错（不当空、不复活已删条目）", _raised_af, _raised_af)
+
+            # (ag) 归档轨不可读：drop_archived 必须抛错而不是当空
+            def _boom_arc(self, *a, **k):
+                if self.name == "MEMORY-archive.md":
+                    raise PermissionError(13, "simulated")
+                return _o_rt_af(self, *a, **k)
+
+            def _false_ex_arc(self, *a, **k):
+                if self.name == "MEMORY-archive.md":
+                    return False
+                return _o_ex_af(self, *a, **k)
+
+            Path.read_text, Path.exists = _boom_arc, _false_ex_arc
+            try:
+                _raised_ag = False
+                try:
+                    am.drop_archived("[id:aa000001] [2026-01-01] x\n", "MEMORY.md")
+                except OSError:
+                    _raised_ag = True
+            finally:
+                Path.read_text, Path.exists = _o_rt_af, _o_ex_af
+            check("归档轨不可读时 drop_archived 抛错（不当空）", _raised_ag, _raised_ag)
+
+            # (ah) 归档轨并集：本地 A + 源侧 B（mtime 更新）都要在
+            _hdr_b = (_mem_b / "MEMORY-archive.md").read_text(encoding="utf-8")
+            (_mem_b / "MEMORY-archive.md").write_text(
+                _hdr_b + "\n§\n\n[id:aa110001] [2026-01-01] 本地归档A\n", encoding="utf-8")
+            _src_ah = _base_b / "srcah"; _src_ah.mkdir()
+            (_src_ah / "MEMORY-archive.md").write_text(
+                _hdr_b + "\n§\n\n[id:bb220002] [2026-01-02] 源侧归档B\n", encoding="utf-8")
+            _fut = time.time() + 60
+            os.utime(_src_ah / "MEMORY-archive.md", (_fut, _fut))
+            _st_ah = am.import_from(_src_ah, journal=False)
+            _merged_ah = (_mem_b / "MEMORY-archive.md").read_text(encoding="utf-8")
+            check("归档轨 import 按并集合并（本地 A 与源侧 B 都保留）",
+                  "本地归档A" in _merged_ah and "源侧归档B" in _merged_ah, _merged_ah[-60:])
+
+            # (ai) export 侧同样并集：目标 X 不被私有层覆盖丢失
+            _dst_ai = _base_b / "dstai"; _dst_ai.mkdir()
+            (_dst_ai / "MEMORY-archive.md").write_text(
+                _hdr_b + "\n§\n\n[id:cc330003] [2026-01-03] 目标独有C\n", encoding="utf-8")
+            _st_ai = am.export_to(_dst_ai)
+            _out_ai = (_dst_ai / "MEMORY-archive.md").read_text(encoding="utf-8")
+            check("归档轨 export 按并集合并（目标独有的 C 不丢）",
+                  "目标独有C" in _out_ai and "源侧归档B" in _out_ai, _out_ai[-60:])
+
+            # (aj) 只登记 projects.<pid>、没有顶层 ids 时按 id 认（别派生 cwd 相关 id）
+            am.save_index({"projects": {"myprojdemo01": {"path": r"D:\some\proj"}}, "ids": {}})
+            _pid_aj, _how_aj = am.resolve_project("myprojdemo01")
+            check("只登记 projects.<pid> 无顶层 ids 时 resolve_project 按 id 认",
+                  _pid_aj == "myprojdemo01", (_pid_aj, _how_aj))
+
+            # (ak) projects 目录枚举失败：status / list_tree 不崩
+            _o_it = Path.iterdir
+
+            def _boom_it_pj(self, *a, **k):
+                if self.name == "projects":
+                    raise PermissionError(13, "simulated")
+                return _o_it(self, *a, **k)
+
+            Path.iterdir = _boom_it_pj
+            try:
+                _st_ak = am.status()
+                _tree_ak = am.list_tree()
+                _ok_ak = isinstance(_st_ak, dict) and isinstance(_tree_ak, dict)
+            except Exception:
+                _ok_ak = False
+            finally:
+                Path.iterdir = _o_it
+            check("projects 枚举 EACCES 时 status/list_tree 不崩", _ok_ak, _ok_ak)
+
+            # (al) 非 UTF-8 文件留档不得把旧留档覆盖成替换字符
+            _gbk_al = _base_b / "gbkfile.md"
+            _gbk_al.write_bytes("[id:dd440004] [2026-01-04] 中文GBK".encode("gbk"))
+            _old_bk = am.memory_dir().parent / "archive" / "tagal" / "gbkfile.md"
+            _old_bk.parent.mkdir(parents=True, exist_ok=True)
+            _old_bk.write_text("OLD-ARCHIVE-AL\n", encoding="utf-8")
+            am._backup(_gbk_al, "tagal")
+            check("非 UTF-8 文件不留档（旧留档原样保留、不写替换字符）",
+                  _old_bk.read_text(encoding="utf-8") == "OLD-ARCHIVE-AL\n", _old_bk.read_text(encoding="utf-8")[:30])
+        finally:
+            am.memory_dir = _md_orig
+            shutil.rmtree(_base_b, ignore_errors=True)
+
+
 
         # (r) 来源项目 id 不合规时不得落盘：落地目录与 scope_file 的寻址规则不同源
         #     （不合规名的派生 id 是 cwd 相对的），原样落盘就是孤儿——读不回、搜不到、
