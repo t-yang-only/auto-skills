@@ -587,8 +587,14 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
             continue
         if isinstance(meta, dict) and os.path.normcase(str(meta.get("path", ""))).lower() == norm:
             return pid, f"按路径绑定 {meta.get('path')}"
-    if proj and (memory_dir() / "projects" / proj).is_dir():
-        return proj, "按已存在目录"
+    # 只接受「纯目录名」形态的 id。此前这里直接 `memory_dir()/"projects"/proj`，
+    # 而 pathlib 拼接绝对路径时会**替换掉**基路径：传 `--project C:\x\y` 时
+    # `.../projects/C:\x\y` 变成 `C:\x\y` 本身，`is_dir()` 为真 → 把整条绝对路径
+    # 当成项目 id 返回，随后 scope_file 就把 KEY.md 写进了**项目目录**（逃出记忆层）。
+    # 端到端实测踩到：`append key --project <未绑定的绝对路径>` 真的写到了项目里。
+    if proj and not Path(proj).is_absolute() and Path(proj).name == proj:
+        if (memory_dir() / "projects" / proj).is_dir():
+            return proj, "按已存在目录"
     return derive_id(raw), f"派生自 {raw}"
 
 
@@ -609,7 +615,14 @@ def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
         return root / "daily" / f"{datetime.now().strftime('%Y-%m-%d')}.md"
     if scope in ("project", "key"):
         pid, _ = resolve_project(project)
-        return root / "projects" / pid / ("MEMORY.md" if scope == "project" else "KEY.md")
+        path = root / "projects" / pid / ("MEMORY.md" if scope == "project" else "KEY.md")
+        # 硬闸：记忆文件的落点必须在记忆层内。任何解析结果（异常 id、绝对路径、
+        # `..` 片段）一旦越界就返回 None，让调用方报错而不是悄悄写到别处去。
+        try:
+            path.resolve().relative_to(root.resolve())
+        except ValueError:
+            return None
+        return path
     return None
 
 

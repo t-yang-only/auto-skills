@@ -358,6 +358,15 @@ def main() -> int:
     pid5, _how5 = am.resolve_project(str(proj_dir))
     pdir5 = mem / "projects" / pid5
     pdir5.mkdir(parents=True, exist_ok=True)
+    # 反向对照：解析结果必须是 12 位十六进制 id，且落点在记忆层内——此前把
+    # 「未绑定的绝对路径」当成项目 id，`root/"projects"/<abs>` 会替换掉基路径，
+    # 于是 KEY.md 被写进了项目目录（端到端实测踩到，当时的测试跟着错一起绿）。
+    _hex5 = len(pid5) == 12 and all(c in "0123456789abcdef" for c in pid5)
+    check("未绑定的绝对路径不会被当成项目 id（派生 12 位十六进制）", _hex5, pid5)
+    check("项目记忆落在记忆层内、没有写进项目目录",
+          str(pdir5.resolve()).startswith(str(mem.resolve()))
+          and not (proj_dir / "KEY.md").exists() and not (proj_dir / "MEMORY.md").exists(),
+          (str(pdir5), sorted(x.name for x in proj_dir.iterdir())))
     key5 = pdir5 / "KEY.md"
     key5.write_text("", encoding="utf-8")
     am.append_entry(key5, "所有分支都适用的约定", branch="")
