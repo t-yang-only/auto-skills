@@ -222,6 +222,38 @@ def main():
             finally:
                 se.memory_sync_enabled = orig_enabled
                 (evo / "memory" / "MEMORY.md").write_text("seed\n", encoding="utf-8")
+
+        print("\n[T10] 关闭记忆同步时，memory/ 脏改动不能把 pull --rebase 钉死")
+        # 独立复查指出的真断点：关闭同步后 memory/ 里已跟踪的文件（哪怕只是把
+        # config.yaml 改成 enabled:false）就是「未暂存改动」，远端一领先，
+        # `git pull --rebase` 会直接拒绝执行，这台机器后续所有推送全被堵住。
+        # 修法是只把 memory 路径临时 stash、pull 完再放回（不用 --autostash：
+        # 它会整份工作区写回，把并发追加劈成半截 JSON）。
+        if git_ok:
+            other = tmp / "other-clone"
+            _git(["clone", str(origin), str(other)], tmp)
+            _git(["config", "user.email", "t@example.com"], other)
+            _git(["config", "user.name", "other"], other)
+            (other / "journal").mkdir(exist_ok=True)
+            (other / "journal" / "ops-other.jsonl").write_text("x\n", encoding="utf-8")
+            _git(["add", "-A"], other)
+            _git(["commit", "-m", "other device"], other)
+            _git(["push", "origin", "main"], other)
+
+            (evo / "memory" / "MEMORY.md").write_text("seed\ndirty\n", encoding="utf-8")
+            orig_enabled2 = se.memory_sync_enabled
+            se.memory_sync_enabled = lambda: False
+            try:
+                rc = se._pull_rebase()
+                got = (evo / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+                pulled = _git(["log", "--oneline", "-1", "--", "journal/ops-other.jsonl"],
+                              evo).stdout.strip()
+                ck("脏着 memory 也能 pull --rebase 成功", rc == 0, rc)
+                ck("远端提交确实被拉下来（不是空跑）", bool(pulled), pulled)
+                ck("pull 后脏改动原样回到工作区", "dirty" in got, got.replace("\n", " | "))
+            finally:
+                se.memory_sync_enabled = orig_enabled2
+                (evo / "memory" / "MEMORY.md").write_text("seed\n", encoding="utf-8")
     finally:
         se.EVOLUTION_DIR = orig_evo
         if not keep:

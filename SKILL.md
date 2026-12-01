@@ -749,8 +749,9 @@ python scripts/agent_memory.py config --set sync.enabled=true
   `TODOS-*.md` / `daily/*.md` / `projects/<id>/{MEMORY,KEY}*.md`。DSH 的 `prompts.json`（9.9MB）、
   `*.bak-*`、`session-orch/`、以及 3 个项目级嵌套 `.git` 一律不进来 —— 它们要么是运行期状态，要么会把
   私有库撑爆，要么会在 git 里变成子仓库引用（gitlink）。黑名单的宿命就是漏，所以只写白名单。
-- **跨端同步默认关闭，本机已开**。开关是 `memory/config.yaml` 的 `sync.enabled`（默认 `false`，
-  新装机器不会悄悄把记忆推到别人的库里）。关闭时有两道闸，缺一不可：
+- **跨端同步默认关闭，本机已开**。开关是 `memory/config.yaml` 的 `sync.enabled`。注意它随私有库
+  同步，所以是**全局开关**：克隆本库的新机器一落地就是库里记的值（现为 `true`）；`DEFAULT_CONFIG`
+  里的 `false` 只对「从没有过私有库」的首次初始化生效。关闭时有两道闸，缺一不可：
   ① `.git/info/exclude` 写入 `memory/`（**本机生效**，而不是写进被同步的 `.gitignore`——那样任何
   一台机器打开开关都会被挡住、改动本身还会进 diff）；② **pathspec `:(exclude)memory` 同时作用在
   `git add -A` 与 `git status` 上**。为什么必须要第二道：**info/exclude 只对未跟踪文件有效**，

@@ -86,6 +86,8 @@ PROJECT_FILES = (
 DEFAULT_CONFIG = """\
 # auto-skills 私有记忆层配置
 # 本文件随私有库走；sync.enabled 是「跨端同步」的唯一开关。
+# 因为它随库同步，它是**全局开关**而不是每台机器一份：克隆私有库的新机器一落地就是
+# 库里记的值（`DEFAULT_CONFIG` 里的 false 只对「从没有过私有库」的首次初始化生效）。
 version: 1
 
 sync:
@@ -417,14 +419,18 @@ def _rel_files(src: Path) -> List[Tuple[Path, str]]:
 
 
 def _backup(path: Path, tag: str) -> None:
-    """覆盖前留档：archive/<tag>/<相对路径>。失败不阻断（但会打印）。"""
+    """覆盖前留档：<记忆层父目录>/archive/<tag>/<相对路径>。失败不阻断（但会打印）。
+
+    落点跟着 memory_dir() 走，而不是写死 SKILL_ROOT：否则跑隔离回归（记忆层指向临时目录）
+    也会往真实 `.evolution/archive/` 里灌 memory-import-* 目录（实测攒了 26 个）。
+    """
     if not path.exists():
         return
     try:
         rel = path.resolve().relative_to(memory_dir().resolve())
     except ValueError:
         rel = Path(path.name)
-    dest = SKILL_ROOT / ".evolution" / "archive" / tag / rel
+    dest = memory_dir().parent / "archive" / tag / rel
     if not _write(dest, _read(path)):
         print(f"[WARN] 备份失败（继续）: {dest}")
 

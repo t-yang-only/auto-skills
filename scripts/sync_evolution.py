@@ -254,6 +254,40 @@ def _status_porcelain(memory_sync_on: bool, short: bool = False):
     return run_git_cmd(args, EVOLUTION_DIR)
 
 
+def _pull_rebase() -> int:
+    """`git pull --rebase`；关闭记忆同步时先把 memory/ 的脏改动临时收进 stash 再放回。
+
+    为什么必须处理：关闭同步后 memory/ 里**已跟踪**的文件（哪怕只是把 config.yaml 改成
+    `enabled: false` 这件事本身）就是「未暂存改动」，`git pull --rebase` 会直接拒绝执行
+    （`cannot pull with rebase: You have unstaged changes.`）——远端一旦领先，这台机器
+    后续所有推送都会被钉死。
+
+    为什么不用 `--autostash`：它结束时会整份工作区写回，恰好落在中间的并发追加会被劈成
+    半截 JSON（实测过账本里只剩尾段 ` s"], "n_skills": 2…`）。这里只 stash memory 路径，
+    范围最小；pop 失败也不丢数据（留在 stash 里并告警）。
+    """
+    memory_on = memory_sync_enabled()
+    if memory_on:
+        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+    code, out, _ = run_git_cmd(["status", "--porcelain", "--", "memory"], EVOLUTION_DIR)
+    if code != 0 or not (out or "").strip():
+        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+    st_code, _st_out, st_err = run_git_cmd(
+        ["stash", "push", "-q", "-m", "autosync-memory-dirty", "--", "memory"], EVOLUTION_DIR)
+    if st_code != 0:
+        print(f"[WARN] memory/ 脏改动无法暂存，跳过本次 pull: {(st_err or '')[:160]}",
+              file=sys.stderr, flush=True)
+        return st_code
+    try:
+        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+    finally:
+        pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
+        if pop_code != 0:
+            print("[WARN] memory/ 脏改动回填失败，已留在 stash（autosync-memory-dirty）: "
+                  f"{(pop_err or '')[:160]}", file=sys.stderr, flush=True)
+
+
+
 
 def memory_sync_enabled() -> bool:
     """记忆层跨端同步开关（单一来源：.evolution/memory/config.yaml 的 sync.enabled）。
@@ -388,8 +422,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # （每次调用都会写）。写回等于「整文件截断后重写」，落在中间的那次追加
             # 就被劈成两半——实测账本里出现过只剩尾段的坏行（` s"], "n_skills": 2…`）。
             # 这里不需要 autostash：走到推送这一步时工作区已被 commit 收拾干净。
-            _rb, _rbo, _rbe = run_git_cmd(
-                ["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)
+            _rb = _pull_rebase()
             if _rb == 0:
                 code, push_out, push_err = run_git_cmd(
                     ["push", "-u", "origin", "main"], EVOLUTION_DIR)
@@ -403,7 +436,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
                     if c_code == 0 and c_sha:
                         commit_sha = c_sha
             else:
-                push_err = ("%s | pull --rebase 失败: %s" % (push_err, _rbe))[:300]
+                push_err = ("%s | pull --rebase 失败 (rc=%s)" % (push_err, _rb))[:300]
         if code == 0:
             print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
             push_success = True
@@ -542,8 +575,7 @@ def _flush_receipts_commit(base_commit: str = "") -> bool:
             return False
         code, p_out, p_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
         if code != 0 and os.environ.get("AUTO_SKILLS_SYNC_NO_REBASE", "") != "1":
-            if run_git_cmd(["pull", "--rebase", "origin", "main"],
-                           EVOLUTION_DIR)[0] == 0:
+            if _pull_rebase() == 0:
                 code, p_out, p_err = run_git_cmd(
                     ["push", "-u", "origin", "main"], EVOLUTION_DIR)
         if code != 0:
@@ -800,7 +832,7 @@ def print_status():
     ensure_private_git_repo()
     remote = get_private_remote_url()
     code, head, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
-    code, st, _ = run_git_cmd(["status", "-s"], EVOLUTION_DIR)
+    code, st, _ = _status_porcelain(memory_sync_enabled(), short=True)
 
     cs_dir = EVOLUTION_DIR / "custom_skills"
     custom_skills = [d.name for d in cs_dir.iterdir() if d.is_dir() and not d.name.startswith(".")] if cs_dir.exists() else []

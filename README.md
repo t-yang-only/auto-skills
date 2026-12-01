@@ -455,7 +455,8 @@ python scripts/agent_memory.py import          # 从 agent 目录导入（幂等
 - **白名单导入**：只收 `MEMORY.md` / `USER.md` / `*-archive.md` / `TODOS-*.md` / `daily/*.md` /
   `projects/<id>/{MEMORY,KEY}*.md`。`prompts.json`(9.9MB)、`*.bak-*`、`session-orch/`、项目级嵌套 `.git`
   一律不进私有库（会撑爆，或在 git 里变成子仓库引用）。
-- **跨端同步默认关闭，本机已开**：开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`。关闭时
+- **跨端同步默认关闭，本机已开**：开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`。它随私有库
+  同步，属**全局开关**——克隆本库的新机器一落地就是库里记的值（现为 `true`）。关闭时
   有两道闸：`.git/info/exclude` 里写 `memory/`（本机生效、不动共享 `.gitignore`），**外加 pathspec
   `:(exclude)memory` 同时作用在 `git add -A` 与 `git status` 上**。第二道是必需的——`info/exclude`
   只对未跟踪文件有效，`memory/` 一旦入库（开过同步就是已跟踪），关开关也拦不住 `git add -A`。

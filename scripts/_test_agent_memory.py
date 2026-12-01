@@ -59,6 +59,10 @@ def main() -> int:
     isolate_journal("agent-memory")
     real_dir = SCRIPT_DIR.parent / ".evolution" / "memory"
     real_before = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
+    # 留档落点也必须跟着隔离走：曾经写死 SKILL_ROOT，跑一次回归就往真实 archive/ 灌一个
+    # memory-import-* 目录（实测攒到 26 个）。
+    real_archive = SCRIPT_DIR.parent / ".evolution" / "archive"
+    arch_before = sorted(p.name for p in real_archive.glob("memory-import-*")) if real_archive.is_dir() else []
 
     tmp = Path(tempfile.mkdtemp(prefix="agent-memory-test-"))
     fake_dsh = tmp / "dsh-memories"
@@ -173,6 +177,9 @@ def main() -> int:
     print("[10] 真实记忆层未被污染")
     real_after = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
     check("真实记忆层目录未变", real_before == real_after, f"{real_before} -> {real_after}")
+    arch_after = sorted(p.name for p in real_archive.glob("memory-import-*")) if real_archive.is_dir() else []
+    check("隔离跑回归不往真实 archive/ 灌备份", arch_before == arch_after,
+          f"{len(arch_before)} -> {len(arch_after)}")
 
     print("[11] 推送前快照（pull_from_dsh）")
     # 这一段守的是「调用即推送」那条链路：sync_private_evolution 在 git add -A 之前
