@@ -442,6 +442,64 @@ def main():
                 ck("memory/ 没有任何残留（含未合并条目）", not st15.strip(),
                    st15.replace("\n", " | "))
                 ck("stash 仍在（这份本地改动没丢）", bool(stash15), stash15[:8])
+                # T15 收尾（下方原有的 drop 两行届时已无 stash，会自然跳过）
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
+
+                print("\n[T16] pull --rebase 自己冲突时：中止 rebase、不误当 pop 冲突")
+                # 独立复查第六轮的发现：rebase 半途的 UU 是 rebase 产生的；若按 pop
+                # 冲突去 `reset -q -- memory`，索引标记被抹掉、工作区留着 `<<<<<<<`，
+                # 而 `.git/rebase-merge/` 会继续卡死后续每一轮同步。
+                if _git(["status", "--porcelain"], evo).stdout.strip():
+                    _git(["add", "-A"], evo)
+                    _git(["commit", "-m", "pre-T16 baseline"], evo)
+                    _git(["push", "origin", "main"], evo)
+                (evo / "memory" / "MEMORY.md").write_text("local-commit-16\n", encoding="utf-8")
+                _git(["add", "-A"], evo)
+                _git(["commit", "-m", "local commit 16"], evo)
+                _git(["pull", "--rebase", "origin", "main"], other)
+                (other / "memory" / "MEMORY.md").write_text("from-other-16\n", encoding="utf-8")
+                _git(["add", "-A"], other)
+                _git(["commit", "-m", "other edits memory 16"], other)
+                _git(["push", "origin", "main"], other)
+                orig_enabled16 = se.memory_sync_enabled
+                se.memory_sync_enabled = lambda: False
+                try:
+                    rc16 = se._pull_rebase()
+                    rebase16 = se._rebase_in_progress()
+                    st16 = _git(["status", "--porcelain", "--", "memory"], evo).stdout
+                    body16 = (evo / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+                finally:
+                    se.memory_sync_enabled = orig_enabled16
+                ck("pull 冲突时返回非 0（没假装成功）", rc16 != 0, rc16)
+                ck("没有留下半途 rebase（.git/rebase-merge 已清）", not rebase16, None)
+                ck("memory/ 没有未合并条目、也没有冲突标记",
+                   not st16.strip() and "<<<<<<<" not in body16,
+                   st16.replace("\n", " | "))
+                ck("本地提交内容原样在工作区（rebase --abort 回到本地）",
+                   "local-commit-16" in body16, body16.strip()[:40])
+
+                print("\n[T17] 路径清单取不到时必须返回 None（不知道≠没有）")
+                # 反向对照：若 _z_paths 失败时返回空列表，调用方会把「不知道」当成
+                # 「HEAD 里一个文件都没有」，于是 brought 里所有已跟踪文件都被删掉。
+                ck("_z_paths 对不存在的 revision 返回 None",
+                   se._z_paths(["ls-tree", "-r", "--name-only", "-z", "NOSUCHREV",
+                                "--", "memory"]) is None, None)
+                ck("_stash_paths 对不存在的 ref 返回 None",
+                   se._stash_paths("0" * 40) is None, None)
+                ck("_stash_paths 空 ref 返回 None", se._stash_paths("") is None, None)
+                ok17 = se._z_paths(["ls-tree", "-r", "--name-only", "-z",
+                                    "HEAD", "--", "memory"])
+                ck("正常请求返回列表（不是恒 None）",
+                   isinstance(ok17, list) and "memory/MEMORY.md" in ok17,
+                   (ok17 or [])[:2])
+                ck("HEAD 清单未知 → 决策为 None（什么都不做）",
+                   se._plan_cleanup(["memory/A.md"], None) is None, None)
+                ck("stash 清单未知 → 决策为 None",
+                   se._plan_cleanup(None, ["memory/A.md"]) is None, None)
+                plan17 = se._plan_cleanup(["memory/A.md", "memory/B.md"], ["memory/A.md"])
+                ck("双向对照：清单已知时按「在不在 HEAD 里」分流",
+                   plan17 == (["memory/A.md"], ["memory/B.md"]), plan17)
                 if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
                     _git(["stash", "drop", "-q"], evo)
                 _git(["checkout", "--", "memory"], evo)

@@ -260,21 +260,24 @@ def _stash_ref() -> str:
     return (out or "").strip() if code == 0 else ""
 
 
-def _z_paths(args: List[str]) -> List[str]:
+def _z_paths(args: List[str]) -> Optional[List[str]]:
     """跑一条输出以 NUL 分隔路径的 git 命令（必须带 `-z`），返回路径清单。
 
     为什么不用「按行切」：Windows 上 `core.quotePath` 默认为真，中文等非 ASCII 路径
     会被转义成 `"memory/\346\226\207..."` 这样的引号串；把它回填给 reset/checkout
     会报 `pathspec ... did not match`，于是整批路径一起失败。`-z` 输出的是原样字节。
+
+    失败返回 **None**，与「成功但没有路径」的空列表严格区分：调用方拿它当删除判据时，
+    把「不知道」当成「一个都没有」，会把已跟踪的文件全判成多余而删掉。
     """
     code, out, _ = run_git_cmd(args, EVOLUTION_DIR)
     if code != 0:
-        return []
+        return None
     return [p for p in (out or "").split("\0") if p]
 
 
 def _unmerged_paths(path: str) -> List[str]:
-    """`path` 下尚未合并（UU/AA/DU…）的路径；没有就返回空列表。
+    """`path` 下尚未合并（UU/AA/DU…）的路径；取不到时按「没有」处理。
 
     用来区分两种 pop 失败，它们的处置**相反**：
       · 真起了合并冲突 → 索引里有未合并条目，必须清掉（否则后续 add/commit 带毒）；
@@ -282,18 +285,71 @@ def _unmerged_paths(path: str) -> List[str]:
         一旦 checkout 就永久消失，所以只能什么都不动。
     只看「pop 返回非 0」分不开这两者，会把第二种当成第一种处理。
     """
-    return _z_paths(["diff", "--name-only", "-z", "--diff-filter=U", "--", path])
+    return _z_paths(["diff", "--name-only", "-z", "--diff-filter=U", "--", path]) or []
 
 
-def _stash_paths(ref: str) -> List[str]:
-    """某条 stash 带来的路径清单。
+def _stash_paths(ref: str) -> Optional[List[str]]:
+    """某条 stash 带来的路径清单（只认 memory/ 内；取不到返回 None）。
 
     用 `diff <ref>^1 <ref>` 而不是 `stash show`：冲突时拿到的是 `rev-parse` 的裸
     commit id，`stash show` 只保证认 `stash@{n}` 形状。
+    `--no-renames`：关掉重命名检测，否则「删除 + 同内容新增」会被判成 R，原路径从
+    `--name-only` 里消失（那份文件就既不复原也不删除，悄悄留在工作区）。
+    `-- memory`：与 head_paths 的边界一致，绝不把 memory/ 之外的路径带进删除名单。
     """
     if not ref:
-        return []
-    return _z_paths(["diff", "--name-only", "-z", ref + "^1", ref])
+        return None
+    return _z_paths(["diff", "--name-only", "-z", "--no-renames",
+                     ref + "^1", ref, "--", "memory"])
+
+
+def _plan_cleanup(brought: Optional[List[str]],
+                  head_list: Optional[List[str]]):
+    """按 stash 清单与 HEAD 清单算出「复原哪些 / 删除哪些」；任一方未知就返回 None。
+
+    返回 None 表示**什么都不该做**。这不是洁癖：把「不知道」当成「一个都没有」，
+    `brought` 里每个已跟踪文件都会被判成「HEAD 里没有」而删掉——一次 ls-tree 失败
+    就能删空 memory/。所以「未知」必须有独立返回值，不能拿空列表顶替。
+    """
+    if brought is None or head_list is None:
+        return None
+    heads = set(head_list)
+    return ([p for p in brought if p in heads],
+            [p for p in brought if p not in heads])
+
+
+def _rebase_in_progress() -> bool:
+    """仓库是否停在未完成的 rebase 上（`pull --rebase` 冲突就停在这里）。
+
+    必须单独判断，否则会把 **rebase 产生的** `UU` 当成 stash pop 的冲突去清理：
+    索引里的冲突阶段被抹掉、工作区却留着 `<<<<<<<`，而 `.git/rebase-merge/` 继续
+    把后续每一轮同步卡死。
+    """
+    code, out, _ = run_git_cmd(["rev-parse", "--git-dir"], EVOLUTION_DIR)
+    if code != 0:
+        return False
+    gd = Path((out or "").strip())
+    if not gd.is_absolute():
+        gd = EVOLUTION_DIR / gd
+    return (gd / "rebase-merge").exists() or (gd / "rebase-apply").exists()
+
+
+def _pull_and_recover() -> int:
+    """`git pull --rebase`；若它自己停在冲突里，中止并把仓库还原到拉取前。
+
+    为什么必须统一封装：`_pull_rebase` 有三条 pull 出口（记忆同步开启、工作区干净、
+    没建新 stash），只要漏掉任何一条，那条路径上的 rebase 半途态就会留在盘上——
+    后续每轮同步都卡死，而工作区还带着 `<<<<<<<`。
+    这里只 aborts 自己起的 rebase（进入前没有、之后才出现），不会误伤人工 rebase。
+    """
+    before = _rebase_in_progress()
+    rc = run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+    if not before and _rebase_in_progress():
+        run_git_cmd(["rebase", "--abort"], EVOLUTION_DIR)
+        print("[WARN] pull --rebase 遇到冲突，已 `rebase --abort` 回到拉取前"
+              "（远端提交本轮未合入，下轮会重试）。", file=sys.stderr, flush=True)
+        return rc or 1
+    return rc
 
 
 def _pull_rebase() -> int:
@@ -315,12 +371,18 @@ def _pull_rebase() -> int:
     ② **pop 冲突不能把索引留在 UU 态**——未合并条目会让后续 add/commit 带毒、同步反复失败。
        失败时保留 stash（数据不丢）；真冲突只清未合并路径并复原它们，被 pop 拒绝时一个字节都不动。两种都需手动 pop 收尾。
     """
+    if _rebase_in_progress():
+        # 上一轮留下的半途 rebase：这一轮绝不能叠上来（既不能 pull，也不能 pop）
+        print("[WARN] 仓库里存在未完成的 rebase（.git/rebase-merge|rebase-apply），"
+              "本次跳过 pull；请先 `git rebase --continue` 或 `git rebase --abort`。",
+              file=sys.stderr, flush=True)
+        return 0
     memory_on = memory_sync_enabled()
     if memory_on:
-        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+        return _pull_and_recover()
     code, out, _ = run_git_cmd(["status", "--porcelain", "--", "memory"], EVOLUTION_DIR)
     if code != 0 or not (out or "").strip():
-        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+        return _pull_and_recover()
     before_ref = _stash_ref()
     st_code, _st_out, st_err = run_git_cmd(
         ["stash", "push", "-q", "-m", "autosync-memory-dirty", "--", "memory"], EVOLUTION_DIR)
@@ -331,33 +393,38 @@ def _pull_rebase() -> int:
     after_ref = _stash_ref()
     if not after_ref or after_ref == before_ref:
         # 没有真的新建 stash（例如脏的只是未跟踪文件）：直接 pull，绝不 pop
-        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
-    try:
-        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
-    finally:
-        pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
-        if pop_code != 0:
-            left = _stash_ref()
-            conflicted = _unmerged_paths("memory")
-            if conflicted:
-                # 真冲突：把 stash 带来的那批改动整体退回 HEAD，且**只动这批路径**。
-                # ① 索引先 `reset -q -- memory`（只清索引、不碰工作区）。不能只 reset
-                #    冲突那几个：同一批 stash 里干净合并的文件会被留在暂存区，而记忆同步
-                #    关闭时 `_stage_all` 的 pathspec 看不见「已暂存」项，它会被顺带提交
-                #    并推上远端——记忆在关闭态悄悄进库。
-                # ② 工作区按 stash 的真实路径清单复原：在 HEAD 里的 checkout 回来，不在
-                #    HEAD 里的（远端删了该文件 → DU）删掉；两种情况下原样都还在 stash。
-                #    不整目录 `checkout -- memory`：那会抹掉 pull 窗口内并发写入、且不在
-                #    stash 里的新记忆。
-                run_git_cmd(["reset", "-q", "--", "memory"], EVOLUTION_DIR)
-                head_paths = set(_z_paths(
-                    ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "memory"]))
-                brought = _stash_paths(after_ref)
-                if not brought:
-                    # 拿不到清单（ref 解析失败等）时退回冲突路径本身，至少清掉标记
-                    brought = list(conflicted)
-                restore = [p for p in brought if p in head_paths]
-                drop = [p for p in brought if p not in head_paths]
+        return _pull_and_recover()
+    rc = _pull_and_recover()
+    pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
+    if pop_code != 0:
+        left = _stash_ref()
+        conflicted = _unmerged_paths("memory")
+        if conflicted:
+            # 真冲突：把 stash 带来的那批改动整体退回 HEAD，且**只动这批路径**。
+            # ① 索引先 `reset -q -- memory`（只清索引、不碰工作区）。不能只 reset
+            #    冲突那几个：同一批 stash 里干净合并的文件会以 `A `/`M ` 留在暂存区，
+            #    而记忆同步关闭时 `_stage_all` 的 pathspec 看不见「已暂存」项，它会被
+            #    顺带提交并推上远端——记忆在关闭态悄悄进库。
+            # ② 工作区按 stash 的真实路径清单复原：在 HEAD 里的 checkout 回来，不在
+            #    HEAD 里的（远端删了该文件 → DU）删掉；两种情况下原样都还在 stash。
+            #    不整目录 `checkout -- memory`：那会抹掉 pull 窗口内并发写入、且不在
+            #    stash 里的新记忆。
+            run_git_cmd(["reset", "-q", "--", "memory"], EVOLUTION_DIR)
+            head_list = _z_paths(
+                ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "memory"])
+            brought = _stash_paths(after_ref)
+            if brought is not None and not brought:
+                brought = list(conflicted)
+            plan = _plan_cleanup(brought, head_list)
+            if plan is None:
+                # 清单取不到就**什么都不动**：把「不知道」当成「一个都没有」，
+                # 会把 HEAD 里已跟踪的文件全判成多余而删掉。
+                print("[WARN] 冲突清理取不到路径清单（ls-tree / stash diff 失败），"
+                      "本次不改工作区、不删任何文件；改动仍在 stash，"
+                      f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
+                      file=sys.stderr, flush=True)
+            else:
+                restore, drop = plan
                 if restore:
                     run_git_cmd(["checkout", "HEAD", "--"] + restore, EVOLUTION_DIR)
                 for rel in drop:
@@ -370,14 +437,15 @@ def _pull_rebase() -> int:
                       f"（{len(restore)} 个复原 / {len(drop)} 个移除）。"
                       f"请手动 `git stash pop` 处理冲突。详情: {(pop_err or '')[:160]}",
                       file=sys.stderr, flush=True)
-            else:
-                # 不是冲突，而是「本地有未入 stash 的新改动会被覆盖」——pop 直接拒绝，
-                # 索引是干净的。那些新改动（并发进程刚写的记忆）不在 stash 里，
-                # 一旦按冲突去 checkout 就永久消失。此处一个字节都不动。
-                print("[WARN] memory/ 有未入 stash 的新改动，pop 被拒；"
-                      f"工作区与 stash 均未改动（{'stash 仍在' if left else '无 stash'}），"
-                      f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
-                      file=sys.stderr, flush=True)
+        else:
+            # 不是冲突，而是「本地有未入 stash 的新改动会被覆盖」——pop 直接拒绝，
+            # 索引是干净的。那些新改动（并发进程刚写的记忆）不在 stash 里，
+            # 一旦按冲突去 checkout 就永久消失。此处一个字节都不动。
+            print("[WARN] memory/ 有未入 stash 的新改动，pop 被拒；"
+                  f"工作区与 stash 均未改动（{'stash 仍在' if left else '无 stash'}），"
+                  f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
+                  file=sys.stderr, flush=True)
+    return rc
 
 
 
