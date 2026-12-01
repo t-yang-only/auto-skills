@@ -848,61 +848,67 @@ def scope_file(scope: str, project: Optional[str] = None) -> Optional[Path]:
 # --------------------------------------------------------------------------- #
 # import / export
 # --------------------------------------------------------------------------- #
-def _is_file_safe(path: Path) -> bool:
-    """`Path.is_file()` 在 EACCES 等「非不存在」错误上是**抛出**而非返回 False。"""
-    try:
-        return path.is_file()
-    except OSError:
-        return False
-
-
-def _is_dir_safe(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
-
-
-def _rel_files(src: Path) -> List[Tuple[Path, str]]:
+def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[Path, str]]:
     """按白名单枚举 src 下属于「记忆形状」的文件 -> [(绝对路径, 相对路径)]。
 
-    每一步探测都包了 OSError：`Path.is_file()` / `is_dir()` / `iterdir()` 在「目录属性级
-    权限拒绝」（EACCES）时是**抛出**而不是返回 False，不包的话一次快照会整条抛栈，
-    用户只看到 traceback、私有层一个文件都没同步。
+    两条口径：
+    1) 每一步探测都包 OSError：`Path.is_file()` / `is_dir()` / `iterdir()` 在「目录属性级
+       权限拒绝」（EACCES）时是**抛出**而不是返回 False，不包的话一次快照会整条抛栈。
+    2) 探测/枚举失败必须**计入 failed**（传入 stats 时）。只打印告警会让 CLI 在「有文件
+       没同步到」的情况下照样报成功——那是最糟的静默漏同步（独立复核第 20 轮指出）。
     """
     out: List[Tuple[Path, str]] = []
-    if not _is_dir_safe(src):
+
+    def _miss(what: str, exc: OSError) -> None:
+        print(f"[WARN] 跳过不可读的{what}: {exc}")
+        if stats is not None:
+            stats["failed"] = int(stats.get("failed", 0) or 0) + 1
+
+    def _probe_file(path: Path) -> bool:
+        try:
+            return path.is_file()
+        except OSError as exc:
+            _miss(f"文件 {path}", exc)
+            return False
+
+    def _probe_dir(path: Path) -> bool:
+        try:
+            return path.is_dir()
+        except OSError as exc:
+            _miss(f"目录 {path}", exc)
+            return False
+
+    if not _probe_dir(src):
         return out
     for name in GLOBAL_FILES:
         f = src / name
-        if _is_file_safe(f):
+        if _probe_file(f):
             out.append((f, name))
     daily = src / "daily"
-    if _is_dir_safe(daily):
+    if _probe_dir(daily):
         try:
             daily_files = sorted(daily.glob("*.md"))
         except OSError as exc:
-            print(f"[WARN] 跳过不可读的 daily 目录 {daily}: {exc}")
+            _miss(f"目录 {daily}", exc)
             daily_files = []
         for f in daily_files:
-            if _is_file_safe(f):
+            if _probe_file(f):
                 out.append((f, f"daily/{f.name}"))
     proj_root = src / "projects"
-    if _is_dir_safe(proj_root):
+    if _probe_dir(proj_root):
         try:
             entries = sorted(proj_root.iterdir())
         except OSError as exc:
-            print(f"[WARN] 跳过不可读的 projects 目录 {proj_root}: {exc}")
+            _miss(f"目录 {proj_root}", exc)
             entries = []
         for pdir in entries:
-            if not _is_dir_safe(pdir):
+            if not _probe_dir(pdir):
                 continue
             for name in PROJECT_FILES:
                 f = pdir / name
-                if _is_file_safe(f):
+                if _probe_file(f):
                     out.append((f, f"projects/{pdir.name}/{name}"))
     return out
-
 
 def _backup(path: Path, tag: str) -> None:
     """覆盖前留档：<记忆层父目录>/archive/<tag>/<相对路径>。失败不阻断（但会打印）。
@@ -910,20 +916,21 @@ def _backup(path: Path, tag: str) -> None:
     落点跟着 memory_dir() 走，而不是写死 SKILL_ROOT：否则跑隔离回归（记忆层指向临时目录）
     也会往真实 `.evolution/archive/` 里灌 memory-import-* 目录（实测攒了 26 个）。
     """
-    if not path.exists():
+    # 直接 read_text，而不是 `_read_strict`：后者把 FileNotFoundError 也吞成 ""，
+    # 于是「exists() 之后源被并发删掉」会走到 _write(dest, "")，把上一次留档覆盖成空
+    # （独立复核第 20 轮用替身复现）。真的零字节文件仍照常备份（读得到就是空串）。
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}")
         return
     try:
         rel = path.resolve().relative_to(memory_dir().resolve())
     except ValueError:
         rel = Path(path.name)
     dest = memory_dir().parent / "archive" / tag / rel
-    try:
-        # 严格读：备份读失败时**不能**写出空留档——那会把上一次的留档覆盖成 0 字节，
-        # 把「有历史可回退」变成「历史也没了」（与 export/import 侧严格读同一口径）。
-        text = _read_strict(path)
-    except OSError as exc:
-        print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}")
-        return
     if not _write(dest, text):
         print(f"[WARN] 备份失败（继续）: {dest}")
 
@@ -943,13 +950,21 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     src = Path(source) if source else dsh_memories()
     stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0,
              "archived_dropped": 0}
-    if not src.is_dir():
+    try:
+        src_is_dir = src.is_dir()
+    except OSError as exc:
+        # 来源根目录探测失败（权限/占用）必须计 failed：抛栈会中断整条快照，
+        # 当成 0 文件成功则会静默漏同步（独立复核第 20 轮指出）。
+        print(f"[ERROR] 来源目录无法探测: {src}: {exc}")
+        return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0,
+                "archived_dropped": 0}
+    if not src_is_dir:
         print(f"[ERROR] 来源目录不存在: {src}")
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0,
                 "archived_dropped": 0}
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
-    for f, rel in _rel_files(src):
+    for f, rel in _rel_files(src, stats):
         target = memory_dir() / rel
         if not _inside_memory(target):
             stats["failed"] += 1
@@ -1050,13 +1065,18 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     """把私有记忆层的文件写回某个 agent 的记忆目录（私有层为准）。覆盖前留档。"""
     dst = Path(target) if target else dsh_memories()
     stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
-    if not dst.exists():
+    try:
+        dst_ok = dst.exists()
+    except OSError as exc:
+        print(f"[ERROR] 目标目录无法探测: {dst}: {exc}")
+        return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0}
+    if not dst_ok:
         print(f"[ERROR] 目标目录不存在: {dst}")
         # 用 missing 标失败，不要借用 skipped：「跳过」在导出里是幂等的正常结果，
         # 把它当失败会让「再导一次」永远非零退出。
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
-    for f, rel in _rel_files(memory_dir()):
+    for f, rel in _rel_files(memory_dir(), stats):
         out = dst / rel
         try:
             src_text = _read_strict(f)
@@ -1124,13 +1144,32 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
     `--force` 同义）：用户确实想把私有层那份清空或回退时，这是唯一逃生口——
     否则这条路径上没有任何办法覆盖（独立复查指出的不一致）。
     """
-    src = Path(source).expanduser() if source else None
-    if src is None or not _is_file_safe(src):
+    src = None
+    if source:
+        # 显式指定的来源：探测失败（EACCES 等）必须报 error，**绝不**悄悄改用默认来源——
+        # 那会用另一份规则覆盖共享 AGENTS.md，而用户以为自己指定的文件在同步
+        # （独立复核第 20 轮抓到的行为回归）。
+        cand0 = Path(source).expanduser()
+        try:
+            if cand0.is_file():
+                src = cand0
+        except OSError as exc:
+            print(f"[ERROR] 无法探测指定来源，未写入共享规则: {cand0}: {exc}")
+            return "error"
+        if src is None:
+            print(f"[WARN] 指定的来源不存在或不是文件: {cand0}")
+            return "missing"
+    else:
         for cand in (dsh_agents(), codex_agents()):
-            if _is_file_safe(cand):
-                src = cand
-                break
-    if src is None or not _is_file_safe(src):
+            try:
+                if cand.is_file():
+                    src = cand
+                    break
+            except OSError as exc:
+                # 默认来源探测失败也不许猜：猜错就是把 A 的规则写成 B 的内容。
+                print(f"[ERROR] 无法探测来源候选，未写入共享规则: {cand}: {exc}")
+                return "error"
+    if src is None:
         print(f"[WARN] 未找到 agent 规则文件: {dsh_agents()} / {codex_agents()}")
         return "missing"
     dst = memory_dir() / "AGENTS.md"

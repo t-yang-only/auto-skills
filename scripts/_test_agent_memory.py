@@ -1047,7 +1047,9 @@ def main() -> int:
         check("_rel_files 遇 iterdir EACCES 逐项跳过、仍收全局文件",
               rels == ["MEMORY.md"], rels)
 
-        # (i) import_agents_md：来源探测抛 EACCES 时返回 missing 而不是抛栈
+        # (i) import_agents_md：来源探测抛 EACCES 时必须报 error（不许回退默认来源）
+        shared_keep = "# 共享规则\n禁止删库\n"
+        (mem20 / "AGENTS.md").write_text(shared_keep, encoding="utf-8")
         _orig_isf = Path.is_file
 
         def _boom_isf(self):
@@ -1059,8 +1061,100 @@ def main() -> int:
             r_rc = am.main(["import-agents"])
         finally:
             Path.is_file = _orig_isf
-        check("来源探测 EACCES 时 import-agents 报 missing 且非零退出",
-              r_miss == "missing" and r_rc != 0, (r_miss, r_rc))
+        check("显式/默认来源探测 EACCES 均报 error 且非零退出、共享规则零字节未变",
+              r_miss == "error" and r_rc != 0
+              and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == shared_keep,
+              (r_miss, r_rc))
+
+        # (j) _rel_files 的探测失败必须计入 failed（只打印告警 = 静默漏同步）
+        src21 = tmp / "src21"
+        (src21 / "projects").mkdir(parents=True, exist_ok=True)
+        (src21 / "MEMORY.md").write_text("# MEM\n", encoding="utf-8")
+        stats21 = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
+        _orig_isf2 = Path.is_file
+
+        def _boom_isf2(self):
+            if self.name == "USER.md" and self.parent == src21:
+                raise PermissionError(13, "simulated")
+            return _orig_isf2(self)
+
+        Path.is_file = _boom_isf2
+        try:
+            rels21 = [r for _q, r in am._rel_files(src21, stats21)]
+        finally:
+            Path.is_file = _orig_isf2
+        check("_rel_files 单个文件探测 EACCES 计入 failed 且该文件不在结果里",
+              stats21["failed"] == 1 and "USER.md" not in rels21 and "MEMORY.md" in rels21,
+              (stats21, rels21))
+
+        # (k) import_from 根目录探测失败 / projects 枚举失败都要进 failed，不能报 0
+        _orig_isd = Path.is_dir
+
+        def _boom_root(self):
+            if self == tmp / "noaccess-src":
+                raise PermissionError(13, "simulated")
+            return _orig_isd(self)
+
+        Path.is_dir = _boom_root
+        try:
+            st_root = am.import_from(tmp / "noaccess-src", journal=False)
+        finally:
+            Path.is_dir = _orig_isd
+        check("import_from 根目录 EACCES 返回 failed=1 且不抛栈",
+              st_root.get("failed") == 1 and st_root.get("missing") == 0, st_root)
+
+        src22 = tmp / "src22"
+        (src22 / "projects").mkdir(parents=True, exist_ok=True)
+        (src22 / "MEMORY.md").write_text("# MEM\n", encoding="utf-8")
+        _orig_it2 = Path.iterdir
+
+        def _boom_it2(self):
+            if self == src22 / "projects":
+                raise PermissionError(13, "simulated")
+            return _orig_it2(self)
+
+        Path.iterdir = _boom_it2
+        try:
+            st_enum = am.import_from(src22, journal=False)
+        finally:
+            Path.iterdir = _orig_it2
+        check("import_from 遇 projects 枚举 EACCES 仍复制可读文件并计 failed>=1",
+              st_enum.get("failed", 0) >= 1 and st_enum.get("copied", 0) >= 1, st_enum)
+
+        # (l) _backup：exists 之后源被删（FileNotFoundError）不得写出空留档
+        old_bk2 = mem20.parent / "archive" / "tag21" / "MEMORY.md"
+        old_bk2.parent.mkdir(parents=True, exist_ok=True)
+        old_bk2.write_text("OLD2\n", encoding="utf-8")
+        _orig_rt21 = Path.read_text
+
+        def _gone(self, *a, **k):
+            if self.name == "MEMORY.md" and self.parent == mem20:
+                raise FileNotFoundError(2, "gone")
+            return _orig_rt21(self, *a, **k)
+
+        Path.read_text = _gone
+        try:
+            am._backup(mem20 / "MEMORY.md", "tag21")
+        finally:
+            Path.read_text = _orig_rt21
+        check("_backup 源在 exists 后消失时不写空留档（旧留档保留）",
+              old_bk2.read_text(encoding="utf-8") == "OLD2\n", None)
+
+        # (m) export_to 目标探测 EACCES 返回 failed=1，不抛栈
+        _orig_ex = Path.exists
+
+        def _boom_ex(self):
+            if self == tmp / "noaccess-dst":
+                raise PermissionError(13, "simulated")
+            return _orig_ex(self)
+
+        Path.exists = _boom_ex
+        try:
+            st_exp = am.export_to(tmp / "noaccess-dst")
+        finally:
+            Path.exists = _orig_ex
+        check("export_to 目标探测 EACCES 返回 failed=1 且不抛栈",
+              st_exp.get("failed") == 1 and st_exp.get("missing") == 0, st_exp)
     finally:
         am.memory_dir = _orig_md
 
