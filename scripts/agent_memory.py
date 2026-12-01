@@ -613,7 +613,7 @@ def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict
         return {"ok": False, "reason": f"读取失败，未改动任何文件：{exc}"}
     hits = _match_entries(entries, ident)
     if not hits:
-        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或整条正文）"}
+        return {"ok": False, "reason": "没有精确匹配的条目（要求 8 位 id、整条原文或去前缀后的完整正文）"}
     if len(hits) > 1:
         return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更精确的正文"}
     moved = entries.pop(hits[0])
@@ -645,7 +645,7 @@ def delete_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[
         return {"ok": False, "reason": f"读取失败，未删除：{exc}"}
     hits = _match_entries(entries, ident)
     if not hits:
-        return {"ok": False, "reason": "没有精确匹配的条目（要求条目 id 或整条正文）"}
+        return {"ok": False, "reason": "没有精确匹配的条目（要求 8 位 id、整条原文或去前缀后的完整正文）"}
     if len(hits) > 1:
         return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更精确的正文"}
     removed = entries.pop(hits[0])
@@ -900,7 +900,12 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             # 剔除后为空——此时若私有层还有其它有效条目，整份写空会灭掉那些记忆
             # （独立复查实测触发过，第 ⑧ 项测试当时也跟着假绿）。
             if not src_text.strip():
-                kept_target, _ = drop_archived(target_text, rel)
+                try:
+                    kept_target, _ = drop_archived(target_text, rel)
+                except OSError as exc:
+                    stats["failed"] += 1
+                    print(f"[ERROR] 跳过 {rel}（读归档/墓碑失败，未写入）: {exc}")
+                    continue
                 if kept_target.strip():
                     stats["skipped"] += 1
                     print(f"  [=] {rel}：剔除归档/墓碑后源侧为空、私有层仍有有效条目，跳过"
@@ -911,7 +916,14 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 continue
             # 空占位（init 建的空 MEMORY.md/USER.md）不算「已有内容」：
             # 它的 mtime 必然比源新，按 mtime 判会永久挡住首次导入。
-            if target.stat().st_size > 0 and f.stat().st_mtime <= target.stat().st_mtime:
+            try:
+                skip_by_mtime = (target.stat().st_size > 0
+                                 and f.stat().st_mtime <= target.stat().st_mtime)
+            except OSError as exc:
+                stats["failed"] += 1
+                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
+                continue
+            if skip_by_mtime:
                 stats["skipped"] += 1
                 continue
         print(("  [dry] " if dry else "  [+] ") + rel)

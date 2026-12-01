@@ -26,6 +26,7 @@ _test_agent_memory.py — 私有记忆层（scripts/agent_memory.py）回归
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -615,6 +616,134 @@ def main() -> int:
         else:
             tomb5.write_text(tomb_bak5, encoding="utf-8")
     check("墓碑坏行不崩且合法行仍生效", ok_tomb5, None)
+
+    # ⑯ branch="" 必须真的排除 dev 条目（先前 KEY.md 里没有 dev 条目 -> 判据假绿）
+    _pid_q, _ = am.resolve_project(str(proj_dir))   # bind 之后 key5 已不是解析目标
+    _kq = mem / "projects" / _pid_q / "KEY.md"
+    _kq.parent.mkdir(parents=True, exist_ok=True)
+    am.append_entry(_kq, "无标记条目U")
+    am.append_entry(_kq, "dev 条目V", branch="dev")
+    _orig_br3 = am._current_branch
+    am._current_branch = lambda cwd=None: "dev"
+    try:
+        d_q = am.inject_build(str(proj_dir), "", 5000)
+    finally:
+        am._current_branch = _orig_br3
+    q_entries = d_q["sections"][2]["entries"]
+    check("branch='' 时保持未知分支：保留无标记、排除 dev 条目",
+          d_q["branch"] == "" and any("无标记条目U" in e for e in q_entries)
+          and not any("dev 条目V" in e for e in q_entries), q_entries)
+
+    # ⑰ delete 作用域守卫：文件里确实存在可命中的真实内容（先前用 "x" -> 假绿）
+    _okD3, p_daily3 = am.append_daily("真实日志行W", branch="main")
+    daily_line3 = [l for l in p_daily3.read_text(encoding="utf-8").splitlines() if "真实日志行W" in l][0]
+    daily_before3 = p_daily3.read_text(encoding="utf-8")
+    check("delete daily 命中真实行仍被拒绝且文件未变",
+          am.delete_entry("daily", daily_line3).get("ok") is False
+          and p_daily3.read_text(encoding="utf-8") == daily_before3, None)
+    agents3 = mem / "AGENTS.md"
+    agents3.write_text("规则行X\n", encoding="utf-8")
+    check("delete agents 命中真实行仍被拒绝",
+          am.delete_entry("agents", "规则行X").get("ok") is False
+          and agents3.read_text(encoding="utf-8") == "规则行X\n", None)
+    arc_entries3 = am.read_entries("archive-memory")
+    if arc_entries3:
+        check("delete archive-memory 命中真实条目仍被拒绝",
+              am.delete_entry("archive-memory", am.entry_id(arc_entries3[0])).get("ok") is False, None)
+
+    # ⑱ 混合来源：有效条目 + 已归档 + 已删除，只保留有效条目（MEMORY 与项目 KEY 各一）
+    am.append_entry(mem5, "有效条目X")
+    am.append_entry(mem5, "将归档条目A")
+    am.append_entry(mem5, "将删除条目B")
+    eA3 = [e for e in am.read_entries("memory") if "将归档条目A" in e][0]
+    eB3 = [e for e in am.read_entries("memory") if "将删除条目B" in e][0]
+    eX3 = [e for e in am.read_entries("memory") if "有效条目X" in e][0]
+    am.archive_entry("memory", am.entry_id(eA3))
+    am.delete_entry("memory", am.entry_id(eB3))
+    src_mix = tmp / "dsh-mixed"
+    src_mix.mkdir(parents=True, exist_ok=True)
+    (src_mix / "MEMORY.md").write_text("\n§\n".join([eX3, eA3, eB3]) + "\n", encoding="utf-8")
+    am.import_from(src_mix, journal=False)
+    mix_now = am.read_entries("memory")
+    check("混合来源导入只保留有效条目（归档/删除的不复活）",
+          any("有效条目X" in e for e in mix_now)
+          and not any("将归档条目A" in e for e in mix_now)
+          and not any("将删除条目B" in e for e in mix_now), [e[:12] for e in mix_now])
+    # 项目 KEY 轨同样验一遍
+    _pid_k3, _ = am.resolve_project(str(proj_dir))
+    _kdir3 = mem / "projects" / _pid_k3
+    am.append_entry(_kdir3 / "KEY.md", "项目有效K")
+    am.append_entry(_kdir3 / "KEY.md", "项目归档K")
+    ek_a3 = [e for e in am.read_entries("key", str(proj_dir)) if "项目归档K" in e][0]
+    ek_x3 = [e for e in am.read_entries("key", str(proj_dir)) if "项目有效K" in e][0]
+    am.archive_entry("key", am.entry_id(ek_a3), str(proj_dir))
+    src_k3 = tmp / "dsh-key-mixed"
+    (src_k3 / "projects" / _pid_k3).mkdir(parents=True, exist_ok=True)
+    (src_k3 / "projects" / _pid_k3 / "KEY.md").write_text("\n§\n".join([ek_x3, ek_a3]) + "\n",
+                                                          encoding="utf-8")
+    am.import_from(src_k3, journal=False)
+    key_mix3 = am.read_entries("key", str(proj_dir))
+    check("项目 KEY 轨混合来源同样只保留有效条目",
+          any("项目有效K" in e for e in key_mix3) and not any("项目归档K" in e for e in key_mix3),
+          [e[:12] for e in key_mix3])
+
+    # ⑲ entry_body 匹配必须能剥掉 [git dev] 前缀
+    am.append_entry(_kq, "带分支正文D2", branch="dev")
+    e_d2 = [e for e in am.read_entries("key", str(proj_dir)) if "带分支正文D2" in e][0]
+    body_d2 = am.entry_body(e_d2)
+    res_d2 = am.archive_entry("key", body_d2, str(proj_dir))
+    check("带 [git dev] 前缀的条目可用去前缀正文匹配归档",
+          res_d2.get("ok") is True and body_d2 == "带分支正文D2", (res_d2.get("ok"), body_d2))
+
+    # ⑳ 墓碑读失败时导入不得复活、不得抛栈（逐文件兜底）
+    am.append_entry(mem5, "墓碑失败探针Z")
+    e_z3 = [e for e in am.read_entries("memory") if "墓碑失败探针Z" in e][0]
+    am.delete_entry("memory", am.entry_id(e_z3))
+    src_z3 = tmp / "dsh-tomb-fail"
+    src_z3.mkdir(parents=True, exist_ok=True)
+    (src_z3 / "MEMORY.md").write_text(e_z3 + "\n§\n", encoding="utf-8")
+    _orig_rt3 = Path.read_text
+
+    def _boom_rt3(self, *a, **k):
+        if self.name == am.TOMBSTONE_FILE:
+            raise PermissionError(13, "simulated")
+        return _orig_rt3(self, *a, **k)
+
+    Path.read_text = _boom_rt3
+    try:
+        st_z3 = am.import_from(src_z3, journal=False)
+    finally:
+        Path.read_text = _orig_rt3
+    check("墓碑读失败时逐文件跳过、不复活、不抛栈",
+          st_z3.get("failed", 0) >= 1
+          and not any("墓碑失败探针Z" in e for e in am.read_entries("memory")), st_z3)
+
+    # ㉑ 预置 junction 越界：导入被拒、外部目录无写入
+    outside3 = tmp / "outside-junc"
+    outside3.mkdir(parents=True, exist_ok=True)
+    junc3 = mem / "projects" / "juncproj"
+    made3 = False
+    try:
+        made3 = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc3), str(outside3)],
+                               capture_output=True, text=True).returncode == 0
+    except Exception:
+        made3 = False
+    if made3:
+        src_j3 = tmp / "dsh-junc"
+        (src_j3 / "projects" / "juncproj").mkdir(parents=True, exist_ok=True)
+        am.append_entry(src_j3 / "projects" / "juncproj" / "KEY.md", "越界探针J")
+        st_j3 = am.import_from(src_j3, journal=False)
+        check("junction 预置越界时导入被拒、外部无写入",
+              st_j3.get("failed", 0) >= 1 and not (outside3 / "KEY.md").exists(), st_j3)
+        try:
+            os.rmdir(str(junc3))
+        except Exception:
+            pass
+    else:
+        check("junction 预置越界（跳过：本机无法创建 junction）", True, None)
+
+    # ㉒ bind --id 拒绝尾随换行等非法名
+    check("bind --id 拒绝尾随换行", am.main(["bind", str(proj_dir), "--id", "abc\n"]) == 2, None)
 
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
