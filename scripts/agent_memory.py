@@ -1193,7 +1193,10 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         print(f"[ERROR] 来源目录不存在: {src}")
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0,
                 "archived_dropped": 0}
-    ensure_layout()
+    if not dry:
+        # `--dry-run` 不能再有副作用：此前无条件建骨架，预演会真的创建目录/配置/记忆
+        # 文件，却照样报 copied=0（第 23 轮 codex 审查指出）。
+        ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src, stats):
         _archive_delta = False   # 每个文件独立：上一份归档的增量不能影响下一份的 mtime 判断
@@ -1236,6 +1239,9 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             src_text = merged           # 并集：对面独有的归档条目不能被覆盖掉
             _archive_delta = True
         if target.exists() and not force:
+            # `_dropped > 0` 表示「源侧这条已被本地归档/删除」：必须真的写回才能把它从
+            # 主轨剔除；按 mtime 跳过会让它永远留在主轨（第 23 轮 codex 审查指出：
+            # 首次导入先收下源主轨的 A，再合并源归档的 A，下一轮剔除却被 mtime 挡住）。
             # 空来源绝不覆盖有内容的私有层：DSH 侧被重置/清空（升级、重建 memories、
             # 写坏成 0 字节）时，这条快照会把已同步的记忆清空并推送上去，是单向且
             # 会跨端的丢数据。私有层里那份 `archive/` 留档不进版本库，救不回远端。
@@ -1279,7 +1285,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 skip_by_mtime = not split_entries(src_text)   # 源侧同样没条目才跳过
             else:
                 skip_by_mtime = t_size > 0 and f_mtime <= t_mtime
-            if skip_by_mtime and not _archive_delta:
+            if skip_by_mtime and not _archive_delta and not _dropped:
                 stats["skipped"] += 1
                 continue
         print(("  [dry] " if dry else "  [+] ") + rel)
@@ -1702,7 +1708,21 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "init":
         created = ensure_layout()
-        print(f"[OK] 记忆层就绪: {memory_dir()}")
+        root = memory_dir()
+        missing = [n for n in ("MEMORY.md", "USER.md", "MEMORY-archive.md",
+                               "USER-archive.md", "config.yaml")
+                   if not (root / n).is_file()]
+        if not (root / "daily").is_dir():
+            missing.append("daily/")
+        if not (root / "projects").is_dir():
+            missing.append("projects/")
+        if missing:
+            # 骨架不完整时不能说「就绪」并返回 0：创建失败（悬空 junction / 权限）必须
+            # 让调用方看得见（第 23 轮 codex 审查指出）。
+            print(f"[ERROR] 记忆层不完整，缺少: {', '.join(missing)}")
+            print(f"  已新建: " + (", ".join(created) if created else "（无）"))
+            return 1
+        print(f"[OK] 记忆层就绪: {root}")
         print("  新建: " + (", ".join(created) if created else "（无，已存在）"))
         return 0
 

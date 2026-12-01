@@ -1430,6 +1430,14 @@ def main() -> int:
                 check("MEMORY.md 是层外文件的硬链接时 append 被拒、层外文件未变",
                       False, "硬链接建不出来（卷不支持），本机未验")
 
+            # 清理：硬链接是**真实文件**（nlink=2），留在记忆层里会让后续用例被
+            # `_landing` 的硬链接守卫正确拒绝——那是产品的对，不是夹具该有的状态。
+            try:
+                if _lnk.is_symlink() or _lnk.exists():
+                    _lnk.unlink()
+            except OSError:
+                pass
+
             # (ad) 落点被拒时 inject --json 仍输出合法 JSON，并把错误列进 errors
             _pj_b = _mem_b / "projects"
             shutil.rmtree(_pj_b, ignore_errors=True)
@@ -1623,6 +1631,55 @@ def main() -> int:
             # 而 `daily/..` 会解析回记忆根、与 want 相等，必须靠前置的「末段不许是 . / ..」拦。
             _lq = (am._landing("daily/.."), am._landing("projects/p1/.."))
             check("_landing 拒绝 daily/.. 与 projects/p1/..", _lq[0] is None and _lq[1] is None, _lq)
+
+            # (as) 归档剔除必须真的落盘：源侧未变、目标 mtime 更新时也要把已归档条目
+            #      从主轨写掉（否则它永远留在主轨：第 23 轮 codex 审查指出）
+            _A = "[id:as01aaaa] [2026-01-01] 已归档条目A"
+            _B = "[id:as02bbbb] [2026-01-01] 有效条目B"
+            (_mem_b / "MEMORY.md").write_text(_B + "\n\n§\n\n" + _A + "\n", encoding="utf-8")
+            (_mem_b / "MEMORY-archive.md").write_text(
+                _hdr_am + "\n§\n\n" + _A + "\n", encoding="utf-8")
+            _src_as = _base_b / "srcas"; _src_as.mkdir()
+            (_src_as / "MEMORY.md").write_text(_B + "\n\n§\n\n" + _A + "\n", encoding="utf-8")
+            _old_as = time.time() - 7200
+            os.utime(_src_as / "MEMORY.md", (_old_as, _old_as))
+            _st_as = am.import_from(_src_as, journal=False)
+            _main_as = (_mem_b / "MEMORY.md").read_text(encoding="utf-8")
+            check("已归档条目在源侧未变时也会从主轨剔除（不被 mtime 守卫挡住）",
+                  "已归档条目A" not in _main_as and "有效条目B" in _main_as, (_st_as, _main_as[:40]))
+
+            # (at) --dry-run 不得创建骨架（未初始化目录上预演前后文件树一致）
+            _base_at = Path(tempfile.mkdtemp(prefix="at23-")); _mem_at = _base_at / "mem"
+            _src_at = _base_at / "src"; _src_at.mkdir()
+            (_src_at / "MEMORY.md").write_text("x\n", encoding="utf-8")
+            _md_keep = am.memory_dir
+            am.memory_dir = lambda: _mem_at
+            try:
+                am.main(["import", "--from", str(_src_at), "--dry-run"])
+                _created_at = _mem_at.exists()
+            finally:
+                am.memory_dir = _md_keep
+            check("import --dry-run 不创建记忆层骨架", not _created_at, _created_at)
+            shutil.rmtree(_base_at, ignore_errors=True)
+
+            # (au) init 骨架创建失败必须返回非零（不能报「就绪」）
+            _base_au = Path(tempfile.mkdtemp(prefix="au23-")); _mem_au = _base_au / "mem"
+            am.memory_dir = lambda: _mem_au
+            _o_mkdir = Path.mkdir
+
+            def _boom_mkdir(self, *a, **k):
+                if self.name in ("daily", "projects"):
+                    raise PermissionError(13, "simulated")
+                return _o_mkdir(self, *a, **k)
+
+            Path.mkdir = _boom_mkdir
+            try:
+                _rc_au = am.main(["init"])
+            finally:
+                Path.mkdir = _o_mkdir
+                am.memory_dir = _md_orig
+            check("init 骨架创建失败时返回非零", _rc_au != 0, _rc_au)
+            shutil.rmtree(_base_au, ignore_errors=True)
         finally:
             am.memory_dir = _md_orig
             shutil.rmtree(_base_b, ignore_errors=True)
