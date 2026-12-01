@@ -880,6 +880,42 @@ def main() -> int:
           and (dst_ef / "MEMORY.md").read_text(encoding="utf-8").strip() == "目标有效内容", st_ef)
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
+    # ㉗ import-agents 读源失败不得抹掉共享规则（--force 同样）
+    mem_ag = tmp / "mem-agents-fail"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem_ag)
+    mem_ag.mkdir(parents=True, exist_ok=True)
+    (mem_ag / "projects").mkdir(exist_ok=True)
+    (mem_ag / "config.yaml").write_text("sync:\n  enabled: true\n", encoding="utf-8")
+    _keep_ag = "# 重要共享规则\n禁止删库\n"
+    (mem_ag / "AGENTS.md").write_text(_keep_ag, encoding="utf-8")
+    _src_ag = tmp / "AGENTS.md"
+    _src_ag.write_text("# 新规则\n", encoding="utf-8")
+    _orig_rt6 = Path.read_text
+
+    def _boom_rt6(self, *a, **k):
+        if self == _src_ag:
+            raise PermissionError(13, "simulated")
+        return _orig_rt6(self, *a, **k)
+
+    Path.read_text = _boom_rt6
+    _orig_dsh6 = am.dsh_agents
+    try:
+        _res_ag = am.import_agents_md(force=True, source=_src_ag)
+        am.dsh_agents = lambda: _src_ag
+        try:
+            _rc_ag = am.main(["import-agents", "--force"])
+        finally:
+            am.dsh_agents = _orig_dsh6
+    finally:
+        Path.read_text = _orig_rt6
+    check("import-agents 读源失败返回 error/rc=1 且共享规则零字节未变",
+          _res_ag == "error" and _rc_ag == 1
+          and (mem_ag / "AGENTS.md").read_text(encoding="utf-8") == _keep_ag, (_res_ag, _rc_ag))
+    check("--force 正常路径仍可覆盖共享规则",
+          am.import_agents_md(force=True, source=_src_ag) == "copied"
+          and (mem_ag / "AGENTS.md").read_text(encoding="utf-8").strip() == "# 新规则", None)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()

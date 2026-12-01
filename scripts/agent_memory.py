@@ -1060,9 +1060,19 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
         print(f"[WARN] 未找到 agent 规则文件: {dsh_agents()} / {codex_agents()}")
         return "missing"
     dst = memory_dir() / "AGENTS.md"
-    text = _read(src)
+    if not _inside_memory(dst):
+        # AGENTS.md 是「所有工作区生效」的共享规则：落点被预置成层外链接时直接拒绝。
+        print("[ERROR] AGENTS.md 落点不在记忆层内（预置 junction/链接），未写入")
+        return "error"
+    try:
+        # 严格读：读失败绝不能被当成"空内容"继续写——--force 下会把共享规则抹成 0 字节
+        # 还报 OK（第 18 轮复查实测）。
+        text = _read_strict(src)
+        dst_text = _read_strict(dst) if dst.exists() else ""
+    except OSError as exc:
+        print(f"[ERROR] 读取失败，未写入共享规则: {exc}")
+        return "error"
     if dst.exists() and not force:
-        dst_text = _read(dst)
         if dst_text == text:
             print(f"[=] AGENTS.md 已是最新（来源 {src}）")
             return "skipped"
@@ -1071,7 +1081,12 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
         if not text.strip() and dst_text.strip():
             print(f"[WARN] 来源 AGENTS.md 为空、私有层有内容：跳过（防止清空共享规则；来源 {src}）")
             return "skipped"
-        if src.stat().st_mtime <= dst.stat().st_mtime and not source:
+        try:
+            src_older = src.stat().st_mtime <= dst.stat().st_mtime
+        except OSError as exc:
+            print(f"[ERROR] stat 失败，未写入共享规则: {exc}")
+            return "error"
+        if src_older and not source:
             # 不覆盖是刻意的（私有层那份更新），但文案不能说「已是最新」：内容其实不同，
             # 这种口径差会让「为什么我的规则没被同步」变得查不出来。
             print(f"[=] AGENTS.md 未覆盖（来源 mtime 不新于私有层，来源 {src}）")
