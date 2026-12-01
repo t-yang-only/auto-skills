@@ -309,8 +309,18 @@ def main():
                 ck("未跟踪探针仍在（没被别人 pop 搅乱）",
                    (evo / "memory" / "untracked-probe.md").is_file(), None)
                 (evo / "memory" / "untracked-probe.md").unlink()
+                # T12 收尾必须清掉预埋的那条：否则 T13 的「stash 仍在」会对这条残留
+                # 恒真——T13 自己的改动丢了也照样绿。
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
+                ck("T12 收尾已清空 stash（不把残留带进 T13）",
+                   not _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                            evo).stdout.strip(), None)
 
                 print("\n[T13] pop 因「未入 stash 的新改动」被拒时，不许抹掉新记忆")
+                stash_before13 = _git(["stash", "list"], evo).stdout.count("\n")
+                ck("T13 起点无 stash（否则「stash 仍在」恒真）", stash_before13 == 0,
+                   stash_before13)
                 # 真丢数据的路径（独立复查指出）：stash push 之后、pull 联网窗口内，
                 # 并发进程往 memory/ 写了新东西——它**不在 stash 里**。此时 pop 会报
                 # "local changes ... would be overwritten"，若照「冲突」去
@@ -350,6 +360,90 @@ def main():
                    "new-during-pull" in body13, body13.strip()[:40])
                 ck("没有把索引留在未合并态", "UU" not in st13, st13.replace("\n", " | "))
                 ck("stash 仍在（pop 未成功时本地改动不丢）", bool(stash13), stash13[:8])
+                count13 = _git(["stash", "list"], evo).stdout.count("\n")
+                ck("stash 里就是本轮压入的那一条（不是别处的残留）",
+                   count13 == stash_before13 + 1, f"{stash_before13} -> {count13}")
+                _git(["checkout", "--", "memory"], evo)
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
+
+                print("\n[T14] 多文件 stash 局部冲突：干净合并的那个不许滞留暂存区")
+                # 独立复查抓到的漏网：同一批 stash 里 A 干净合并、B 冲突时，git 退出冲突
+                # 时**不会** unstage A——A 以「M 」留在暂存区。而记忆同步关闭时
+                # `_stage_all(False)` 的 pathspec 看不见「已暂存」项，`_status_porcelain`
+                # 也看不见它，于是只要本轮有别的改动触发提交，A 就被顺带推上远端
+                #（记忆在关闭态悄悄进库）。修法是索引整批 reset 到 HEAD。
+                if _git(["status", "--porcelain"], evo).stdout.strip():
+                    _git(["add", "-A"], evo)
+                    _git(["commit", "-m", "pre-T14 baseline"], evo)
+                    _git(["push", "origin", "main"], evo)
+                _git(["pull", "--rebase", "origin", "main"], other)
+                (other / "memory" / "MEMORY.md").write_text("from-other-14\n", encoding="utf-8")
+                _git(["add", "-A"], other)
+                _git(["commit", "-m", "other edits memory 14"], other)
+                _git(["push", "origin", "main"], other)
+                (evo / "memory" / "MEMORY.md").write_text("from-local-14\n", encoding="utf-8")
+                (evo / "memory" / "A-clean.md").write_text("clean\n", encoding="utf-8")
+                _git(["add", "--", "memory/A-clean.md"], evo)
+                orig_enabled14 = se.memory_sync_enabled
+                se.memory_sync_enabled = lambda: False
+                try:
+                    rc14 = se._pull_rebase()
+                    st14 = _git(["status", "--porcelain", "--", "memory"], evo).stdout
+                    body14 = (evo / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+                    stash14 = _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                                   evo).stdout.strip()
+                finally:
+                    se.memory_sync_enabled = orig_enabled14
+                ck("T14 pull 仍算成功（不至于堵死推送）", rc14 == 0, rc14)
+                ck("memory/ 没有任何残留（暂存/未暂存/未跟踪全无）",
+                   not st14.strip(), st14.replace("\n", " | "))
+                ck("冲突文件复原成远端内容且无冲突标记",
+                   "from-other-14" in body14 and "<<<<<<<" not in body14,
+                   body14.strip()[:30])
+                ck("远端没有的 A-clean.md 没留在工作区（原样在 stash 里）",
+                   not (evo / "memory" / "A-clean.md").exists(), None)
+                ck("stash 仍在（这批改动没丢）", bool(stash14), stash14[:8])
+                _git(["checkout", "--", "memory"], evo)
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
+
+                print("\n[T15] 冲突路径在 HEAD 里已被删除（DU）时，清理不许整体失败")
+                # `git checkout -- <path>` 对「远端已删、本地改过」的路径会报
+                # `pathspec did not match` 并整体失败，连带同批其它冲突文件一起跳过、
+                # 留下冲突标记。清理因此改成「索引整批 reset + 按 stash 清单在 HEAD 里
+                # 的 checkout 回来、不在 HEAD 里的删掉」。
+                if _git(["status", "--porcelain"], evo).stdout.strip():
+                    _git(["add", "-A"], evo)
+                    _git(["commit", "-m", "pre-T15 baseline"], evo)
+                    _git(["push", "origin", "main"], evo)
+                (evo / "memory" / "DOOMED.md").write_text("base\n", encoding="utf-8")
+                _git(["add", "--", "memory/DOOMED.md"], evo)
+                _git(["commit", "-m", "add doomed"], evo)
+                _git(["push", "origin", "main"], evo)
+                _git(["pull", "--rebase", "origin", "main"], other)
+                _git(["rm", "-q", "--", "memory/DOOMED.md"], other)
+                _git(["commit", "-m", "other deletes doomed"], other)
+                _git(["push", "origin", "main"], other)
+                (evo / "memory" / "DOOMED.md").write_text("local-15\n", encoding="utf-8")
+                orig_enabled15 = se.memory_sync_enabled
+                se.memory_sync_enabled = lambda: False
+                try:
+                    rc15 = se._pull_rebase()
+                    st15 = _git(["status", "--porcelain", "--", "memory"], evo).stdout
+                    stash15 = _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                                   evo).stdout.strip()
+                finally:
+                    se.memory_sync_enabled = orig_enabled15
+                ck("T15 pull 仍算成功", rc15 == 0, rc15)
+                ck("远端删掉的文件没留在工作区（清理没被 DU 整体卡住）",
+                   not (evo / "memory" / "DOOMED.md").exists(),
+                   st15.replace("\n", " | "))
+                ck("memory/ 没有任何残留（含未合并条目）", not st15.strip(),
+                   st15.replace("\n", " | "))
+                ck("stash 仍在（这份本地改动没丢）", bool(stash15), stash15[:8])
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
                 _git(["checkout", "--", "memory"], evo)
             finally:
                 se.memory_sync_enabled = orig_enabled3
