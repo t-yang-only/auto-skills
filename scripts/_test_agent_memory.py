@@ -779,6 +779,13 @@ def main() -> int:
         st_j3 = am.import_from(src_j3, journal=False)
         check("junction/symlink 预置越界时导入被拒、外部无写入",
               st_j3.get("failed", 0) >= 1 and not (outside3 / "KEY.md").exists(), st_j3)
+        # append/inject/read 走的是 _project_file（不经过 _inside_memory），
+        # 这里必须单独证明它也会拦——否则去掉 .resolve() 仍会全绿（第 16 轮复查）。
+        check("_project_file 对预置链接返回 None（项目作用域落点越界）",
+              am.scope_file("key", "juncproj") is None, str(am.scope_file("key", "juncproj")))
+        _rc_app3 = am.main(["append", "key", "--project", "juncproj", "--text", "越界写入X"])
+        check("CLI append key 经链接越界被拒、外部无写入",
+              _rc_app3 != 0 and not (outside3 / "KEY.md").exists(), _rc_app3)
         try:
             if junc3.is_symlink():
                 junc3.unlink()
@@ -793,6 +800,39 @@ def main() -> int:
 
     # ㉒ bind --id 拒绝尾随换行等非法名
     check("bind --id 拒绝尾随换行", am.main(["bind", str(proj_dir), "--id", "abc\n"]) == 2, None)
+
+    # ㉓ init 的归档表头是「空占位」：不得永久挡住源侧历史归档的首次导入
+    mem_ph = tmp / "mem-placeholder"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem_ph)
+    am.ensure_layout()
+    src_ph = tmp / "dsh-placeholder"
+    src_ph.mkdir(parents=True, exist_ok=True)
+    (src_ph / "MEMORY-archive.md").write_text("[id:aaaa1111] [2026-01-01] 历史归档甲\n",
+                                              encoding="utf-8")
+    (src_ph / "USER-archive.md").write_text("[id:bbbb2222] [2026-01-02] 历史归档乙\n",
+                                            encoding="utf-8")
+    _old_ts = time.time() - 86400
+    for _n in ("MEMORY-archive.md", "USER-archive.md"):
+        os.utime(src_ph / _n, (_old_ts, _old_ts))     # 源侧更旧：旧实现会永久跳过
+    st_ph = am.import_from(src_ph, journal=False)
+    check("归档表头占位不挡首次导入：两份历史归档都进来了",
+          "历史归档甲" in (mem_ph / "MEMORY-archive.md").read_text(encoding="utf-8")
+          and "历史归档乙" in (mem_ph / "USER-archive.md").read_text(encoding="utf-8"), st_ph)
+
+    # ㉔ 私有层归档只有表头时，export 不得把目标侧历史归档覆写成空表头
+    tgt_ph = tmp / "export-target-ph"
+    tgt_ph.mkdir(parents=True, exist_ok=True)
+    (tgt_ph / "MEMORY-archive.md").write_text("[id:cccc3333] [2026-01-03] 目标历史归档\n",
+                                              encoding="utf-8")
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(tmp / "mem-empty-arch")
+    am.ensure_layout()
+    st_ex = am.export_to(tgt_ph)
+    check("空表头 export 不抹目标历史归档",
+          "目标历史归档" in (tgt_ph / "MEMORY-archive.md").read_text(encoding="utf-8"), st_ex)
+    am.export_to(tgt_ph, force=True)
+    check("--force 仍是逃生口（可显式覆盖）",
+          "目标历史归档" not in (tgt_ph / "MEMORY-archive.md").read_text(encoding="utf-8"), None)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]

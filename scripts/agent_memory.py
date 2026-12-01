@@ -918,12 +918,21 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             # 空占位（init 建的空 MEMORY.md/USER.md）不算「已有内容」：
             # 它的 mtime 必然比源新，按 mtime 判会永久挡住首次导入。
             try:
-                skip_by_mtime = (target.stat().st_size > 0
-                                 and f.stat().st_mtime <= target.stat().st_mtime)
+                t_size = target.stat().st_size
+                t_mtime = target.stat().st_mtime
+                f_mtime = f.stat().st_mtime
             except OSError as exc:
                 stats["failed"] += 1
                 print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
                 continue
+            # 归档轨的「只有 ARCHIVE_HEADER」是 init 建的空占位，不算已有内容：
+            # 否则新库首次 import 会因它的 mtime 更新而永久跳过源侧历史归档，
+            # 之后 export 还会把源侧历史覆写成只有表头的空文件（独立复查实测）。
+            header_only = bool(rel.endswith("-archive.md")) and not split_entries(target_text)
+            if header_only:
+                skip_by_mtime = not split_entries(src_text)   # 源侧同样没条目才跳过
+            else:
+                skip_by_mtime = t_size > 0 and f_mtime <= t_mtime
             if skip_by_mtime:
                 stats["skipped"] += 1
                 continue
@@ -975,7 +984,11 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
         if out.exists() and not force:
             # 空来源不得抹掉目标侧内容（与 import 同一条守卫：防止一次 0 字节的
             # 私有层文件把 agent 自己正在用的记忆清空）。确需清空用 --force。
-            if not src_text.strip() and _read(out).strip():
+            # 归档轨「只有表头」同样按空来源处理：否则 export 会用空表头把目标侧
+            # 的历史归档整份覆写掉。
+            src_empty = ((not src_text.strip())
+                         or (bool(rel.endswith("-archive.md")) and not split_entries(src_text)))
+            if src_empty and _read(out).strip():
                 stats["skipped"] += 1
                 print(f"  [=] {rel}：私有层为空、目标有内容，跳过（防止清空；确需清空请用 --force）")
                 continue
