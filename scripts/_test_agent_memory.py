@@ -516,6 +516,29 @@ def main() -> int:
           not any("删除后不许复活" in e for e in am.read_entries("memory")),
           [e[:10] for e in am.read_entries("memory")])
 
+    # ⑨ 归档轨读失败（OSError）必须中止：当成「空归档」写回会把历史归档抹掉
+    am.append_entry(mem5, "归档既有条目Q")
+    q_id = am.entry_id([e for e in am.read_entries("memory") if "归档既有条目Q" in e][0])
+    am.archive_entry("memory", q_id)
+    am.append_entry(mem5, "待归档条目R")
+    r_id = am.entry_id([e for e in am.read_entries("memory") if "待归档条目R" in e][0])
+    _orig_rt = Path.read_text
+
+    def _boom_rt(self, *a, **k):
+        if self.name == "MEMORY-archive.md":
+            raise PermissionError(13, "simulated")
+        return _orig_rt(self, *a, **k)
+
+    Path.read_text = _boom_rt
+    try:
+        res_ro = am.archive_entry("memory", r_id)
+    finally:
+        Path.read_text = _orig_rt
+    check("归档轨读失败时中止：历史归档仍在、主轨条目未丢",
+          res_ro.get("ok") is False
+          and any("归档既有条目Q" in e for e in am.read_entries("archive-memory"))
+          and any("待归档条目R" in e for e in am.read_entries("memory")), res_ro)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()
