@@ -272,6 +272,20 @@ def main() -> int:
     check("写入失败单独计入 failed", st21.get("failed") == 1, str(st21))
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
 
+    # ---- CLI 退出码与事实一致（写失败必须非零；幂等跳过不是失败） -------------
+    print("\n[CLI 退出码]")
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(m21)   # m21 的 MEMORY.md 是目录 -> 写必失败
+    rc_imp = am.main(["import", "--from", str(src21), "--force"])
+    check("import 写失败时退出码非零", rc_imp == 1, rc_imp)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+    dst22 = tmp / "export-twice"
+    dst22.mkdir(parents=True, exist_ok=True)
+    am.export_to(dst22, force=True)
+    rc_exp = am.main(["export", "--to", str(dst22)])
+    # 早先 `skipped>0 → 1`：导出的「跳过」是幂等的正常结果，却被判成失败，
+    # 于是「再导一次」永远非零；而真正写失败（failed>0）反而返回 0。
+    check("export 第二次全跳过仍返回 0（幂等不是失败）", rc_exp == 0, rc_exp)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()

@@ -448,10 +448,10 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     光看 mtime 会把「内容没变只被 touch」也算成一次改动，凭空制造提交。
     """
     src = Path(source) if source else dsh_memories()
-    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
     if not src.is_dir():
         print(f"[ERROR] 来源目录不存在: {src}")
-        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0}
+        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src):
@@ -478,6 +478,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 continue
         print(("  [dry] " if dry else "  [+] ") + rel)
         if dry:
+            stats["planned"] += 1
             continue
         if target.exists():
             _backup(target, tag)
@@ -489,21 +490,31 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             stats["failed"] += 1
             print(f"[ERROR] 导入失败: {rel}")
     if not dry and journal:
-        journal_record("memory", ok=True, action="import", source=str(src),
-                       files=stats["copied"], skipped=stats["skipped"],
-                       failed=stats["failed"])
+        # ok 必须跟着 failed 走：全失败还写 ok=True，等于账本自证成功。
+        journal_record("memory", ok=(stats["failed"] == 0), action="import",
+                       source=str(src), files=stats["copied"],
+                       skipped=stats["skipped"], failed=stats["failed"])
     _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
-    print(f"[OK] import: 写入 {stats['copied']} / 跳过 {stats['skipped']}{_tail_note}（来源 {src}）")
+    if dry:
+        print(f"[dry] import: 将写入 {stats['planned']} / 跳过 {stats['skipped']}（来源 {src}）")
+    else:
+        # 前缀跟着事实走：全失败不能用 [OK]，部分失败用 [WARN]。
+        _pfx = ("[ERROR]" if (stats["failed"] and not stats["copied"])
+                else ("[WARN]" if stats["failed"] else "[OK]"))
+        print(f"{_pfx} import: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
+              f"{_tail_note}（来源 {src}）")
     return stats
 
 
 def export_to(target: Optional[Path], dry: bool = False, force: bool = False) -> Dict[str, int]:
     """把私有记忆层的文件写回某个 agent 的记忆目录（私有层为准）。覆盖前留档。"""
     dst = Path(target) if target else dsh_memories()
-    stats = {"copied": 0, "skipped": 0, "failed": 0}
+    stats = {"copied": 0, "skipped": 0, "missing": 0, "failed": 0, "planned": 0}
     if not dst.exists():
         print(f"[ERROR] 目标目录不存在: {dst}")
-        return {"copied": 0, "skipped": 1, "failed": 0}
+        # 用 missing 标失败，不要借用 skipped：「跳过」在导出里是幂等的正常结果，
+        # 把它当失败会让「再导一次」永远非零退出。
+        return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(memory_dir()):
         out = dst / rel
@@ -520,6 +531,7 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
                 continue
         print(("  [dry] " if dry else "  [>] ") + rel)
         if dry:
+            stats["planned"] += 1
             continue
         if out.exists():
             _backup(out, tag)
@@ -529,18 +541,30 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
             stats["failed"] += 1
             print(f"[ERROR] 导出失败: {rel}")
     if not dry:
-        journal_record("memory", ok=True, action="export", target=str(dst),
-                       files=stats["copied"], failed=stats["failed"])
+        journal_record("memory", ok=(stats["failed"] == 0), action="export",
+                       target=str(dst), files=stats["copied"],
+                       failed=stats["failed"])
     _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
-    print(f"[OK] export: 写入 {stats['copied']} / 跳过 {stats['skipped']}{_tail_note}（目标 {dst}）")
+    if dry:
+        print(f"[dry] export: 将写入 {stats['planned']} / 跳过 {stats['skipped']}（目标 {dst}）")
+    else:
+        _pfx = ("[ERROR]" if (stats["failed"] and not stats["copied"])
+                else ("[WARN]" if stats["failed"] else "[OK]"))
+        print(f"{_pfx} export: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
+              f"{_tail_note}（目标 {dst}）")
     return stats
 
 
-def import_agents_md(dry: bool = False, source: Optional[Path] = None) -> str:
+def import_agents_md(dry: bool = False, source: Optional[Path] = None,
+                     force: bool = False) -> str:
     """把 agent 的全局规则（AGENTS.md）收进记忆层，作为共享规则文件。
 
     来源优先 DSH 的 `~/.dsh/AGENTS.md`（其适用范围是所有工作区，且本机真实在用），
     没有时才退回 Codex 的 `~/.codex/AGENTS.md`。内容相同一律跳过，避免制造无谓提交。
+
+    `force=True` 跳过「空来源」与「mtime 更旧」这两道守卫（与 import/export 的
+    `--force` 同义）：用户确实想把私有层那份清空或回退时，这是唯一逃生口——
+    否则这条路径上没有任何办法覆盖（独立复查指出的不一致）。
     """
     src = Path(source).expanduser() if source else None
     if src is None or not src.is_file():
@@ -553,7 +577,7 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None) -> str:
         return "missing"
     dst = memory_dir() / "AGENTS.md"
     text = _read(src)
-    if dst.exists():
+    if dst.exists() and not force:
         dst_text = _read(dst)
         if dst_text == text:
             print(f"[=] AGENTS.md 已是最新（来源 {src}）")
@@ -723,14 +747,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_imp = sub.add_parser("import", help="从 agent 目录导入记忆（幂等）")
     p_imp.add_argument("--from", dest="src", help="来源目录（默认 DSH 记忆目录）")
     p_imp.add_argument("--dry-run", action="store_true")
-    p_imp.add_argument("--force", action="store_true", help="源更旧也覆盖")
+    p_imp.add_argument("--force", action="store_true",
+                       help="跳过全部「要不要覆盖」判断（含空来源守卫）：源更旧也覆盖")
 
     p_exp = sub.add_parser("export", help="写回 agent 目录（私有层为准）")
     p_exp.add_argument("--to", dest="dst", help="目标目录（默认 DSH 记忆目录）")
     p_exp.add_argument("--dry-run", action="store_true")
-    p_exp.add_argument("--force", action="store_true")
+    p_exp.add_argument("--force", action="store_true",
+                       help="跳过全部「要不要覆盖」判断（含空来源守卫）")
 
-    sub.add_parser("import-agents", help="收录 ~/.codex/AGENTS.md 为共享规则")
+    p_agents = sub.add_parser("import-agents", help="收录 agent 的全局规则（AGENTS.md）为共享规则")
+    p_agents.add_argument("--force", action="store_true",
+                          help="跳过「空来源/mtime 更旧」守卫（确需清空或回退私有层那份时用）")
 
     p_bind = sub.add_parser("bind", help="绑定「项目路径 <-> 项目 id」")
     p_bind.add_argument("path")
@@ -818,15 +846,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "import":
         src = Path(os.path.expanduser(args.src)) if args.src else None
         stats = import_from(src, dry=args.dry_run, force=args.force)
-        return 0 if stats.get("missing", 0) == 0 else 1
+        # 退出码要跟事实一致：目录缺失与写失败都是失败（早先只看 missing，
+        # 「写失败」也返回 0，脚本里完全看不出来）。
+        return 0 if (stats.get("missing", 0) == 0 and stats.get("failed", 0) == 0) else 1
 
     if args.cmd == "export":
         dst = Path(os.path.expanduser(args.dst)) if args.dst else None
         stats = export_to(dst, dry=args.dry_run, force=args.force)
-        return 0 if stats.get("skipped", 0) == 0 else 1
+        # 注意别再拿 skipped 当失败：导出的「跳过」是幂等的正常结果，早先
+        # `skipped>0 → 1` 让「再导一次」永远非零，而真正写失败（failed>0）返回 0。
+        return 0 if (stats.get("missing", 0) == 0 and stats.get("failed", 0) == 0) else 1
 
     if args.cmd == "import-agents":
-        return 0 if import_agents_md() in ("copied", "skipped") else 1
+        res = import_agents_md(force=getattr(args, "force", False))
+        return 0 if res in ("copied", "skipped") else 1
 
     if args.cmd == "bind":
         data = load_index()

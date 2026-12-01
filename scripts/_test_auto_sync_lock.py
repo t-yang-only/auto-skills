@@ -117,52 +117,93 @@ def main():
         r = se._flush_receipts_commit("abc123")
         ck("非 git 目录返回 False 且不抛", r is False, r)
 
-        print("\n[T19] 锁的持有者必须是真正在干活的进程（父进程退出不得被当成死锁）")
-        # 真实现状：`auto_sync_private_evolution` 在**调用方进程**里抢锁，再把上传交给
-        # detached 子进程；调用方典型形状是一次 CLI 调用——派生子进程后立刻退出。
-        # 父进程一退，锁里那个 pid 就死了，下一个调用者据此「回收」并再派一路 push，
-        # 互斥在最该生效的并发场景里失效（改动前实测：持锁子进程仍在跑时抢锁成功）。
-        parent19 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"])
-        real19 = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        tok19 = ""
-        # T7 把 EVOLUTION_DIR 挪到了子目录：这里必须显式指回 tmp，否则锁写到外层、
-        # 被测函数读写内层，等于两条平行世界（第一版就是这样假红/假绿的）。
+        print("\n[T19] 上传锁只能由真正干活的子进程持有（父进程不碰锁，环境 token 不得绕过）")
+        # 生产形状：`auto_sync_private_evolution` 由一次 CLI 调用触发，派生子进程后立刻退出；
+        # 真正干活的是 detached 的 --auto 子进程。早先由父进程抢锁、把 token 交给子进程，
+        # 于是锁里记的是**已死的父 pid**——下一个调用者据此回收并再派一路 push（实测：
+        # 持锁子进程仍在跑时 _acquire_auto_sync_lock 返回了 token）。改成「派生后把持有者
+        # 改写成子进程 pid」只是把窗口变窄，且环境里的 token 仍能完全绕过锁（独立复查指出）。
+        # 现在口径：父进程一个锁文件都不建，--auto 自己抢锁、且不读任何环境 token。
+        import types
         se.EVOLUTION_DIR = tmp
         lock19 = se.EVOLUTION_DIR / se.AUTO_SYNC_LOCK
+        iso_envs = ("AUTO_SKILLS_DB_ISOLATE", "AUTO_SKILLS_STATS_DIR",
+                    "AUTO_SKILLS_JOURNAL_DIR", "AUTO_SKILLS_REGISTRY_DIR",
+                    "AUTO_SKILLS_MEMORY_DIR", "AUTO_SKILLS_SYNC_DISABLE",
+                    "AUTO_SYNC_TOKEN")
+        saved19 = {k: os.environ.pop(k) for k in iso_envs if k in os.environ}
+        real_sub19 = se.subprocess
+        real_remote19 = se.get_private_remote_url
+        spawned19 = {}
+
+        class _FakeProc19(object):
+            pid = 4242
+
+        def _fake_popen19(argv, **kwargs):
+            spawned19["argv"] = list(argv)
+            spawned19["env"] = dict(kwargs.get("env") or {})
+            return _FakeProc19()
+
         try:
-            tok19 = "tok19-%d" % os.getpid()
-            lock19.write_text(
-                json.dumps({"pid": parent19.pid, "token": tok19, "ts": time.time()}),
-                encoding="utf-8")
-            parent19.wait()
-            ck("前置：父进程已退出，锁里记的正是这条死 pid",
-               not se._pid_alive(parent19.pid), parent19.pid)
-            ck("前置：真正持锁的子进程还活着", real19.poll() is None, real19.pid)
-
-            se._restamp_lock_pid(tok19, real19.pid)
-            holder19 = json.loads(lock19.read_text(encoding="utf-8"))
-            ck("持有者已改写成子进程 pid", holder19.get("pid") == real19.pid, holder19)
-            ck("改身份不改 token（仍只认自己那把）",
-               holder19.get("token") == tok19, holder19)
-            ck("子进程活着时下一个调用者抢不到锁（互斥成立）",
-               se._acquire_auto_sync_lock() is None, None)
-
-            se._restamp_lock_pid("bogus-token", os.getpid())
-            holder19b = json.loads(lock19.read_text(encoding="utf-8"))
-            ck("token 不符绝不改写（不碰别人的锁）",
-               holder19b.get("pid") == real19.pid, holder19b)
-
-            real19.kill()
-            real19.wait()
-            tok19c = se._acquire_auto_sync_lock()
-            ck("子进程真死后锁可被回收（不必等满 TTL）", bool(tok19c), tok19c)
-            se.release_auto_sync_lock(tok19c)
+            # --- 19a: 父进程侧只派生子进程，自己不建锁、不传 token ---------------
+            se.subprocess = types.SimpleNamespace(Popen=_fake_popen19,
+                                                 DEVNULL=subprocess.DEVNULL)
+            se.get_private_remote_url = lambda: "https://example.invalid/private.git"
+            ok19 = se.auto_sync_private_evolution()
+            ck("父进程派生成功", ok19 is True, ok19)
+            ck("派生的确实是 --auto 子进程",
+               (spawned19.get("argv") or [None])[-1] == "--auto", spawned19.get("argv"))
+            ck("派生环境里没有 AUTO_SYNC_TOKEN（不再把锁交给子进程）",
+               "AUTO_SYNC_TOKEN" not in (spawned19.get("env") or {}),
+               [k for k in (spawned19.get("env") or {}) if k.startswith("AUTO_SYNC")])
+            ck("父进程自己一个锁文件都没建（锁只能来自子进程）",
+               not lock19.exists(), [p.name for p in tmp.iterdir()])
         finally:
-            for _p in (parent19, real19):
-                try:
-                    _p.kill()
-                except Exception:
-                    pass
+            se.subprocess = real_sub19
+            se.get_private_remote_url = real_remote19
+
+        # --- 19b: --auto 必须自己抢锁；环境 token 不能变成无锁后门 --------------
+        recorded19 = []
+        orig_sync19 = se.sync_private_evolution
+        orig_wait19 = se._acquire_auto_sync_lock_wait
+        se.sync_private_evolution = lambda *a, **k: (recorded19.append(1), True)[1]
+        holder19 = se._acquire_auto_sync_lock()
+        ck("前置：另一路正在持锁", bool(holder19), holder19)
+
+        def _run_auto19(token_env=None):
+            recorded19.clear()
+            os.environ.pop("AUTO_SYNC_TOKEN", None)
+            if token_env is not None:
+                os.environ["AUTO_SYNC_TOKEN"] = token_env
+            argv19 = sys.argv
+            sys.argv = ["sync_evolution.py", "--auto"]
+            try:
+                se.main()
+            except SystemExit:
+                pass
+            finally:
+                sys.argv = argv19
+                os.environ.pop("AUTO_SYNC_TOKEN", None)
+            return len(recorded19)
+
+        try:
+            # 等锁上限压到 0.6s：测的是「撞锁就放弃」，不是真的等 90s
+            se._acquire_auto_sync_lock_wait = (
+                lambda *a, **k: orig_wait19(max_wait=0.6, poll=0.2))
+            ck("环境无 token 时撞锁不得上传", _run_auto19() == 0, None)
+            ck("环境伪造 AUTO_SYNC_TOKEN 时撞锁也不得上传（无锁后门已封）",
+               _run_auto19("bogus-token") == 0, None)
+            se.release_auto_sync_lock(holder19)
+            holder19 = ""
+            ck("锁空出来后 --auto 自己抢到锁并上传", _run_auto19() == 1, None)
+            ck("跑完不残留锁（自己那把已释放）", not lock19.exists(),
+               [p.name for p in tmp.iterdir()])
+        finally:
+            se.sync_private_evolution = orig_sync19
+            se._acquire_auto_sync_lock_wait = orig_wait19
+            se.release_auto_sync_lock(holder19)
+            for k, v in saved19.items():
+                os.environ[k] = v
             try:
                 lock19.unlink()
             except Exception:
