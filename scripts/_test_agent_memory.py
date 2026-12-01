@@ -1206,6 +1206,36 @@ def main() -> int:
         check("daily 枚举 EACCES 计入 failed 且不整条抛栈",
               stats23["failed"] == 1 and not any(r.startswith("daily/") for r in rels23),
               (stats23, rels23))
+
+        # (o) 源在枚举之后消失：--force 不得写空内容、不得报 copied
+        src24 = tmp / "src24"
+        src24.mkdir(parents=True, exist_ok=True)
+        gone_file = src24 / "MEMORY.md"
+        gone_file.write_text("# 源\n", encoding="utf-8")
+        (mem20 / "MEMORY.md").write_text("# 目标原有内容\n", encoding="utf-8")
+        _orig_rt24 = Path.read_text
+
+        def _gone24(self, *a, **k):
+            if self == gone_file:
+                raise FileNotFoundError(2, "vanished")
+            return _orig_rt24(self, *a, **k)
+
+        Path.read_text = _gone24
+        try:
+            st_gone = am.import_from(src24, force=True, journal=False)
+        finally:
+            Path.read_text = _orig_rt24
+        check("源在枚举后消失时 --force 不写空内容且计 failed",
+              st_gone.get("failed", 0) >= 1 and st_gone.get("copied", 0) == 0
+              and (mem20 / "MEMORY.md").read_text(encoding="utf-8") == "# 目标原有内容\n",
+              st_gone)
+
+        # (p) 大写 .MD 不得被跳过（Windows 上 glob 原本不区分大小写）
+        src25 = tmp / "src25"
+        (src25 / "daily").mkdir(parents=True, exist_ok=True)
+        (src25 / "daily" / "DAY.MD").write_text("# upper\n", encoding="utf-8")
+        rels25 = [r for _q, r in am._rel_files(src25)]
+        check("daily 下大写 .MD 也被当作记忆文件", rels25 == ["daily/DAY.MD"], rels25)
     finally:
         am.memory_dir = _orig_md
 

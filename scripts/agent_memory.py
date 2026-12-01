@@ -161,6 +161,16 @@ def _inside_memory(path: Path) -> bool:
 TOMBSTONE_FILE = "tombstones.jsonl"
 
 
+def _read_source(path: Path) -> str:
+    """读**来源**文件：FileNotFoundError **抛出**（与 `_read_strict` 相反）。
+
+    来源在「枚举到」与「读取」之间消失时，若按空串处理，`--force` 会把目标写成
+    0 字节还报 copied（独立复核第 20 轮第三轮用替身复现）。真正的零字节文件仍然
+    读得到空串，语义不受影响。
+    """
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
 def _read_strict(path: Path) -> str:
     """严格读：文件不存在=空串；其它 OSError **抛出**。
 
@@ -916,7 +926,7 @@ def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[
             _miss(f"目录 {daily}", exc)
             daily_entries = []
         for f in daily_entries:
-            if f.suffix != ".md":
+            if f.suffix.lower() != ".md":      # Windows 上 glob 本来不区分大小写，.MD 也是日志
                 continue
             if _probe_file(f):
                 out.append((f, f"daily/{f.name}"))
@@ -999,8 +1009,8 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         try:
             # 严格读：单个文件读失败（占用/权限）只跳过该文件并计入 failed，
             # 绝不当成「空内容」继续写——那会把已归档/已删除的条目静默复活。
-            raw_text = _read_strict(f)
-            target_text = _read_strict(target) if target.exists() else ""
+            raw_text = _read_source(f)
+            target_text = _read_strict(target) if _kind(target) is not None else ""
             # 已归档/已删除的条目不再从源侧拉回（否则下一次同步就把它们撤回）。
             src_text, _dropped = drop_archived(raw_text, rel)
         except OSError as exc:
@@ -1105,8 +1115,8 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     for f, rel in _rel_files(memory_dir(), stats):
         out = dst / rel
         try:
-            src_text = _read_strict(f)
-            out_text = _read_strict(out) if out.exists() else ""
+            src_text = _read_source(f)
+            out_text = _read_strict(out) if _kind(out) is not None else ""
         except OSError as exc:
             # 严格读：读失败绝不能当成空内容继续写（--force 下会把目标抹成 0 字节
             # 还报 copied 成功——第 17 轮实测到）。
@@ -1206,8 +1216,8 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
     try:
         # 严格读：读失败绝不能被当成"空内容"继续写——--force 下会把共享规则抹成 0 字节
         # 还报 OK（第 18 轮复查实测）。
-        text = _read_strict(src)
-        dst_text = _read_strict(dst) if dst.exists() else ""
+        text = _read_source(src)
+        dst_text = _read_strict(dst) if _kind(dst) is not None else ""
     except OSError as exc:
         print(f"[ERROR] 读取失败，未写入共享规则: {exc}")
         return "error"

@@ -79,7 +79,7 @@ auto-skills/
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库
 │   ├── _test_op_journal.py  # 回归：操作日志（隔离写入 / 坏行跳过 / 永不抛异常 / 四类事件登记契约）
 │   ├── _test_skill_usage.py # 回归：内部技能调用统计（落点隔离 / 不存用户原话 / 永不抛异常 / 计数口径 / 跟随日志与库隔离）
-│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，146 项）
+│   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤，148 项）
 │   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁、上传锁只由 --auto 子进程持有且环境 token 不得绕过）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
 │   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
@@ -777,7 +777,7 @@ python scripts/agent_memory.py delete memory <条目id或完整正文>       # �
 - **删除只支持按条目分轨**：`daily/` 与 `AGENTS.md` 不按 `§` 分条，`delete` 直接拒绝（否则「删一条」等于清空整日日志或全局规则）。误删后要恢复：把条目正文写回主轨并从 `tombstones.jsonl` 删掉对应行。
 - **写文件永远不出记忆层**：项目 id 只接受单层安全名，落点必须是 `memory/projects/` 之内（绝对路径、`.`/`..`、盘符、junction 一律拒绝）。
 - **根级文件与项目轨同受落点围栏**：`MEMORY.md` / `USER.md` / `AGENTS.md` / 两轨归档 / `daily/` 全部经 `_root_file()` 校验；记忆根被预置成层外 junction 或符号链接时返回 None 并拒绝写入，而不是把条目写到记忆层外面去（项目轨早就有 `_project_file()`，根级此前没有对应的闸）。
-- **读失败绝不退化成「空写」**：覆盖前留档 `_backup`、归档/删除回写 `_rewrite_entries`、追加入口 `append_entry` 三处一律严格读；读失败就跳过并报错——绝不写空留档、不写空文件头、不把新条目粘到上一条正文上（否则 `--force` 会把旧留档或文件头抹成 0 字节还报 OK）。
+- **读失败绝不退化成「空写」**：覆盖前留档 `_backup`、归档/删除回写 `_rewrite_entries`、追加入口 `append_entry` 三处一律严格读；读失败就跳过并报错——绝不写空留档、不写空文件头、不把新条目粘到上一条正文上（否则 `--force` 会把旧留档或文件头抹成 0 字节还报 OK）。来源侧读取（`_read_source`）对 `FileNotFoundError` **抛出**而不是当空内容——枚举之后源消失时，`--force` 不会把目标写成 0 字节还报 `copied`。
 - **探测不抛栈，且失败必须计数**：`Path.is_file()` / `is_dir()` / `iterdir()` 在目录属性级权限拒绝（EACCES）时是**抛出**而不是返回 False；`_rel_files()` 逐项捕获并把每个漏掉的条目计入 `failed`（只打印告警会让「有文件没同步」也报成功），`import_from` / `export_to` 的根目录探测失败同样计 `failed`；`import-agents` 对**显式指定的来源**探测失败一律报 `error`，绝不悄悄改用默认来源（那会用另一份规则覆盖共享 `AGENTS.md`）。
 
 任意外部 agent 不需要懂 Python 也能用：直接读这些 `.md` 文件即可；要写就调上面的 `append`。
