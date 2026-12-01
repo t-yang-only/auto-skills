@@ -254,6 +254,48 @@ def main():
             finally:
                 se.memory_sync_enabled = orig_enabled2
                 (evo / "memory" / "MEMORY.md").write_text("seed\n", encoding="utf-8")
+
+            print("\n[T11] pop 冲突不能把索引留在 UU 态（数据进 stash、工作区复原）")
+            # 先把 T10 之后可能残留的脏东西落成提交，否则 pull 会被「别的文件未暂存」挡住，
+            # 那样 T11 测的就不是 pop 冲突而是另一件事了。
+            if _git(["status", "--porcelain"], evo).stdout.strip():
+                _git(["add", "-A"], evo)
+                _git(["commit", "-m", "pre-T11 baseline"], evo)
+                _git(["push", "origin", "main"], evo)
+            (other / "memory").mkdir(parents=True, exist_ok=True)
+            (other / "memory" / "MEMORY.md").write_text("from-other\n", encoding="utf-8")
+            _git(["add", "-A"], other)
+            _git(["commit", "-m", "other edits memory"], other)
+            _git(["push", "origin", "main"], other)
+            (evo / "memory" / "MEMORY.md").write_text("from-local\n", encoding="utf-8")
+            orig_enabled3 = se.memory_sync_enabled
+            se.memory_sync_enabled = lambda: False
+            try:
+                rc11 = se._pull_rebase()
+                st11 = _git(["status", "--porcelain"], evo).stdout
+                body = (evo / "memory" / "MEMORY.md").read_text(encoding="utf-8")
+                stash_after = _git(["rev-parse", "--verify", "-q", "refs/stash"],
+                                   evo).stdout.strip()
+                ck("冲突时 pull 仍算成功（不至于堵死推送）", rc11 == 0, rc11)
+                ck("索引里没有未合并条目（UU）", "UU" not in st11, st11.replace("\n", " | "))
+                ck("工作区复原成远端内容且无冲突标记",
+                   "from-other" in body and "<<<<<<<" not in body, body.strip()[:40])
+                ck("本地改动保留在 stash 里（没丢）", bool(stash_after), stash_after[:8])
+
+                print("\n[T12] 没有可 stash 的改动时，不许误弹更早那条 stash")
+                before_n = _git(["stash", "list"], evo).stdout.count("\n")
+                (evo / "memory" / "untracked-probe.md").write_text("probe\n", encoding="utf-8")
+                se._pull_rebase()
+                after_n = _git(["stash", "list"], evo).stdout.count("\n")
+                ck("只有未跟踪文件时不动 stash（条数不变）", before_n == after_n,
+                   f"{before_n} -> {after_n}")
+                ck("未跟踪探针仍在（没被别人 pop 搅乱）",
+                   (evo / "memory" / "untracked-probe.md").is_file(), None)
+                (evo / "memory" / "untracked-probe.md").unlink()
+            finally:
+                se.memory_sync_enabled = orig_enabled3
+                if _git(["rev-parse", "--verify", "-q", "refs/stash"], evo).stdout.strip():
+                    _git(["stash", "drop", "-q"], evo)
     finally:
         se.EVOLUTION_DIR = orig_evo
         if not keep:

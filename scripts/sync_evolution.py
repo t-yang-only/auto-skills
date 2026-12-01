@@ -254,6 +254,12 @@ def _status_porcelain(memory_sync_on: bool, short: bool = False):
     return run_git_cmd(args, EVOLUTION_DIR)
 
 
+def _stash_ref() -> str:
+    """当前栈顶 stash 的 commit id；没有 stash 时返回空串。"""
+    code, out, _ = run_git_cmd(["rev-parse", "--verify", "-q", "refs/stash"], EVOLUTION_DIR)
+    return (out or "").strip() if code == 0 else ""
+
+
 def _pull_rebase() -> int:
     """`git pull --rebase`；关闭记忆同步时先把 memory/ 的脏改动临时收进 stash 再放回。
 
@@ -264,7 +270,14 @@ def _pull_rebase() -> int:
 
     为什么不用 `--autostash`：它结束时会整份工作区写回，恰好落在中间的并发追加会被劈成
     半截 JSON（实测过账本里只剩尾段 ` s"], "n_skills": 2…`）。这里只 stash memory 路径，
-    范围最小；pop 失败也不丢数据（留在 stash 里并告警）。
+    范围最小。
+
+    两个必须守住的边界（独立复查抓出来的）：
+    ① **没有可 stash 的改动时绝不能 pop**——`stash push` 在「只有未跟踪文件」的情形下
+       什么都不建，此时 pop 会把**更早那条** stash 误弹出来。判据是 pop 前后 refs/stash
+       是否真的换了。
+    ② **pop 冲突不能把索引留在 UU 态**——未合并条目会让后续 add/commit 带毒、同步反复失败。
+       失败时保留 stash（数据不丢）、把工作区复原，并明确告知要手动 pop 处理冲突。
     """
     memory_on = memory_sync_enabled()
     if memory_on:
@@ -272,19 +285,31 @@ def _pull_rebase() -> int:
     code, out, _ = run_git_cmd(["status", "--porcelain", "--", "memory"], EVOLUTION_DIR)
     if code != 0 or not (out or "").strip():
         return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
+    before_ref = _stash_ref()
     st_code, _st_out, st_err = run_git_cmd(
         ["stash", "push", "-q", "-m", "autosync-memory-dirty", "--", "memory"], EVOLUTION_DIR)
     if st_code != 0:
         print(f"[WARN] memory/ 脏改动无法暂存，跳过本次 pull: {(st_err or '')[:160]}",
               file=sys.stderr, flush=True)
         return st_code
+    after_ref = _stash_ref()
+    if not after_ref or after_ref == before_ref:
+        # 没有真的新建 stash（例如脏的只是未跟踪文件）：直接 pull，绝不 pop
+        return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
     try:
         return run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
     finally:
         pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
         if pop_code != 0:
-            print("[WARN] memory/ 脏改动回填失败，已留在 stash（autosync-memory-dirty）: "
-                  f"{(pop_err or '')[:160]}", file=sys.stderr, flush=True)
+            # 先清索引冲突态，再复原工作区：改动已完整留在 stash 里，不丢数据
+            run_git_cmd(["reset", "-q"], EVOLUTION_DIR)
+            run_git_cmd(["checkout", "--", "memory"], EVOLUTION_DIR)
+            left = _stash_ref()
+            print("[WARN] memory/ 脏改动与刚拉下来的内容冲突：已存入 stash"
+                  f"（{'仍在' if left else '已丢失？'}）并复原工作区；"
+                  f"请手动 `git stash pop` 处理冲突。详情: {(pop_err or '')[:160]}",
+                  file=sys.stderr, flush=True)
+
 
 
 

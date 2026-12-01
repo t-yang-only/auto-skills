@@ -153,7 +153,11 @@ def main() -> int:
     stats3 = am.import_from(fake_dsh)
     check("源更新后覆盖 1 个", stats3["copied"] == 1, str(stats3))
     check("覆盖后内容为新", "更新后的用户偏好" in (mem / "USER.md").read_text(encoding="utf-8"))
-    check("覆盖前留档存在", bool(list((SCRIPT_DIR.parent / ".evolution" / "archive").glob("memory-import-*"))) or not (SCRIPT_DIR.parent / ".evolution" / "archive").exists())
+    # 留档必须落在**隔离的**记忆层旁边（mem.parent/archive），而不是真实 .evolution/archive：
+    # 判据要盯着新落点本身，用真实目录 glob 等于没验证（那条断言会永远真或永远假）。
+    iso_arch = mem.parent / "archive"
+    check("覆盖前留档落在隔离目录", bool(list(iso_arch.glob("memory-import-*/USER.md"))),
+          str([str(p.relative_to(mem.parent)) for p in iso_arch.glob("*")][:3]))
 
     print("[8] 导出")
     os.environ["AUTO_SKILLS_DSH_MEMORIES"] = str(fake_dsh)
