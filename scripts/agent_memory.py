@@ -971,6 +971,21 @@ def _backup(path: Path, tag: str) -> None:
         print(f"[WARN] 备份失败（继续）: {dest}")
 
 
+def _bad_project_seg(rel: str) -> Optional[str]:
+    """`projects/<seg>/...` 的 seg 不合规时返回 seg，否则 None。
+
+    为什么不合规必须拒绝导入而不是原样落盘：`scope_file("key", <seg>)` 走
+    `resolve_project`，名字不合规时回退到 `derive_id(seg)` —— 对裸名来说那是
+    **cwd 相对的** abspath 的 md5（换目录就换 id）。导入若原样落 `projects/<seg>/`，
+    两边永远对不上：inject / search / archive / delete 全都寻址不到，文件写进去就丢，
+    而 `copied` 还会报成功。实测四类孤儿：`a b` / `中文项目` / 70 字长名 / `.hidden`。
+    """
+    parts = rel.split("/")
+    if len(parts) >= 2 and parts[0] == "projects" and not SAFE_ID_RE.match(parts[1]):
+        return parts[1]
+    return None
+
+
 def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 journal: bool = True) -> Dict[str, int]:
     """把一个 agent 的记忆目录按形状导入私有记忆层。幂等：只覆盖「源更新」的文件。
@@ -1001,6 +1016,14 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     ensure_layout()
     tag = f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(src, stats):
+        bad_seg = _bad_project_seg(rel)
+        if bad_seg is not None:
+            # 不合规的项目名不能落盘：落地目录与 scope_file 的寻址规则不同源，
+            # 写进去就是孤儿（读不回、搜不到、管不了），宁可计入 failed 让人看见。
+            stats["failed"] += 1
+            print(f"[ERROR] 跳过 {rel}（来源项目 id {bad_seg!r} 不合规：只接受 "
+                  f"[A-Za-z0-9_-][A-Za-z0-9_.-]{{0,63}}，导入后无法被 scope_file 寻址）")
+            continue
         target = memory_dir() / rel
         if not _inside_memory(target):
             stats["failed"] += 1

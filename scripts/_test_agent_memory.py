@@ -1245,6 +1245,32 @@ def main() -> int:
               rc_ag == 1 and rc_ar == 1
               and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == before_agents,
               (rc_ag, rc_ar))
+
+        # (r) 来源项目 id 不合规时不得落盘：落地目录与 scope_file 的寻址规则不同源
+        #     （不合规名的派生 id 是 cwd 相对的），原样落盘就是孤儿——读不回、搜不到、
+        #     archive/delete 也寻址不到。此前实测 a b / 中文项目 / 70 字长名 / .hidden
+        #     全部被写成 projects/<原名>/KEY.md 且 copied 报成功。
+        src26 = tmp / "src26"
+        bad_names = ["a b", "中文项目", "a" * 70, ".hidden"]
+        for nm in bad_names + ["ok-id", "a.b"]:
+            (src26 / "projects" / nm).mkdir(parents=True, exist_ok=True)
+            (src26 / "projects" / nm / "KEY.md").write_text(
+                f"# KEY\n\n[deadbeef] 来自 {nm}\n", encoding="utf-8")
+        st_imp = am.import_from(src26, journal=False)
+        landed = (sorted(d.name for d in (mem20 / "projects").iterdir())
+                  if (mem20 / "projects").is_dir() else [])
+        check("不合规的项目 id 不落盘（计 failed），合规的照常导入",
+              st_imp.get("copied", 0) == 2
+              and st_imp.get("failed", 0) >= len(bad_names)
+              and "ok-id" in landed and "a.b" in landed
+              and not any(nm in landed for nm in bad_names),
+              (st_imp, landed))
+        # (s) 反证「落盘即寻址」：合规导入的那份必须能经 scope_file 读回来
+        sp_ok = am.scope_file("key", "ok-id")
+        check("合规导入的项目 KEY 能经 scope_file 读回",
+              sp_ok is not None and sp_ok.is_file()
+              and "来自 ok-id" in sp_ok.read_text(encoding="utf-8"),
+              sp_ok)
     finally:
         am.memory_dir = _orig_md
 
