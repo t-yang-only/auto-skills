@@ -164,26 +164,62 @@ def main():
 
         # --- 19b: --auto 必须自己抢锁；环境 token 不能变成无锁后门 --------------
         recorded19 = []
+        held19 = []          # 每次「上传」发生时：(锁文件是否存在, 锁里 pid 是否本进程)
         orig_sync19 = se.sync_private_evolution
         orig_wait19 = se._acquire_auto_sync_lock_wait
-        se.sync_private_evolution = lambda *a, **k: (recorded19.append(1), True)[1]
+
+        def _stub_sync19(*a, **k):
+            # 上传必须发生在**持锁期间**：把 release 提到 sync 之前，锁等于没用。
+            # 只在调用前后看锁态是抓不住这种改法的（独立复查在副本上实测仍 76/76 全绿）。
+            holder = {}
+            try:
+                raw = lock19.read_text(encoding="utf-8").strip() if lock19.exists() else ""
+                holder = json.loads(raw) if raw else {}
+            except Exception:
+                holder = {}
+            held19.append((lock19.exists(), holder.get("pid") == os.getpid()))
+            recorded19.append(1)
+            return True
+
+        se.sync_private_evolution = _stub_sync19
         holder19 = se._acquire_auto_sync_lock()
         ck("前置：另一路正在持锁", bool(holder19), holder19)
 
+        # 19a 捕获的 argv/env 必须喂给 19b：否则「父进程加一个旁路环境变量」或
+        # 「派生子进程时多带一个 --no-lock 参数，--auto 认它就跳锁」这类改法在测试里
+        # 完全看不到（独立复查在副本上实测 F2/F3 全绿）。
+        child_argv19 = list(spawned19.get("argv") or [])
+        child_env19 = dict(spawned19.get("env") or {})
+        auto_argv19 = (["sync_evolution.py"] + child_argv19[2:]
+                       if len(child_argv19) > 2 else ["sync_evolution.py", "--auto"])
+
         def _run_auto19(token_env=None):
             recorded19.clear()
+            held19.clear()
+            backup_env19 = {k: os.environ.get(k) for k in list(os.environ)
+                            if k.startswith("AUTO_")}
+            for k in list(backup_env19):
+                if k not in child_env19:
+                    os.environ.pop(k, None)
+            for k, v in child_env19.items():
+                if k.startswith("AUTO_"):
+                    os.environ[k] = v
             os.environ.pop("AUTO_SYNC_TOKEN", None)
             if token_env is not None:
                 os.environ["AUTO_SYNC_TOKEN"] = token_env
             argv19 = sys.argv
-            sys.argv = ["sync_evolution.py", "--auto"]
+            sys.argv = list(auto_argv19)
             try:
                 se.main()
             except SystemExit:
                 pass
             finally:
                 sys.argv = argv19
-                os.environ.pop("AUTO_SYNC_TOKEN", None)
+                for k in [k for k in os.environ if k.startswith("AUTO_")]:
+                    os.environ.pop(k, None)
+                for k, v in backup_env19.items():
+                    if v is not None:
+                        os.environ[k] = v
             return len(recorded19)
 
         try:
@@ -193,9 +229,12 @@ def main():
             ck("环境无 token 时撞锁不得上传", _run_auto19() == 0, None)
             ck("环境伪造 AUTO_SYNC_TOKEN 时撞锁也不得上传（无锁后门已封）",
                _run_auto19("bogus-token") == 0, None)
+            ck("撞锁那两轮里根本没有发生上传（桩未被调用）", held19 == [], held19)
             se.release_auto_sync_lock(holder19)
             holder19 = ""
             ck("锁空出来后 --auto 自己抢到锁并上传", _run_auto19() == 1, None)
+            ck("上传那一刻确实持有锁、锁里记的正是本进程 pid",
+               held19 == [(True, True)], held19)
             ck("跑完不残留锁（自己那把已释放）", not lock19.exists(),
                [p.name for p in tmp.iterdir()])
         finally:

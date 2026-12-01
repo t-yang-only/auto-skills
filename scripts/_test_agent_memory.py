@@ -286,6 +286,71 @@ def main() -> int:
     # 于是「再导一次」永远非零；而真正写失败（failed>0）反而返回 0。
     check("export 第二次全跳过仍返回 0（幂等不是失败）", rc_exp == 0, rc_exp)
 
+    # ---- 口径与逃生口补测（独立复查列的覆盖缺口）-----------------------------
+    print("\n[口径补测]")
+    import contextlib
+    import io
+
+    # 1) journal 的 ok 必须跟着 failed 走：全失败还记 ok=True 等于账本自证成功。
+    calls_j = []
+    orig_j = am.journal_record
+    am.journal_record = lambda *a, **k: calls_j.append((a, k))
+    try:
+        os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(m21)
+        am.import_from(src21, force=True, journal=True)
+    finally:
+        am.journal_record = orig_j
+        os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+    check("写失败时 journal 记 ok=False 且带 failed",
+          bool(calls_j) and calls_j[0][1].get("ok") is False
+          and calls_j[0][1].get("failed") == 1, calls_j[:1])
+
+    # 2) --dry-run 报「将写入 N」：早先 dry 模式不计数，汇总恒为「写入 0」。
+    src_dry = tmp / "dsh-dry"
+    src_dry.mkdir(parents=True, exist_ok=True)
+    (src_dry / "USER.md").write_text("dry-run 专用内容\n", encoding="utf-8")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        st_dry = am.import_from(src_dry, dry=True, journal=False)
+    out_dry = buf.getvalue()
+    check("dry-run 单独计数并说明「将写入」",
+          st_dry.get("planned", 0) >= 1 and "将写入" in out_dry
+          and st_dry.get("copied") == 0, (st_dry, out_dry[-70:]))
+
+    # 3) import-agents 的 --force 是逃生口：不带 force 时被空来源守卫拦住。
+    agents_src = tmp / "agents-empty.md"
+    agents_src.write_text("", encoding="utf-8")
+    target_agents = mem / "AGENTS.md"
+    before_agents = target_agents.read_text(encoding="utf-8")
+    os.environ["AUTO_SKILLS_DSH_AGENTS"] = str(agents_src)
+    try:
+        r_guard = am.import_agents_md()
+        check("AGENTS.md 空来源被守卫拦住、内容保留",
+              r_guard == "skipped"
+              and target_agents.read_text(encoding="utf-8") == before_agents,
+              (r_guard, target_agents.read_text(encoding="utf-8")[:20]))
+        r_force = am.import_agents_md(force=True)
+        check("import-agents 的 --force 是逃生口（确实清空了那份）",
+              r_force == "copied" and target_agents.read_text(encoding="utf-8") == "",
+              (r_force, target_agents.read_text(encoding="utf-8")[:20]))
+    finally:
+        os.environ.pop("AUTO_SKILLS_DSH_AGENTS", None)
+        target_agents.write_text(before_agents, encoding="utf-8")
+
+    # 4) export 的空来源守卫：私有层那份为空，不得抹掉目标侧内容。
+    dst_guard = tmp / "export-guard"
+    dst_guard.mkdir(parents=True, exist_ok=True)
+    (dst_guard / "MEMORY.md").write_text("目标侧重要内容\n", encoding="utf-8")
+    empty_mem = tmp / "mem-empty"
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(empty_mem)
+    am.ensure_layout()
+    (empty_mem / "MEMORY.md").write_text("", encoding="utf-8")
+    st_guard = am.export_to(dst_guard, force=False)
+    check("export 空来源被跳过、目标内容未变",
+          (dst_guard / "MEMORY.md").read_text(encoding="utf-8") == "目标侧重要内容\n"
+          and st_guard.get("skipped", 0) >= 1, st_guard)
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(mem)
+
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]
     print()
