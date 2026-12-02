@@ -221,7 +221,7 @@ def main() -> int:
     check("AGENTS.md 取 DSH 那份",
           "DSH 全局规则" in (mem / "AGENTS.md").read_text(encoding="utf-8"),
           (mem / "AGENTS.md").read_text(encoding="utf-8")[:40])
-    check("规则也算进快照结果", pulled["agents_md"] in ("copied", "skipped"), str(pulled))
+    check("规则也算进快照结果", pulled["agents_md"] == "copied", str(pulled))
 
     # 内容不变、只把 mtime 调新：必须仍然跳过（DSH 每轮重写当天日志，这是常态）。
     # 探针用 USER.md：它两侧此刻内容一致（上面刚由 import 写入）。
@@ -400,8 +400,9 @@ def main() -> int:
     check("main 分支注入不含 dev 条目（共 1 条）", len(data5m["sections"][2]["entries"]) == 1,
           len(data5m["sections"][2]["entries"]))
     data5s = am.inject_build(str(proj_dir), "dev", 10)
-    check("预算很小 -> 标记 truncated 且不超预算太多",
-          data5s["truncated"] is True and data5s["used"] <= 10 + 200, (data5s["truncated"], data5s["used"]))
+    check("预算 10 字符连一条都放不下 -> truncated 且 used==0",
+          data5s["truncated"] is True and data5s["used"] == 0,
+          (data5s["truncated"], data5s["used"]))
 
     # 归档：按完整正文精确匹配；包含关系不得误删；归档轨带说明头
     am.append_entry(mem5, "短条目 B")
@@ -491,9 +492,18 @@ def main() -> int:
     _proj_root5 = (mem / "projects").resolve()
     _sf_dot = am.scope_file("project", "..")
     _sf_dot2 = am.scope_file("key", ".")
+    def _inside_projects5(p):
+        if p is None:
+            return True
+        try:
+            rp = Path(p).resolve()
+        except OSError:
+            return False
+        # `is_relative_to` 而不是 startswith：`projects-evil/...` 能骗过前缀判断
+        return rp != _proj_root5 and rp.is_relative_to(_proj_root5)
+
     check("`--project ..` 的落点不出 projects/（或直接拒绝）",
-          (_sf_dot is None or str(Path(_sf_dot).resolve()).startswith(str(_proj_root5)))
-          and (_sf_dot2 is None or str(Path(_sf_dot2).resolve()).startswith(str(_proj_root5))),
+          _inside_projects5(_sf_dot) and _inside_projects5(_sf_dot2),
           (str(_sf_dot), str(_sf_dot2)))
     check("resolve_project('..') 不把 '..' 当 id", am.resolve_project("..")[0] != "..", am.resolve_project("..")[0])
     _global_before5 = (mem / "MEMORY.md").read_text(encoding="utf-8")
@@ -662,10 +672,15 @@ def main() -> int:
     check("delete agents 命中真实行仍被拒绝",
           am.delete_entry("agents", "规则行X").get("ok") is False
           and agents3.read_text(encoding="utf-8") == "规则行X\n", None)
+    # 归档轨此刻未必有内容（上面几条用例会把条目搬走）：先确保有一条真条目，
+    # 否则原来的 `if arc_entries3:` 会让这条判据静默跳过（AGY 第 23 轮复核指出）。
+    if not am.read_entries("archive-memory"):
+        am.append_entry(mem / "MEMORY-archive.md", "归档删除探针X")
     arc_entries3 = am.read_entries("archive-memory")
-    if arc_entries3:
-        check("delete archive-memory 命中真实条目仍被拒绝",
-              am.delete_entry("archive-memory", am.entry_id(arc_entries3[0])).get("ok") is False, None)
+    check("delete archive-memory 命中真实条目仍被拒绝",
+          bool(arc_entries3)
+          and am.delete_entry("archive-memory", am.entry_id(arc_entries3[0])).get("ok") is False,
+          arc_entries3[:1])
 
     # ⑱ 混合来源：有效条目 + 已归档 + 已删除，只保留有效条目（MEMORY 与项目 KEY 各一）
     am.append_entry(mem5, "有效条目X")
@@ -1138,7 +1153,7 @@ def main() -> int:
 
         src22 = tmp / "src22"
         (src22 / "projects").mkdir(parents=True, exist_ok=True)
-        (src22 / "MEMORY.md").write_text("# MEM\n", encoding="utf-8")
+        (src22 / "MEMORY.md").write_text("# MEM\n\n一条正文\n", encoding="utf-8")
         _orig_it2 = Path.iterdir
 
         def _boom_it2(self):
@@ -1713,6 +1728,131 @@ def main() -> int:
               sp_ok)
     finally:
         am.memory_dir = _orig_md
+
+    # (t) AGY 第 23 轮独立复核提出的 6 类反例：这些形状此前 178/178 全绿却一条都不红。
+    _base_c = tmp / "ab24"
+    _base_c.mkdir()
+    _mem_c = _base_c / "memory"
+    _out_c = _base_c / "out"
+    _out_c.mkdir()
+    _md_orig_c = am.memory_dir
+    am.memory_dir = lambda: _mem_c
+
+    def _cap(fn):
+        _o, _e = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(_o), contextlib.redirect_stderr(_e):
+            _rc = fn()
+        return _rc, _o.getvalue(), _e.getvalue()
+
+    try:
+        am.ensure_layout()
+        am.append_entry(_mem_c / "MEMORY.md", "私有层真条目")
+
+        # (t1) 私层文件被换成同目录 symlink：export 不得把层外/跨轨内容当记忆导出去
+        _cfg_c = _mem_c / "config.yaml"
+        _cfg_txt = _cfg_c.read_text(encoding="utf-8")
+        _lnk_t1 = _mem_c / "MEMORY.md"
+        _lnk_t1.unlink()
+        os.symlink(_cfg_c, _lnk_t1)
+        (_out_c / "MEMORY.md").write_text("TARGET_ORIGINAL\n", encoding="utf-8")
+        _st_t1 = am.export_to(_out_c, dry=False)
+        _out_txt = (_out_c / "MEMORY.md").read_text(encoding="utf-8")
+        check("export 不跟着 symlink 把 config.yaml 当记忆导出",
+              _st_t1.get("failed", 0) >= 1 and _out_txt == "TARGET_ORIGINAL\n"
+              and _cfg_txt.strip() not in _out_txt, (_st_t1, _out_txt[:40]))
+        _lnk_t1.unlink()
+        am.append_entry(_mem_c / "MEMORY.md", "私有层真条目2")
+
+        # (t2) 非 UTF-8：read 必须非零退出 + 错误走 stderr（此前打印「[=] 空」且 rc=0）
+        (_mem_c / "USER.md").write_bytes(b"\xff\xfe\x00broken")
+        _rc_t2, _so_t2, _se_t2 = _cap(lambda: am.main(["read", "user"]))
+        check("read 遇非 UTF-8 时非零退出且错误走 stderr",
+              _rc_t2 != 0 and _se_t2.strip() != "" and "[=] 空" not in _so_t2,
+              (_rc_t2, _so_t2[:30], _se_t2[:60]))
+
+        # (t3) Windows 保留名 / 尾随点：字符白名单放得过，落盘却读不回来
+        check("safe_segment 拒绝 con/NUL/foo.、放行 ok-id",
+              (not am.safe_segment("con")) and (not am.safe_segment("NUL"))
+              and (not am.safe_segment("foo.")) and am.safe_segment("ok-id"), None)
+        _rc_t3a, _so_t3a, _se_t3a = _cap(
+            lambda: am.main(["bind", str(_base_c), "--id", "foo."]))
+        _sf_t3 = am.scope_file("key", "foo.")
+        check("bind 拒绝尾随点 id，且 `--project foo.` 的落点不是 projects/foo/",
+              _rc_t3a != 0 and _se_t3a.strip() != ""
+              and not (_mem_c / "projects" / "foo").exists()
+              and (_sf_t3 is None or Path(_sf_t3).parent.name != "foo"),
+              (_rc_t3a, str(_sf_t3)))
+        _src_t3 = _base_c / "src_con"
+        (_src_t3 / "projects" / "con").mkdir(parents=True, exist_ok=True)
+        (_src_t3 / "projects" / "con" / "KEY.md").write_text(
+            "# KEY\n\n[t3con001] x\n", encoding="utf-8")
+        _st_t3c = am.import_from(_src_t3, journal=False)
+        check("import 拒绝 projects/con（Windows 设备名）",
+              _st_t3c.get("failed", 0) >= 1
+              and not (_mem_c / "projects" / "con").exists(), _st_t3c)
+
+        # (t4) index.json 损坏：写操作必须非零退出，且不得按派生 id 另建项目目录
+        _rc_t4b, _so_t4b, _se_t4b = _cap(
+            lambda: am.main(["bind", str(_base_c), "--id", "boundid"]))
+        check("前置：bind 一个真项目成功", _rc_t4b == 0, (_rc_t4b, _se_t4b[:60]))
+        _before_t4 = sorted(p.name for p in (_mem_c / "projects").iterdir())
+        (_mem_c / "projects" / "index.json").write_text("{corrupt", encoding="utf-8")
+        _rc_t4, _so_t4, _se_t4 = _cap(
+            lambda: am.main(["append", "key", "--project", "boundid", "--text", "x"]))
+        _after_t4 = sorted(p.name for p in (_mem_c / "projects").iterdir())
+        check("index.json 损坏时 append 非零退出、不派生新项目目录",
+              _rc_t4 != 0 and _se_t4.strip() != "" and _after_t4 == _before_t4,
+              (_rc_t4, _before_t4, _after_t4))
+        (_mem_c / "projects" / "index.json").write_text(
+            json.dumps({"projects": {"boundid": {"path": str(_base_c)}},
+                        "ids": {"boundid": "boundid"}},
+                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # (t5) 只有表头的源文件 = 空来源：不得覆盖有内容的私有层，--force 才是逃生口
+        _mem_txt = (_mem_c / "MEMORY.md").read_text(encoding="utf-8")
+        _src_t5 = _base_c / "src_headonly"
+        _src_t5.mkdir()
+        (_src_t5 / "MEMORY.md").write_text("# MEMORY\n", encoding="utf-8")
+        _st_t5 = am.import_from(_src_t5, journal=False)
+        check("只有表头的源文件算空来源（不覆盖有内容的私有层）",
+              _st_t5.get("copied", 0) == 0
+              and (_mem_c / "MEMORY.md").read_text(encoding="utf-8") == _mem_txt, _st_t5)
+        _st_t5f = am.import_from(_src_t5, journal=False, force=True)
+        check("--force 是清空私有层的唯一逃生口",
+              _st_t5f.get("copied", 0) == 1
+              and (_mem_c / "MEMORY.md").read_text(encoding="utf-8").strip() == "# MEMORY",
+              _st_t5f)
+
+        # (t6) 两侧都只有表头时归档合并必须幂等（此前每轮多写一个换行、永不报跳过）
+        (_mem_c / "MEMORY-archive.md").write_text(am.ARCHIVE_HEADER, encoding="utf-8")
+        _src_t6 = _base_c / "src_arc"
+        _src_t6.mkdir()
+        (_src_t6 / "MEMORY-archive.md").write_text(am.ARCHIVE_HEADER, encoding="utf-8")
+        _st_t6a = am.import_from(_src_t6, journal=False)
+        _bytes_t6 = (_mem_c / "MEMORY-archive.md").read_bytes()
+        _st_t6b = am.import_from(_src_t6, journal=False)
+        check("空表头归档合并幂等（不每轮多写换行）",
+              _st_t6b.get("copied", 0) == 0 and _st_t6b.get("skipped", 0) >= 1
+              and (_mem_c / "MEMORY-archive.md").read_bytes() == _bytes_t6,
+              (_st_t6a, _st_t6b))
+        # 直接盯合并结果本身：两侧都只有表头时，输出必须与原文**逐字节**相同。
+        # 只看 import 的 copied/skipped 抓不住这条——空来源守卫会替它兜住，
+        # 于是「多写一个换行」这个缺陷在文件层看不见（变异 M6 实测 DULL）。
+        _merged_t6 = am._merge_archive(am.ARCHIVE_HEADER, am.ARCHIVE_HEADER)
+        check("空表头合并结果与原文逐字节相同",
+              _merged_t6 == am.ARCHIVE_HEADER, repr(_merged_t6[-24:]))
+
+        # (t7) 两侧都是 0 字节：export 不得每轮都报一次「写入」
+        (_mem_c / "USER.md").write_bytes(b"")
+        _out7 = _base_c / "out7"
+        _out7.mkdir()
+        _st_t7a = am.export_to(_out7, dry=False)
+        _st_t7b = am.export_to(_out7, dry=False)
+        check("第二次 export 全部跳过（0 字节文件不重复写）",
+              _st_t7b.get("copied", 0) == 0 and _st_t7b.get("skipped", 0) >= 1,
+              (_st_t7a, _st_t7b))
+    finally:
+        am.memory_dir = _md_orig_c
 
     shutil.rmtree(tmp, ignore_errors=True)
     failed = [r for r in RESULTS if not r[1]]

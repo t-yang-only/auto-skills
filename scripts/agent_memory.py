@@ -149,6 +149,29 @@ def dsh_agents() -> Path:
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}\Z")
 
+# Windows 设备名与尾随点是「字符白名单」看不见的两种非法段名（AGY 第 23 轮复核实测）：
+# · `projects/con/KEY.md` 被 NTFS 当成设备，写进去是 Errno 2（读回来恒空）；
+# · `bind --id foo.` 成功，但 `projects/foo./KEY.md` 落盘时点被静默截掉，
+#   于是 `append --project foo.` 写进了 `projects/foo/`，而 `read --project foo.`
+#   又按字面找 `projects/foo./` —— 写进去就再也读不出来。
+_WIN_RESERVED = ({"con", "prn", "aux", "nul"}
+                 | {f"com{i}" for i in range(1, 10)}
+                 | {f"lpt{i}" for i in range(1, 10)})
+
+
+def safe_segment(seg: str) -> bool:
+    """单层目录名能否安全落盘：字符白名单 + 非 Windows 保留名 + 不以点结尾。
+
+    `CON.txt` 同样是设备（保留名只看首个点之前的部分），所以按 `split(".")[0]` 判。
+    """
+    if not seg or not SAFE_ID_RE.match(seg):
+        return False
+    if seg.endswith("."):
+        return False
+    if seg.split(".")[0].strip().lower() in _WIN_RESERVED:
+        return False
+    return True
+
 
 def _inside_memory(path: Path) -> bool:
     """落点必须在记忆层内（预置 junction / 符号链接越界一律拒绝）。"""
@@ -174,7 +197,7 @@ def _expected_parent(root_res: Path, rel: str) -> Optional[Path]:
         return root_res / "daily"
     if len(parts) == 2 and parts[0] == "projects" and parts[1] == "index.json":
         return root_res / "projects"
-    if len(parts) == 3 and parts[0] == "projects" and SAFE_ID_RE.match(parts[1]):
+    if len(parts) == 3 and parts[0] == "projects" and safe_segment(parts[1]):
         return root_res / "projects" / parts[1]
     return None
 
@@ -224,6 +247,21 @@ def _landing(rel: str) -> Optional[Path]:
         print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
         return None
     return path
+
+
+def _layer_read(rel: str) -> str:
+    """读记忆层内的相对文件，**必经 `_landing`**；越界/被链接改道一律抛 OSError。
+
+    为什么「读」也要过围栏：`memory/MEMORY.md -> config.yaml`、`memory/projects/p1`
+    被预置成层外 junction 时，export / search / list / load_index / drop_archived /
+    _tomb_load 都会把层外内容当成记忆读出来，再由 export 原样写出去
+    （AGY 第 23 轮复核实测：copied=5，`config.yaml` 与层外 `OUT/KEY.md` 真的被写出）。
+    读失败绝不返回空串——空串在上层等于「零字节文件」，会顺手把目标侧内容覆盖掉。
+    """
+    path = _landing(rel)
+    if path is None:
+        raise OSError(f"落点不在记忆层内，拒绝读取: {rel}")
+    return _read_strict(path)
 TOMBSTONE_FILE = "tombstones.jsonl"
 
 
@@ -262,7 +300,7 @@ def _project_file(pid: str, name: str) -> Optional[Path]:
     `pid` 必须是单层安全名：`..`/`.`/绝对路径/带分隔符/带盘符一律拒绝——
     `memory_dir()/"projects"/".."` 会退化成记忆根，`key` 就会写进全局 `MEMORY.md`。
     """
-    if not pid or not SAFE_ID_RE.match(pid):
+    if not safe_segment(pid):
         return None
     # 换 `_landing`：它比「解析后仍在层内」强——`projects/` 或 `projects/<id>` 被预置成
     # 层外/跨轨链接时，旧的相对判断两边同向解析、恒为真（第 20 轮实测可写到层外）。
@@ -292,7 +330,7 @@ def _write(path: Path, text: str) -> bool:
         os.replace(tmp, path)
         return True
     except OSError as exc:
-        print(f"[ERROR] 写入失败 {path}: {exc}")
+        print(f"[ERROR] 写入失败 {path}: {exc}", file=sys.stderr)
         return False
 
 
@@ -303,7 +341,7 @@ def _append_text(path: Path, text: str) -> bool:
             fh.write(text)
         return True
     except OSError as exc:
-        print(f"[ERROR] 追加失败 {path}: {exc}")
+        print(f"[ERROR] 追加失败 {path}: {exc}", file=sys.stderr)
         return False
 
 
@@ -312,7 +350,14 @@ def read_config() -> Dict[str, str]:
     避免为此引入新依赖；解析不了的复杂结构一律忽略而不是猜。"""
     out: Dict[str, str] = {}
     section = ""
-    for raw in _read(memory_dir() / "config.yaml").splitlines():
+    try:
+        config_text = _layer_read("config.yaml")
+    except OSError as exc:
+        # 配置读不到就按「没有配置」走（不能因此让 where/status 抛栈），但必须留痕：
+        # 静默当空配置会把 sync.enabled 判成关闭，等于悄悄改变同步行为。
+        print(f"[ERROR] 配置读取失败，按无配置继续: {exc}", file=sys.stderr)
+        config_text = ""
+    for raw in config_text.splitlines():
         line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
         if not line.strip():
             continue
@@ -389,7 +434,9 @@ def ensure_layout() -> List[str]:
     root = memory_dir()
     created: List[str] = []
     for sub in ("daily", "projects"):
-        d = root / sub
+        d = _landing(sub)
+        if d is None:          # 预置成层外链接：不建，交给 init 报「不完整」
+            continue
         if not d.exists():
             try:
                 d.mkdir(parents=True, exist_ok=True)
@@ -398,19 +445,19 @@ def ensure_layout() -> List[str]:
                 print(f"[ERROR] 目录创建失败 {sub}/: {exc}", file=sys.stderr)
                 continue
             created.append(f"{sub}/")
-    if not (root / "config.yaml").exists():
-        if _write(root / "config.yaml", DEFAULT_CONFIG):
-            created.append("config.yaml")
-    for name in ("MEMORY.md", "USER.md"):
-        if not (root / name).exists():
-            if _write(root / name, ""):
-                created.append(name)
-    for name in ("MEMORY-archive.md", "USER-archive.md"):
-        if not (root / name).exists():
-            if _write(root / name, ARCHIVE_HEADER):
-                created.append(name)
-    gi = root / ".gitignore"
-    if not gi.exists():
+    for name, body in (("config.yaml", DEFAULT_CONFIG),
+                       ("MEMORY.md", ""), ("USER.md", ""),
+                       ("MEMORY-archive.md", ARCHIVE_HEADER),
+                       ("USER-archive.md", ARCHIVE_HEADER)):
+        # 骨架文件一律经 `_landing`：被换成层外链接时不能「照写」（否则写到层外），
+        # 也不能因为 `exists()` 跟着链接返回真就报「就绪」（AGY 第 23 轮复核实测）。
+        p = _landing(name)
+        if p is None or p.exists():
+            continue
+        if _write(p, body):
+            created.append(name)
+    gi = _landing(".gitignore")
+    if gi is not None and not gi.exists():
         if _write(
             gi,
             "# 记忆层只收「记忆形状」的文件；其它落到这里的运行期产物不进版本库\n"
@@ -442,7 +489,7 @@ def append_entry(path: Path, text: str, branch: str = "") -> bool:
     except OSError as exc:
         # 读失败不能当成「空文件」继续写：分不清上一条有没有收尾，硬追加会把新条目
         # 粘到上一条正文尾部（两条合成一条，旧条目再也没法按 id 精确匹配）。
-        print(f"[ERROR] 读取失败，未追加 {path}: {exc}")
+        print(f"[ERROR] 读取失败，未追加 {path}: {exc}", file=sys.stderr)
         return False
     chunk = ""
     if existing.strip() and not re.search(rf"(^|\n)\s*{re.escape(SEP)}\s*$", existing):
@@ -587,6 +634,17 @@ def read_entries(scope: str, project: Optional[str] = None) -> List[str]:
 
 ARCHIVE_REL_RE = re.compile(r"^projects/([^/]+)/(MEMORY|KEY)\.md$")
 
+# 「按 § 条目管理」的轨：只有这类文件能用「有没有条目」判空来源。
+ENTRY_TRACK_RE = re.compile(
+    r"^(?:MEMORY|USER)(?:-archive)?\.md\Z"
+    r"|^projects/[^/]+/(?:MEMORY|KEY)(?:-archive)?\.md\Z"
+)
+
+
+def _entry_managed(rel: str) -> bool:
+    """该相对路径是否「按 § 条目管理」（而不是整份自由文本）。"""
+    return bool(ENTRY_TRACK_RE.match(str(rel or "").replace("\\", "/")))
+
 
 def _archive_rel(rel: str) -> Optional[str]:
     """主轨相对路径 -> 归档轨相对路径；不是条目式主轨返回 None。"""
@@ -620,8 +678,14 @@ def _merge_archive(base_text: str, add_text: str) -> str:
                 continue
             seen_text.add(entry)
         out.append(entry)
+    if not out:
+        # 两侧都没有条目：**原样返回 base**，一个字都不动。
+        # 此前返回 `header`，而 `_entry_header` 补的是 `"\n\n"`、ARCHIVE_HEADER 只有单个
+        # `"\n"` ——「只有表头」的空归档每轮都被多写一个换行，于是 import/export 永远
+        # 判不出「没变化」，不报幂等跳过而是反复重写（AGY 第 23 轮复核实测）。
+        return base_text
     body = "\n\n§\n\n".join(out).strip()
-    return (header + body + "\n") if out else header
+    return header + body + "\n"
 
 
 def drop_archived(text: str, rel: str) -> Tuple[str, int]:
@@ -638,7 +702,7 @@ def drop_archived(text: str, rel: str) -> Tuple[str, int]:
     arc = memory_dir() / arc_rel
     # 不要前置 `.exists()`：悬空 symlink 与 3.14+ 的 OSError 都返回 False，会绕过
     # `_read_strict` 把归档轨当空 → 已归档条目静默复活（第 21 轮实测）。
-    archived = split_entries(_read_strict(arc))
+    archived = split_entries(_layer_read(arc_rel))
     tomb = _tomb_load().get(rel, {})
     tomb_ids = set(tomb.get("ids", set()))
     tomb_texts = set(tomb.get("texts", set()))
@@ -661,17 +725,20 @@ def drop_archived(text: str, rel: str) -> Tuple[str, int]:
 def _tomb_load() -> Dict[str, Dict[str, set]]:
     """读删除墓碑：rel -> {"ids": set, "texts": set}。行坏掉就地跳过，绝不猜。"""
     out: Dict[str, Dict[str, set]] = {}
-    path = memory_dir() / TOMBSTONE_FILE
     # 读失败必须向上抛：把墓碑读成空 = 已删除的条目会被重新拉回主轨。
     # 调用方（import_from）按文件兜底，个别文件读失败只跳过该文件。
-    lines = _read_strict(path).splitlines()
+    # 走 `_layer_read` 而不是直接拼路径：墓碑被换成层外链接时不能跟着去读。
+    lines = _layer_read(TOMBSTONE_FILE).splitlines()
     for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
             rec = json.loads(line)
-        except Exception:
+        except Exception as exc:
+            # 坏行不能悄悄跳过：丢一条墓碑，等于那条被删的记忆下次快照又活过来。
+            print(f"[WARN] 墓碑行无法解析，已跳过（该条可能复活）: {line[:80]!r}: {exc}",
+                  file=sys.stderr)
             continue
         if not isinstance(rec, dict):      # 合法 JSON 但不是对象（123 / null / [] / "x"）
             continue
@@ -701,7 +768,7 @@ def _tomb_add(rel: str, entry: str) -> bool:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return True
     except OSError as exc:
-        print(f"[WARN] 删除墓碑写入失败（该条下次快照可能被拉回）: {exc}")
+        print(f"[WARN] 删除墓碑写入失败（该条下次快照可能被拉回）: {exc}", file=sys.stderr)
         return False
 
 
@@ -719,7 +786,7 @@ def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -
     except OSError as exc:
         # 读失败不能退化成「空文件头」：那会把文件头（如 `# MEMORY`）写没，
         # 且调用方拿到的仍是 True——归档/删除都走这里。
-        print(f"[ERROR] 读取失败，未重写 {path}: {exc}")
+        print(f"[ERROR] 读取失败，未重写 {path}: {exc}", file=sys.stderr)
         return False
     header = _entry_header(existing) if existing.strip() else ""
     if not header:
@@ -843,7 +910,13 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
     daily 与 project 两轨**不注入**——它们是流水与工作日志，按需读取即可，塞进上下文
     只会稀释真正要遵守的约定。预算按字符计，从最新条目往回取，超了就截断并报出。
     """
-    pid, how = resolve_project(project)
+    try:
+        pid, how = resolve_project(project)
+        pid_err = ""
+    except OSError as exc:
+        # 项目解析失败（索引损坏 / 落点被拒）也要产出合法 JSON：`--json` 的消费方应当
+        # 拿到 errors，而不是一句 traceback（AGY 第 23 轮复核口径：errors 非空即非零退出）。
+        pid, how, pid_err = "", "未解析", str(exc)
     if branch is None:
         # 只有「没传」才自动探测；显式传 "" 表示「按未知分支处理」（只给无标记条目）。
         probe = None
@@ -854,7 +927,7 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
             probe = None
         if probe is None:
             # 传的是已绑定的项目 id：用它的绑定路径探分支，否则会错用当前 cwd 仓库的分支。
-            meta = (load_index().get("projects", {}) or {}).get(pid, {})
+            meta = (load_index(strict=True).get("projects", {}) or {}).get(pid, {})
             if isinstance(meta, dict) and meta.get("path"):
                 probe = Path(str(meta["path"]))
         br = _current_branch(probe or Path.cwd())
@@ -863,11 +936,20 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
     used = 0
     truncated = False
     errors: List[str] = []
+    if pid_err:
+        errors.append(f"project: {pid_err}")
     sections: List[Dict[str, object]] = []
     for scope, title in INJECT_PLAN:
-        path = scope_file(scope, project)
+        path = None
+        path_err = ""
+        try:
+            path = scope_file(scope, project)
+        except OSError as exc:
+            path_err = str(exc)
         all_entries: List[str] = []
-        if path is None and scope in ("user", "memory", "key"):
+        if path_err:
+            errors.append(f"{scope}: {path_err}")
+        elif path is None and scope in ("user", "memory", "key"):
             errors.append(f"{scope}: 落点被拒（预置链接/跨轨，或项目未解析）")
         if path is not None:
             try:
@@ -924,7 +1006,7 @@ def load_index(strict: bool = False) -> Dict[str, Dict[str, str]]:
     （第 20 轮实测：PermissionError 后 bind 返回 0、index.json 里一条不剩）。
     """
     try:
-        raw = _read_strict(index_path())
+        raw = _layer_read("projects/index.json")
     except OSError:
         if strict:
             raise
@@ -969,9 +1051,15 @@ def derive_id(path_like: str) -> str:
 
 
 def resolve_project(project: Optional[str]) -> Tuple[str, str]:
-    """返回 (id, 说明)。project 可以是目录名 id、路径，或 None=当前工作目录。"""
+    """返回 (id, 说明)。project 可以是目录名 id、路径，或 None=当前工作目录。
+
+    索引读不出来时**抛 OSError**，不再退化成空索引：空索引会让未绑定的路径一路走到
+    `derive_id`，把记忆写进 `projects/<hash>/` —— 一个与既有绑定毫无关系的目录，而 CLI
+    还返回 0（AGY 第 23 轮复核实测：index.json 写坏后 `append key --project myboundid`
+    返回 0 并写进 `projects/f7daf3ca31f2/`）。
+    """
     proj = (project or "").strip()
-    whole = load_index()
+    whole = load_index(strict=True)
     data = whole.get("projects", {}) or {}
     # `bind --id` 把映射写在 index.json 的**顶层** ids 里，而项目路径映射在
     # projects.<pid> 下；两边都要读，否则绑定过的 id 传过来会被当成「未绑定」派生出新 id。
@@ -995,9 +1083,17 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
     # `.../projects/C:\x\y` 变成 `C:\x\y` 本身，`is_dir()` 为真 → 把整条绝对路径
     # 当成项目 id 返回，随后 scope_file 就把 KEY.md 写进了**项目目录**（逃出记忆层）。
     # 端到端实测踩到：`append key --project <未绑定的绝对路径>` 真的写到了项目里。
-    if proj and SAFE_ID_RE.match(proj) and (memory_dir() / "projects" / proj).is_dir():
+    if proj and safe_segment(proj) and (memory_dir() / "projects" / proj).is_dir():
         return proj, "按已存在目录"
-    return derive_id(raw), f"派生自 {raw}"
+    pid = derive_id(raw)
+    if proj:
+        # `--project` 兼作路径参数（这是文档口径，保留），但派生必须**可观测**：
+        # 否则 `--project 中文项目` / `a/b` / `..` 会静默落到一个派生目录，用户以为
+        # 写进了「那个项目」（AGY 第 23 轮复核把这四条列为待定，此处定为「保留路径
+        # 语义 + 必打一行 stderr 提示」）。
+        print(f"[WARN] --project {proj!r} 不是已绑定 id，也不是已登记项目；"
+              f"按路径派生 id={pid}（写 projects/{pid}/）", file=sys.stderr)
+    return pid, f"派生自 {raw}"
 
 
 def _root_file(name: str) -> Optional[Path]:
@@ -1140,7 +1236,7 @@ def _backup(path: Path, tag: str) -> None:
         print(f"[WARN] 备份跳过（源非 UTF-8，旧留档保留） {path}: {exc}", file=sys.stderr)
         return
     except OSError as exc:
-        print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}")
+        print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}", file=sys.stderr)
         return
     try:
         rel = path.resolve().relative_to(memory_dir().resolve())
@@ -1148,7 +1244,7 @@ def _backup(path: Path, tag: str) -> None:
         rel = Path(path.name)
     dest = memory_dir().parent / "archive" / tag / rel
     if not _write(dest, text):
-        print(f"[WARN] 备份失败（继续）: {dest}")
+        print(f"[WARN] 备份失败（继续）: {dest}", file=sys.stderr)
 
 
 def _bad_project_seg(rel: str) -> Optional[str]:
@@ -1161,7 +1257,9 @@ def _bad_project_seg(rel: str) -> Optional[str]:
     而 `copied` 还会报成功。实测四类孤儿：`a b` / `中文项目` / 70 字长名 / `.hidden`。
     """
     parts = rel.split("/")
-    if len(parts) >= 2 and parts[0] == "projects" and not SAFE_ID_RE.match(parts[1]):
+    # 用 `safe_segment` 而不是 `SAFE_ID_RE`：`con` / `NUL` / `foo.` 都过得了字符白名单，
+    # 但落盘后读不回来（AGY 第 23 轮复核实测：import 含 `projects/con/KEY.md` 返回 copied=1）。
+    if len(parts) >= 2 and parts[0] == "projects" and not safe_segment(parts[1]):
         return parts[1]
     return None
 
@@ -1186,11 +1284,11 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     except OSError as exc:
         # 来源根目录探测失败（权限/占用）必须计 failed：抛栈会中断整条快照，
         # 当成 0 文件成功则会静默漏同步（独立复核第 20 轮指出）。
-        print(f"[ERROR] 来源目录无法探测: {src}: {exc}")
+        print(f"[ERROR] 来源目录无法探测: {src}: {exc}", file=sys.stderr)
         return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0,
                 "archived_dropped": 0}
     if src_kind != "dir":
-        print(f"[ERROR] 来源目录不存在: {src}")
+        print(f"[ERROR] 来源目录不存在: {src}", file=sys.stderr)
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0,
                 "archived_dropped": 0}
     if not dry:
@@ -1213,7 +1311,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         target = _landing(rel)
         if target is None:
             stats["failed"] += 1
-            print(f"[ERROR] 跳过 {rel}（落点不在该轨目录内，可能是预置的 junction/链接或跨轨）")
+            print(f"[ERROR] 跳过 {rel}（落点不在该轨目录内，可能是预置的 junction/链接或跨轨）", file=sys.stderr)
             continue
         try:
             # 严格读：单个文件读失败（占用/权限）只跳过该文件并计入 failed，
@@ -1224,7 +1322,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             src_text, _dropped = drop_archived(raw_text, rel)
         except OSError as exc:
             stats["failed"] += 1
-            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}")
+            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}", file=sys.stderr)
             continue
         stats["archived_dropped"] += _dropped
         if rel.endswith("-archive.md") and not force:
@@ -1250,14 +1348,18 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             # （独立复查实测触发过，第 ⑧ 项测试当时也跟着假绿）。
             # 源侧归档轨「只有表头」同样算空来源：另一台机器/重置后 init 出来的
             # 表头文件 mtime 更新，会把私有层已有历史归档整份覆写掉（第 17 轮实测）。
-            src_empty = ((not src_text.strip())
-                         or (bool(rel.endswith("-archive.md")) and not split_entries(src_text)))
+            # 按条目管理的轨用「有没有条目」判空：只剩一行 `# 标题` 的源文件
+            # （归档/删光最后一条后 `_rewrite_entries` 的形态）必须算空来源，否则
+            # `strip()` 非空会放行，把有内容的私有层整份覆盖成一行标题，copied 还报成功
+            # （AGY 第 23 轮复核实测）。自由文本轨（AGENTS.md）仍按 strip 判。
+            src_empty = ((not split_entries(src_text)) if _entry_managed(rel)
+                         else (not src_text.strip()))
             if src_empty:
                 try:
                     kept_target, _ = drop_archived(target_text, rel)
                 except OSError as exc:
                     stats["failed"] += 1
-                    print(f"[ERROR] 跳过 {rel}（读归档/墓碑失败，未写入）: {exc}")
+                    print(f"[ERROR] 跳过 {rel}（读归档/墓碑失败，未写入）: {exc}", file=sys.stderr)
                     continue
                 if kept_target.strip():
                     stats["skipped"] += 1
@@ -1275,7 +1377,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                 f_mtime = f.stat().st_mtime
             except OSError as exc:
                 stats["failed"] += 1
-                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
+                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}", file=sys.stderr)
                 continue
             # 归档轨的「只有 ARCHIVE_HEADER」是 init 建的空占位，不算已有内容：
             # 否则新库首次 import 会因它的 mtime 更新而永久跳过源侧历史归档，
@@ -1300,7 +1402,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             stats["copied"] += 1
         else:
             stats["failed"] += 1
-            print(f"[ERROR] 导入失败: {rel}")
+            print(f"[ERROR] 导入失败: {rel}", file=sys.stderr)
     if not dry and journal:
         # ok 必须跟着 failed 走：全失败还写 ok=True，等于账本自证成功。
         journal_record("memory", ok=(stats["failed"] == 0), action="import",
@@ -1327,10 +1429,10 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     try:
         dst_kind = _kind(dst)
     except OSError as exc:
-        print(f"[ERROR] 目标目录无法探测: {dst}: {exc}")
+        print(f"[ERROR] 目标目录无法探测: {dst}: {exc}", file=sys.stderr)
         return {"copied": 0, "skipped": 0, "missing": 0, "failed": 1, "planned": 0}
     if dst_kind is None:
-        print(f"[ERROR] 目标目录不存在: {dst}")
+        print(f"[ERROR] 目标目录不存在: {dst}", file=sys.stderr)
         # 用 missing 标失败，不要借用 skipped：「跳过」在导出里是幂等的正常结果，
         # 把它当失败会让「再导一次」永远非零退出。
         return {"copied": 0, "skipped": 0, "missing": 1, "failed": 0, "planned": 0}
@@ -1339,13 +1441,16 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
         _archive_delta = False   # 每个文件独立（同 import）
         out = dst / rel
         try:
-            src_text = _read_source(f)
+            # 源侧**必经 `_landing`**：`MEMORY.md` 被换成层外/config.yaml 的链接、或
+            # `projects/<id>` 被换成层外 junction 时，直接读路径会把层外内容当记忆导出去
+            # （AGY 第 23 轮复核实测 copied=5：config.yaml 与 OUT/KEY.md 真被写出）。
+            src_text = _layer_read(rel)
             out_text = _read_strict(out) if _kind(out) is not None else ""
         except OSError as exc:
             # 严格读：读失败绝不能当成空内容继续写（--force 下会把目标抹成 0 字节
             # 还报 copied 成功——第 17 轮实测到）。
             stats["failed"] += 1
-            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}")
+            print(f"[ERROR] 跳过 {rel}（读取失败，未写入）: {exc}", file=sys.stderr)
             continue
         if rel.endswith("-archive.md") and not force:
             # `--force` 是逃生口：此时按源侧整份覆盖，不做并集。
@@ -1355,13 +1460,23 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
                 continue
             src_text = merged
             _archive_delta = True
+        if out_text == src_text and not force:
+            # 内容一模一样就不写：两侧都是 0 字节时空来源守卫不触发（目标没内容）、
+            # mtime 守卫又被 placeholder 挡掉，于是每轮都「写入」一次，报出一条假改动
+            # （AGY 第 23 轮复核实测：连续两次 export，第二次仍打印「写入 2 / 跳过 2」）。
+            stats["skipped"] += 1
+            continue
         if out.exists() and not force:
             # 空来源不得抹掉目标侧内容（与 import 同一条守卫：防止一次 0 字节的
             # 私有层文件把 agent 自己正在用的记忆清空）。确需清空用 --force。
             # 归档轨「只有表头」同样按空来源处理：否则 export 会用空表头把目标侧
             # 的历史归档整份覆写掉。
-            src_empty = ((not src_text.strip())
-                         or (bool(rel.endswith("-archive.md")) and not split_entries(src_text)))
+            # 按条目管理的轨用「有没有条目」判空：只剩一行 `# 标题` 的源文件
+            # （归档/删光最后一条后 `_rewrite_entries` 的形态）必须算空来源，否则
+            # `strip()` 非空会放行，把有内容的私有层整份覆盖成一行标题，copied 还报成功
+            # （AGY 第 23 轮复核实测）。自由文本轨（AGENTS.md）仍按 strip 判。
+            src_empty = ((not split_entries(src_text)) if _entry_managed(rel)
+                         else (not src_text.strip()))
             if src_empty and out_text.strip():
                 stats["skipped"] += 1
                 print(f"  [=] {rel}：私有层为空、目标有内容，跳过（防止清空；确需清空请用 --force）")
@@ -1374,7 +1489,7 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
                 skip_by_mtime_out = (not placeholder) and out.stat().st_mtime >= f.stat().st_mtime
             except OSError as exc:
                 stats["failed"] += 1
-                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}")
+                print(f"[ERROR] 跳过 {rel}（stat 失败，未写入）: {exc}", file=sys.stderr)
                 continue
             if skip_by_mtime_out and not _archive_delta:
                 stats["skipped"] += 1
@@ -1389,7 +1504,7 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
             stats["copied"] += 1
         else:
             stats["failed"] += 1
-            print(f"[ERROR] 导出失败: {rel}")
+            print(f"[ERROR] 导出失败: {rel}", file=sys.stderr)
     if not dry:
         journal_record("memory", ok=(stats["failed"] == 0), action="export",
                        target=str(dst), files=stats["copied"],
@@ -1426,10 +1541,10 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
             if _kind(cand0) == "file":
                 src = cand0
         except OSError as exc:
-            print(f"[ERROR] 无法探测指定来源，未写入共享规则: {cand0}: {exc}")
+            print(f"[ERROR] 无法探测指定来源，未写入共享规则: {cand0}: {exc}", file=sys.stderr)
             return "error"
         if src is None:
-            print(f"[WARN] 指定的来源不存在或不是文件: {cand0}")
+            print(f"[WARN] 指定的来源不存在或不是文件: {cand0}", file=sys.stderr)
             return "missing"
     else:
         for cand in (dsh_agents(), codex_agents()):
@@ -1439,15 +1554,15 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
                     break
             except OSError as exc:
                 # 默认来源探测失败也不许猜：猜错就是把 A 的规则写成 B 的内容。
-                print(f"[ERROR] 无法探测来源候选，未写入共享规则: {cand}: {exc}")
+                print(f"[ERROR] 无法探测来源候选，未写入共享规则: {cand}: {exc}", file=sys.stderr)
                 return "error"
     if src is None:
-        print(f"[WARN] 未找到 agent 规则文件: {dsh_agents()} / {codex_agents()}")
+        print(f"[WARN] 未找到 agent 规则文件: {dsh_agents()} / {codex_agents()}", file=sys.stderr)
         return "missing"
     dst = _landing("AGENTS.md")
     if dst is None:
         # AGENTS.md 是「所有工作区生效」的共享规则：落点被预置成层外/跨轨链接时直接拒绝。
-        print("[ERROR] AGENTS.md 落点不在记忆层内（预置 junction/链接），未写入")
+        print("[ERROR] AGENTS.md 落点不在记忆层内（预置 junction/链接），未写入", file=sys.stderr)
         return "error"
     try:
         # 严格读：读失败绝不能被当成"空内容"继续写——--force 下会把共享规则抹成 0 字节
@@ -1455,7 +1570,7 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
         text = _read_source(src)
         dst_text = _read_strict(dst) if _kind(dst) is not None else ""
     except OSError as exc:
-        print(f"[ERROR] 读取失败，未写入共享规则: {exc}")
+        print(f"[ERROR] 读取失败，未写入共享规则: {exc}", file=sys.stderr)
         return "error"
     if dst.exists() and not force:
         if dst_text == text:
@@ -1464,12 +1579,12 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
         # 空来源不得清空已同步的全局规则：AGENTS.md 是「所有工作区生效」的规则文件，
         # 被一次 0 字节快照清掉会连同私有库一起跨端失效（与 import_from 同一守卫）。
         if not text.strip() and dst_text.strip():
-            print(f"[WARN] 来源 AGENTS.md 为空、私有层有内容：跳过（防止清空共享规则；来源 {src}）")
+            print(f"[WARN] 来源 AGENTS.md 为空、私有层有内容：跳过（防止清空共享规则；来源 {src}）", file=sys.stderr)
             return "skipped"
         try:
             src_older = src.stat().st_mtime <= dst.stat().st_mtime
         except OSError as exc:
-            print(f"[ERROR] stat 失败，未写入共享规则: {exc}")
+            print(f"[ERROR] stat 失败，未写入共享规则: {exc}", file=sys.stderr)
             return "error"
         if src_older and not source:
             # 不覆盖是刻意的（私有层那份更新），但文案不能说「已是最新」：内容其实不同，
@@ -1482,7 +1597,10 @@ def import_agents_md(dry: bool = False, source: Optional[Path] = None,
     if dst.exists():
         _backup(dst, f"memory-import-{datetime.now().strftime('%Y%m%dT%H%M%S')}")
     ok = _write(dst, text)
-    print(f"[OK] AGENTS.md 已收录共享规则（来源 {src}）" if ok else "[ERROR] AGENTS.md 写入失败")
+    if ok:
+        print(f"[OK] AGENTS.md 已收录共享规则（来源 {src}）")
+    else:
+        print("[ERROR] AGENTS.md 写入失败", file=sys.stderr)
     return "copied" if ok else "error"
 
 
@@ -1502,12 +1620,12 @@ def pull_from_dsh(journal: bool = False) -> Dict[str, int]:
         for k in ("copied", "skipped", "missing", "failed", "archived_dropped"):
             stats[k] += int(one.get(k, 0) or 0)
     except Exception as exc:  # noqa: BLE001 - 快照失败不阻断推送
-        print(f"[WARN] 记忆文件快照失败: {exc}")
+        print(f"[WARN] 记忆文件快照失败: {exc}", file=sys.stderr)
         stats["missing"] += 1
     try:
         stats["agents_md"] = import_agents_md()
     except Exception as exc:  # noqa: BLE001
-        print(f"[WARN] 全局规则快照失败: {exc}")
+        print(f"[WARN] 全局规则快照失败: {exc}", file=sys.stderr)
         stats["agents_md"] = "error"
     return stats
 
@@ -1521,21 +1639,20 @@ def _tail(text: str, n: int) -> str:
 
 
 def read_scope(scope: str, project: Optional[str] = None, tail: int = 0) -> str:
+    """读一个作用域的正文。**空文件返回 ""，读失败抛 OSError**。
+
+    两者绝不能混：此前读失败也返回 ""，CLI 便打印「[=] 空（...）」并返回 0 ——
+    非 UTF-8 / 权限拒绝 / 落点越界全都表现成「这一轨是空的」（AGY 第 23 轮复核实测）。
+    """
     path = scope_file(scope, project)
     if path is None:
-        print(f"[ERROR] 未知作用域: {scope}（可用：{', '.join(SCOPES)}）")
-        return ""
+        raise OSError(f"未知作用域或落点被拒: {scope}（可用：{', '.join(SCOPES)}）")
     try:
         if _kind(path) is None:
             return ""
     except OSError as exc:
-        print(f"[ERROR] 无法读取 {path}: {exc}")
-        return ""
-    try:
-        return _tail(_read_strict(path), tail)
-    except OSError as exc:
-        print(f"[ERROR] 读取失败（未当空内容） {path}: {exc}", file=sys.stderr)
-        return ""
+        raise OSError(f"无法读取 {path}: {exc}") from exc
+    return _tail(_read_strict(path), tail)
 
 
 def search(keyword: str, scopes: Optional[List[str]] = None) -> int:
@@ -1558,7 +1675,7 @@ def search(keyword: str, scopes: Optional[List[str]] = None) -> int:
                    if any(r == s or r.startswith(s.split("/")[0]) or r.startswith(s) for s in wanted)]
     for f, rel in targets:
         try:
-            raw = _read_strict(f)
+            raw = _layer_read(rel)
         except OSError as exc:
             print(f"[ERROR] 跳过不可读文件（未当空内容） {rel}: {exc}", file=sys.stderr)
             continue
@@ -1574,13 +1691,17 @@ def list_tree() -> Dict[str, object]:
     root = memory_dir()
     info: Dict[str, object] = {"root": str(root), "files": []}
     for f, rel in _rel_files(root):
+        real = _landing(rel)
+        if real is None:
+            # 层内文件被换成层外链接：不计入清单（列出来等于把层外文件当成记忆）。
+            continue
         try:
-            info["files"].append({"rel": rel, "bytes": f.stat().st_size})
+            info["files"].append({"rel": rel, "bytes": real.stat().st_size})
         except OSError as exc:
             print(f"[ERROR] 跳过不可读文件 {rel}: {exc}", file=sys.stderr)
-    agents = root / "AGENTS.md"
+    agents = _landing("AGENTS.md")
     try:
-        if _kind(agents) == "file":
+        if agents is not None and _kind(agents) == "file":
             info["files"].append({"rel": "AGENTS.md", "bytes": agents.stat().st_size})
     except OSError as exc:
         print(f"[ERROR] 规则文件不可读（未计入文件数）: {agents}: {exc}", file=sys.stderr)
@@ -1590,10 +1711,11 @@ def list_tree() -> Dict[str, object]:
 def status() -> Dict[str, object]:
     root = memory_dir()
     tree = list_tree()
-    data = load_index().get("projects", {})
+    data = load_index(strict=True).get("projects", {})
+    _pj = _landing("projects")
     try:
-        _pj = root / "projects"
-        real_projects = sorted(p.name for p in _pj.iterdir() if p.is_dir()) if _pj.is_dir() else []
+        real_projects = (sorted(p.name for p in _pj.iterdir() if p.is_dir())
+                         if (_pj is not None and _pj.is_dir()) else [])
     except OSError as exc:
         print(f"[ERROR] 项目目录不可枚举（未计入项目数）: {exc}", file=sys.stderr)
         real_projects = []
@@ -1647,7 +1769,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_app.add_argument("scope", choices=SCOPES)
     p_app.add_argument("--text", required=True)
     p_app.add_argument("--project", help="项目路径或 id")
-    p_app.add_argument("--branch", help="条目的 git 分支标记（缺省自动探测；不写=全部分支可见）")
+    p_app.add_argument("--branch",
+                       help="条目的 git 分支标记；不写=不加标记（所有分支可见，与显式传空串相同）")
 
     p_inj = sub.add_parser("inject", help="生成会话开头要注入的记忆段（五轨分层：user+memory+key）")
     p_inj.add_argument("--project", help="项目路径或 id（默认当前工作目录）")
@@ -1695,6 +1818,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("projects", help="列出项目记忆目录与绑定")
 
     args = parser.parse_args(argv)
+    try:
+        return _dispatch(args, parser)
+    except OSError as exc:
+        # 索引损坏 / 落点越界 / 读失败统一在这里收口：一律 stderr + 非零退出。
+        # 静默「当空索引继续」会让写操作落到 derive_id 派生出来的另一个项目目录，
+        # 而 CLI 还返回 0（AGY 第 23 轮复核实测）。
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not args.cmd:
         parser.print_help()
         return 0
@@ -1709,17 +1843,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "init":
         created = ensure_layout()
         root = memory_dir()
-        missing = [n for n in ("MEMORY.md", "USER.md", "MEMORY-archive.md",
-                               "USER-archive.md", "config.yaml")
-                   if not (root / n).is_file()]
-        if not (root / "daily").is_dir():
-            missing.append("daily/")
-        if not (root / "projects").is_dir():
-            missing.append("projects/")
+        missing: List[str] = []
+        for n in ("MEMORY.md", "USER.md", "MEMORY-archive.md",
+                  "USER-archive.md", "config.yaml"):
+            # 经 `_landing` 判而不是 `is_file()`：后者跟着链接返回真，于是「层外链接」
+            # 这个状态也能报「就绪」并返回 0（AGY 第 23 轮复核实测）。
+            p = _landing(n)
+            try:
+                if p is None or _kind(p) != "file":
+                    missing.append(n)
+            except OSError:
+                missing.append(n)
+        for d in ("daily", "projects"):
+            p = _landing(d)
+            try:
+                if p is None or _kind(p) != "dir":
+                    missing.append(d + "/")
+            except OSError:
+                missing.append(d + "/")
         if missing:
             # 骨架不完整时不能说「就绪」并返回 0：创建失败（悬空 junction / 权限）必须
             # 让调用方看得见（第 23 轮 codex 审查指出）。
-            print(f"[ERROR] 记忆层不完整，缺少: {', '.join(missing)}")
+            print(f"[ERROR] 记忆层不完整，缺少: {', '.join(missing)}", file=sys.stderr)
             print(f"  已新建: " + (", ".join(created) if created else "（无）"))
             return 1
         print(f"[OK] 记忆层就绪: {root}")
@@ -1729,12 +1874,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "config":
         if args.set:
             if "=" not in args.set:
-                print("[ERROR] 用法：--set sync.enabled=true")
+                print("[ERROR] 用法：--set sync.enabled=true", file=sys.stderr)
                 return 2
             key, value = args.set.split("=", 1)
             ok, _ = set_config(key.strip(), value.strip())
             if not ok:
-                print("[ERROR] 写配置失败")
+                print("[ERROR] 写配置失败", file=sys.stderr)
                 return 1
             print(f"[OK] {key.strip()} = {value.strip()}")
         for k, v in sorted(read_config().items()):
@@ -1744,9 +1889,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "read":
         path = scope_file(args.scope, args.project)
         if path is None:
-            print(f"[ERROR] 未知作用域: {args.scope}")
+            print(f"[ERROR] 未知作用域: {args.scope}", file=sys.stderr)
             return 2
-        text = read_scope(args.scope, args.project, args.tail)
+        try:
+            text = read_scope(args.scope, args.project, args.tail)
+        except OSError as exc:
+            # 读失败必须非零退出：「这轨是空的」与「读不到」在脚本里是两回事。
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
         if not text:
             print(f"[=] 空（{args.scope} -> {path}）")
             return 0
@@ -1759,18 +1909,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             # 往里追加 § 条目会破坏文件格式，而 delete/archive 又不接受这些作用域——
             # 写进去就永远管不了（可用性验收实测：append agents 成功、delete 拒绝）。
             print(f"[ERROR] {args.scope} 不支持按条目追加（整份文件）："
-                  f"规则用 import-agents 同步，归档用 archive 移入")
+                  f"规则用 import-agents 同步，归档用 archive 移入", file=sys.stderr)
             return 1
         if args.scope == "daily":
             ok, path = append_daily(args.text, branch=args.branch)
         else:
             path = scope_file(args.scope, args.project)
             if path is None:
-                print(f"[ERROR] 未知作用域: {args.scope}")
+                print(f"[ERROR] 未知作用域或落点被拒: {args.scope}", file=sys.stderr)
                 return 2
             ok = append_entry(path, args.text, branch=(args.branch or ""))
         if not ok:
-            print("[ERROR] 追加失败（空文本或写入异常）")
+            print("[ERROR] 追加失败（空文本或写入异常）", file=sys.stderr)
             return 1
         journal_record("memory", ok=True, action="append", scope=args.scope, target=str(path))
         print(f"[OK] 已追加 -> {path}")
@@ -1782,13 +1932,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps(data, ensure_ascii=False, indent=2))
         else:
             print(data["text"], end="")
-        return 0
+        # 有读失败就非零退出：注入段「少了一轨」而退出码 0，调用方只会以为那轨是空的。
+        return 0 if not data.get("errors") else 1
 
     if args.cmd in ("archive", "delete"):
         fn = archive_entry if args.cmd == "archive" else delete_entry
         res = fn(args.scope, args.ident, args.project)
         if not res.get("ok"):
-            print(f"[ERROR] {res.get('reason')}")
+            print(f"[ERROR] {res.get('reason')}", file=sys.stderr)
             return 1
         print(f"[OK] {res.get('message')}")
         return 0
@@ -1832,26 +1983,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             data = load_index(strict=True)
         except OSError as exc:
             # 读失败绝不能当空索引写回：那会把既有绑定整份清掉（第 20 轮实测）。
-            print(f"[ERROR] 项目索引读取失败，未写入: {exc}")
+            print(f"[ERROR] 项目索引读取失败，未写入: {exc}", file=sys.stderr)
             return 1
         proj = data.setdefault("projects", {})
         pid = args.pid or derive_id(args.path)
-        if args.pid and not SAFE_ID_RE.match(pid):
-            print("[ERROR] --id 只能是单层目录名（字母数字 _ - .，不能是 . / .. / 路径）")
+        if args.pid and not safe_segment(pid):
+            print("[ERROR] --id 只能是单层目录名（字母数字 _ - .；不能是 . / .. / 路径；"
+                  "不能是 con/NUL/com1 等 Windows 设备名；不能以点结尾）", file=sys.stderr)
             return 2
         proj[pid] = {"path": os.path.abspath(os.path.expanduser(args.path))}
         data.setdefault("ids", {})[pid] = pid
         if not save_index(data):
-            print("[ERROR] 写 index.json 失败")
+            print("[ERROR] 写 index.json 失败", file=sys.stderr)
             return 1
         print(f"[OK] 绑定 {args.path} <-> {pid}")
         return 0
 
     if args.cmd == "projects":
-        data = load_index().get("projects", {})
-        root = memory_dir() / "projects"
+        data = load_index(strict=True).get("projects", {})
+        root = _landing("projects")
         try:
-            dirs = sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+            dirs = (sorted(p.name for p in root.iterdir() if p.is_dir())
+                    if (root is not None and root.is_dir()) else [])
         except OSError as exc:
             print(f"[ERROR] 项目目录不可枚举: {exc}", file=sys.stderr)
             dirs = []
