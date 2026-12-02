@@ -611,15 +611,18 @@ def main() -> int:
     check("delete 拒绝 agents（不按 § 分条）", am.delete_entry("agents", "x").get("ok") is False, None)
     check("delete 拒绝 archive-memory", am.delete_entry("archive-memory", "x").get("ok") is False, None)
 
-    # ⑮ 墓碑文件坏行（合法 JSON 但不是对象）不得崩，合法行仍生效
+    # ⑮ 墓碑坏行必须**中止**（不是跳过）：跳过 = 已删除的条目下次快照又活过来，
+    #    而且 import 还会报 [OK] / rc=0（AGY 第 24 轮复核实测把删过的条目写回了主轨）。
     tomb5 = mem / am.TOMBSTONE_FILE
     tomb_bak5 = tomb5.read_text(encoding="utf-8") if tomb5.exists() else None
     tomb5.write_text('123\nnull\n[]\n"x"\n{"rel": "MEMORY.md", "id": "deadbeef"}\n',
                      encoding="utf-8")
+    raised5 = False
     try:
-        parsed5 = am._tomb_load()
-        ok_tomb5 = (isinstance(parsed5, dict)
-                    and "deadbeef" in parsed5.get("MEMORY.md", {}).get("ids", set()))
+        try:
+            am._tomb_load()
+        except OSError:
+            raised5 = True
     finally:
         if tomb_bak5 is None:
             try:
@@ -628,7 +631,7 @@ def main() -> int:
                 pass
         else:
             tomb5.write_text(tomb_bak5, encoding="utf-8")
-    check("墓碑坏行不崩且合法行仍生效", ok_tomb5, None)
+    check("墓碑坏行必须中止（不得静默跳过）", raised5, None)
 
     # ⑯ branch="" 必须真的排除 dev 条目（先前 KEY.md 里没有 dev 条目 -> 判据假绿）
     _pid_q, _ = am.resolve_project(str(proj_dir))   # bind 之后 key5 已不是解析目标
@@ -1776,12 +1779,17 @@ def main() -> int:
               and (not am.safe_segment("foo.")) and am.safe_segment("ok-id"), None)
         _rc_t3a, _so_t3a, _se_t3a = _cap(
             lambda: am.main(["bind", str(_base_c), "--id", "foo."]))
-        _sf_t3 = am.scope_file("key", "foo.")
-        check("bind 拒绝尾随点 id，且 `--project foo.` 的落点不是 projects/foo/",
+        _sf_t3 = None
+        _sf_t3_raised = False
+        try:
+            _sf_t3 = am.scope_file("key", "foo.")
+        except OSError:
+            _sf_t3_raised = True
+        check("bind 拒绝尾随点 id，且 `--project foo.` 不再哈希成另一目录",
               _rc_t3a != 0 and _se_t3a.strip() != ""
               and not (_mem_c / "projects" / "foo").exists()
-              and (_sf_t3 is None or Path(_sf_t3).parent.name != "foo"),
-              (_rc_t3a, str(_sf_t3)))
+              and (_sf_t3_raised or (_sf_t3 is not None and Path(_sf_t3).parent.name != "foo")),
+              (_rc_t3a, _sf_t3_raised, str(_sf_t3)))
         _src_t3 = _base_c / "src_con"
         (_src_t3 / "projects" / "con").mkdir(parents=True, exist_ok=True)
         (_src_t3 / "projects" / "con" / "KEY.md").write_text(
@@ -1851,6 +1859,82 @@ def main() -> int:
         check("第二次 export 全部跳过（0 字节文件不重复写）",
               _st_t7b.get("copied", 0) == 0 and _st_t7b.get("skipped", 0) >= 1,
               (_st_t7a, _st_t7b))
+
+        # (t8) 墓碑损坏：import 必须计 failed 并拒绝写入，绝不把已删条目写回主轨
+        am.append_entry(_mem_c / "MEMORY.md", "将被删除的条目T8")
+        _e_t8 = [e for e in am.read_entries("memory") if "将被删除的条目T8" in e][0]
+        check("前置：t8 删除成功", am.delete_entry("memory", am.entry_id(_e_t8)).get("ok") is True, None)
+        (_mem_c / am.TOMBSTONE_FILE).write_text("{corrupt_tombstone", encoding="utf-8")
+        _src_t8 = _base_c / "src_t8"
+        _src_t8.mkdir()
+        (_src_t8 / "MEMORY.md").write_text(_e_t8 + "\n", encoding="utf-8")
+        _st_t8 = am.import_from(_src_t8, journal=False)
+        check("墓碑损坏时 import 计失败且不把已删条目写回",
+              _st_t8.get("failed", 0) >= 1
+              and "将被删除的条目T8" not in " ".join(am.read_entries("memory")),
+              _st_t8)
+
+        # (t9) 前言只吃一行一级标题：Markdown 小标题与后续 `#` 行是内容，不是前言
+        _e_t9 = am.split_entries("# MEMORY\n## 偏好\n# 永远使用 pytest\n")
+        _e_t9b = am.split_entries("# 用户要求：回复简洁\n只有一行正文\n")
+        check("前言不吃掉 Markdown 小标题/后续 # 行（否则误判为空来源）",
+              len(_e_t9) == 1 and "## 偏好" in _e_t9[0] and "# 永远使用 pytest" in _e_t9[0]
+              and len(_e_t9b) == 1 and "只有一行正文" in _e_t9b[0]
+              and "## 偏好" not in am._entry_header("# MEMORY\n## 偏好\n# x\n"),
+              (_e_t9, _e_t9b))
+
+        # (t10) export 目标侧被预置链接：不得写到目标目录之外
+        _out10 = _base_c / "out10"
+        (_out10 / "projects").mkdir(parents=True)
+        _outside10 = _base_c / "outside10"
+        _outside10.mkdir()
+        am.append_entry(_mem_c / "projects" / "p1" / "KEY.md", "导出越界探针")
+        os.symlink(_outside10, _out10 / "projects" / "p1", target_is_directory=True)
+        _st_t10 = am.export_to(_out10, dry=False)
+        check("export 目标侧是链接时拒绝写入、目录外零文件",
+              _st_t10.get("failed", 0) >= 1
+              and not any(_outside10.rglob("*.md")), _st_t10)
+
+        # (t11) daily/<保留名> 也必须是安全段（Win32 设备名）
+        _src_t11 = _base_c / "src_daily_con"
+        (_src_t11 / "daily").mkdir(parents=True)
+        (_src_t11 / "daily" / "con.md").write_text("# D\n\n[t11aaaa1] x\n", encoding="utf-8")
+        _st_t11 = am.import_from(_src_t11, journal=False)
+        check("import 拒绝 daily/con.md（保留设备名）",
+              _st_t11.get("failed", 0) >= 1
+              and not (_mem_c / "daily" / "con.md").exists(), _st_t11)
+
+        # (t12) 未绑定的裸名（含非法段名）不得静默哈希成 cwd 相对目录
+        _rc_t12, _so_t12, _se_t12 = _cap(
+            lambda: am.main(["append", "key", "--project", "con", "--text", "x"]))
+        check("`--project con` 被拒（不哈希成另一目录）",
+              _rc_t12 != 0 and _se_t12.strip() != "", (_rc_t12, _se_t12[:60]))
+
+        # (t13) 坏索引 + inject --json：仍必须是合法 JSON（errors 非空）而非空 stdout
+        (_mem_c / "projects" / "index.json").write_text("{corrupt", encoding="utf-8")
+        _rc_t13, _so_t13, _se_t13 = _cap(lambda: am.main(["inject", "--json"]))
+        try:
+            _dat_t13 = json.loads(_so_t13)
+        except Exception:
+            _dat_t13 = None
+        check("坏索引时 inject --json 仍输出合法 JSON 且退出非零",
+              _dat_t13 is not None and bool(_dat_t13.get("errors")) and _rc_t13 != 0,
+              (_rc_t13, _so_t13[:40], _se_t13[:60]))
+
+        # (t14) 坏索引 + **路径形态**的 --project：裸名守卫挡不住，必须靠严格读索引中止。
+        # 隔离理由：只测 `--project <裸名>` 时，坏索引退化成非严格读之后仍会被「裸名不是
+        # 路径」拦住，变异 M4 实测 DULL —— 两个守卫互相遮住了。
+        _before_t14 = sorted(p.name for p in (_mem_c / "projects").iterdir())
+        _rc_t14, _so_t14, _se_t14 = _cap(
+            lambda: am.main(["append", "key", "--project", str(_base_c), "--text", "x"]))
+        _after_t14 = sorted(p.name for p in (_mem_c / "projects").iterdir())
+        check("坏索引 + 路径参数时 append 仍非零退出（不派生 hash 目录写入）",
+              _rc_t14 != 0 and _se_t14.strip() != "" and _after_t14 == _before_t14,
+              (_rc_t14, _before_t14, _after_t14))
+        (_mem_c / "projects" / "index.json").write_text(
+            json.dumps({"projects": {"boundid": {"path": str(_base_c)}},
+                        "ids": {"boundid": "boundid"}},
+                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     finally:
         am.memory_dir = _md_orig_c
 

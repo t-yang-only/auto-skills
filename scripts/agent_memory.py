@@ -194,7 +194,8 @@ def _expected_parent(root_res: Path, rel: str) -> Optional[Path]:
     if len(parts) == 1 and parts[0] not in (".", ".."):
         return root_res
     if len(parts) == 2 and parts[0] == "daily":
-        return root_res / "daily"
+        # 文件名也必须是安全段：`daily/con.md` 会被 Win32 当设备名（AGY 第 24 轮实测可导入）。
+        return (root_res / "daily") if safe_segment(parts[1]) else None
     if len(parts) == 2 and parts[0] == "projects" and parts[1] == "index.json":
         return root_res / "projects"
     if len(parts) == 3 and parts[0] == "projects" and safe_segment(parts[1]):
@@ -262,6 +263,33 @@ def _layer_read(rel: str) -> str:
     if path is None:
         raise OSError(f"落点不在记忆层内，拒绝读取: {rel}")
     return _read_strict(path)
+
+
+def _fenced_child(root: Path, rel: str) -> Optional[Path]:
+    """`root/rel` 必须按字面落在 `root` 内（不跟着链接走）；越界返回 None。
+
+    语义与 `_landing` 相同，只是根目录可换 —— export 写的是**别人的 agent 目录**，
+    那里同样可能被预置 junction / symlink：`dst/projects/p1` 指向 dst 之外时，
+    `dst/rel` 会把 KEY.md 写到 dst 之外，而 rc 还是 0（AGY 第 24 轮复核实测）。
+    """
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        print(f"[ERROR] 目标落点形状非法，已拒绝: {rel}", file=sys.stderr)
+        return None
+    path = root / rel
+    want = root.resolve().joinpath(*parts)
+    try:
+        actual = path.resolve()
+    except OSError:
+        actual = None
+    if actual is None or os.path.normcase(str(actual)) != os.path.normcase(str(want)):
+        print(f"[ERROR] 目标落点不在目标目录内（预置链接/跨轨），已拒绝: {path}",
+              file=sys.stderr)
+        return None
+    if path.is_symlink():
+        print(f"[ERROR] 目标是链接（可能指向目录外），已拒绝: {path}", file=sys.stderr)
+        return None
+    return path
 TOMBSTONE_FILE = "tombstones.jsonl"
 
 
@@ -578,11 +606,17 @@ def _prologue_cut(text: str) -> int:
                 break
             i = end + 3
             continue
-        if text.startswith("#", i):
-            nl = text.find("\n", i)
-            i = n if nl < 0 else nl
-            continue
         break
+    # 只吃**一行**一级标题，不吃 `##`/`###` 小标题、也不吃其后的第二个 `#` 行：
+    # 贪婪吃掉所有 `#` 开头行会把 `# 用户要求：回复简洁`、`## 分组` 一起当前言，
+    # 于是 `split_entries` 返回空 —— 合法内容被当成「空来源」拒绝导入，小标题也被
+    # 永久吞掉（AGY 第 24 轮复核实测）。
+    j = i
+    while j < n and text[j] in " \t\r\n":
+        j += 1
+    if text.startswith("#", j) and not text.startswith("##", j):
+        nl = text.find("\n", j)
+        i = n if nl < 0 else nl
     return i
 
 
@@ -736,15 +770,16 @@ def _tomb_load() -> Dict[str, Dict[str, set]]:
         try:
             rec = json.loads(line)
         except Exception as exc:
-            # 坏行不能悄悄跳过：丢一条墓碑，等于那条被删的记忆下次快照又活过来。
-            print(f"[WARN] 墓碑行无法解析，已跳过（该条可能复活）: {line[:80]!r}: {exc}",
-                  file=sys.stderr)
-            continue
+            # 必须**中止**，不能跳过：墓碑少一条，已删除的记忆就会在下次快照里复活，
+            # 而 import 还会报 [OK] / rc=0（AGY 第 24 轮复核实测：删过的条目被写回主轨，
+            # 自动推送链路随后把它重新推上远端私有库）。
+            raise OSError(
+                f"墓碑行损坏，拒绝继续（已删除条目可能复活）: {line[:80]!r}: {exc}") from exc
         if not isinstance(rec, dict):      # 合法 JSON 但不是对象（123 / null / [] / "x"）
-            continue
+            raise OSError(f"墓碑行不是 JSON 对象，拒绝继续: {line[:80]!r}")
         rel = str(rec.get("rel") or "")
         if not rel:
-            continue
+            raise OSError(f"墓碑行缺少 rel，拒绝继续: {line[:80]!r}")
         slot = out.setdefault(rel, {"ids": set(), "texts": set()})
         if rec.get("id"):
             slot["ids"].add(str(rec["id"]))
@@ -917,6 +952,9 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
         # 项目解析失败（索引损坏 / 落点被拒）也要产出合法 JSON：`--json` 的消费方应当
         # 拿到 errors，而不是一句 traceback（AGY 第 23 轮复核口径：errors 非空即非零退出）。
         pid, how, pid_err = "", "未解析", str(exc)
+    errors: List[str] = []
+    if pid_err:
+        errors.append(f"project: {pid_err}")
     if branch is None:
         # 只有「没传」才自动探测；显式传 "" 表示「按未知分支处理」（只给无标记条目）。
         probe = None
@@ -925,9 +963,15 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
                 probe = Path(str(project)).expanduser()
         except Exception:
             probe = None
-        if probe is None:
+        if probe is None and not pid_err:
             # 传的是已绑定的项目 id：用它的绑定路径探分支，否则会错用当前 cwd 仓库的分支。
-            meta = (load_index(strict=True).get("projects", {}) or {}).get(pid, {})
+            try:
+                meta = (load_index(strict=True).get("projects", {}) or {}).get(pid, {})
+            except OSError as exc:
+                # 索引坏了只影响「探分支」这一件事：记进 errors 后仍要输出合法 JSON。
+                # 此处无保护调用会让 `inject --json` 吐空 stdout（AGY 第 24 轮复核实测）。
+                meta = {}
+                errors.append(f"branch: {exc}")
             if isinstance(meta, dict) and meta.get("path"):
                 probe = Path(str(meta["path"]))
         br = _current_branch(probe or Path.cwd())
@@ -935,9 +979,6 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
         br = str(branch).strip()
     used = 0
     truncated = False
-    errors: List[str] = []
-    if pid_err:
-        errors.append(f"project: {pid_err}")
     sections: List[Dict[str, object]] = []
     for scope, title in INJECT_PLAN:
         path = None
@@ -1087,10 +1128,22 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
         return proj, "按已存在目录"
     pid = derive_id(raw)
     if proj:
-        # `--project` 兼作路径参数（这是文档口径，保留），但派生必须**可观测**：
-        # 否则 `--project 中文项目` / `a/b` / `..` 会静默落到一个派生目录，用户以为
-        # 写进了「那个项目」（AGY 第 23 轮复核把这四条列为待定，此处定为「保留路径
-        # 语义 + 必打一行 stderr 提示」）。
+        # `--project` 兼作路径参数（文档口径），但**只在它真的是路径时**才按路径派生：
+        # 裸词/非法段名（`typoid` / `con` / `foo.`）当成 cwd 相对路径去哈希，会得到一个
+        # 随 cwd 漂移、与 bind/import 命名规则打架的目录，而且 rc=0（AGY 第 24 轮复核实测：
+        # 同一 `--project mynewproj` 在 dirA 写、在 dirB 读，两边 hash 不同、读回是空）。
+        try:
+            exists_dir = Path(os.path.expanduser(proj)).is_dir()
+        except OSError:
+            exists_dir = False
+        path_like = (exists_dir
+                     or any(sep in proj for sep in ("/", "\\"))
+                     or proj.startswith("~")
+                     or (len(proj) >= 2 and proj[1] == ":"))
+        if not path_like:
+            raise OSError(
+                f"--project {proj!r} 既不是已绑定的项目 id，也不是存在的目录；"
+                f"裸名请先 `bind <路径> --id {proj}`（按路径派生会随 cwd 漂移，写进去也读不回）")
         print(f"[WARN] --project {proj!r} 不是已绑定 id，也不是已登记项目；"
               f"按路径派生 id={pid}（写 projects/{pid}/）", file=sys.stderr)
     return pid, f"派生自 {raw}"
@@ -1170,10 +1223,16 @@ def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[
 
     def _probe_file(path: Path) -> bool:
         try:
-            return _kind(path) == "file"
+            kind = _kind(path)
         except OSError as exc:
             _miss(f"文件 {path}", exc)
             return False
+        if kind is None and path.is_symlink():
+            # 悬空链接既不是「不存在」也不是可读文件：必须计 failed，否则 export 会
+            # 报 0 失败却少同步一份（AGY 第 24 轮复核指出这与 init 的判定不一致）。
+            _miss(f"文件 {path}（悬空链接）", OSError("dangling symlink"))
+            return False
+        return kind == "file"
 
     def _probe_dir(path: Path) -> bool:
         try:
@@ -1219,7 +1278,7 @@ def _rel_files(src: Path, stats: Optional[Dict[str, int]] = None) -> List[Tuple[
                     out.append((f, f"projects/{pdir.name}/{name}"))
     return out
 
-def _backup(path: Path, tag: str) -> None:
+def _backup(path: Path, tag: str, rel_hint: Optional[str] = None) -> None:
     """覆盖前留档：<记忆层父目录>/archive/<tag>/<相对路径>。失败不阻断（但会打印）。
 
     落点跟着 memory_dir() 走，而不是写死 SKILL_ROOT：否则跑隔离回归（记忆层指向临时目录）
@@ -1239,7 +1298,10 @@ def _backup(path: Path, tag: str) -> None:
         print(f"[WARN] 备份跳过（源不可读，旧留档保留） {path}: {exc}", file=sys.stderr)
         return
     try:
-        rel = path.resolve().relative_to(memory_dir().resolve())
+        # `rel_hint` 用于「目标在记忆层外」的场景（export 往 agent 目录写）：不传的话
+        # `relative_to` 必然失败，退化成只有文件名 → 不同项目的 KEY.md 会互相覆盖留档。
+        rel = (Path(rel_hint) if rel_hint
+               else path.resolve().relative_to(memory_dir().resolve()))
     except ValueError:
         rel = Path(path.name)
     dest = memory_dir().parent / "archive" / tag / rel
@@ -1304,7 +1366,8 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
             # 写进去就是孤儿（读不回、搜不到、管不了），宁可计入 failed 让人看见。
             stats["failed"] += 1
             print(f"[ERROR] 跳过 {rel}（来源项目 id {bad_seg!r} 不合规：只接受 "
-                  f"[A-Za-z0-9_-][A-Za-z0-9_.-]{{0,63}}，导入后无法被 scope_file 寻址）")
+                  f"[A-Za-z0-9_-][A-Za-z0-9_.-]{{0,63}}，且不能是 Windows 设备名或以点结尾；"
+                  f"导入后无法被 scope_file 寻址）", file=sys.stderr)
             continue
         # 与 `_project_file` 同一条闸：父目录必须正是该 rel 应在的目录，
         # 否则 `projects/<id>` 指回记忆根就会跨轨覆写全局 MEMORY.md（第 20 轮实测）。
@@ -1361,7 +1424,9 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
                     stats["failed"] += 1
                     print(f"[ERROR] 跳过 {rel}（读归档/墓碑失败，未写入）: {exc}", file=sys.stderr)
                     continue
-                if kept_target.strip():
+                kept_has = (bool(split_entries(kept_target)) if _entry_managed(rel)
+                            else bool(kept_target.strip()))
+                if kept_has:
                     stats["skipped"] += 1
                     print(f"  [=] {rel}：剔除归档/墓碑后源侧为空、私有层仍有有效条目，跳过"
                           f"（防止清空已同步记忆；确需清空请用 --force）")
@@ -1417,8 +1482,13 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         # 前缀跟着事实走：全失败不能用 [OK]，部分失败用 [WARN]。
         _pfx = ("[ERROR]" if (stats["failed"] and not stats["copied"])
                 else ("[WARN]" if stats["failed"] else "[OK]"))
-        print(f"{_pfx} import: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
-              f"{_tail_note}（来源 {src}）")
+        _msg = (f"{_pfx} import: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
+                f"{_tail_note}（来源 {src}）")
+        # 通道纪律：失败/告警写 stderr，成功才写 stdout（stdout 留给机器可读消费方）。
+        if _pfx == "[OK]":
+            print(_msg)
+        else:
+            print(_msg, file=sys.stderr)
     return stats
 
 
@@ -1439,7 +1509,10 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     tag = f"memory-export-{datetime.now().strftime('%Y%m%dT%H%M%S')}"
     for f, rel in _rel_files(memory_dir(), stats):
         _archive_delta = False   # 每个文件独立（同 import）
-        out = dst / rel
+        out = _fenced_child(dst, rel)
+        if out is None:
+            stats["failed"] += 1
+            continue
         try:
             # 源侧**必经 `_landing`**：`MEMORY.md` 被换成层外/config.yaml 的链接、或
             # `projects/<id>` 被换成层外 junction 时，直接读路径会把层外内容当记忆导出去
@@ -1499,7 +1572,7 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
             stats["planned"] += 1
             continue
         if out.exists():
-            _backup(out, tag)
+            _backup(out, tag, rel_hint=rel)
         if _write(out, src_text):
             stats["copied"] += 1
         else:
@@ -1515,8 +1588,13 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
     else:
         _pfx = ("[ERROR]" if (stats["failed"] and not stats["copied"])
                 else ("[WARN]" if stats["failed"] else "[OK]"))
-        print(f"{_pfx} export: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
-              f"{_tail_note}（目标 {dst}）")
+        _msg = (f"{_pfx} export: 写入 {stats['copied']} / 跳过 {stats['skipped']}"
+                f"{_tail_note}（目标 {dst}）")
+        # 通道纪律同 import：失败/告警走 stderr。
+        if _pfx == "[OK]":
+            print(_msg)
+        else:
+            print(_msg, file=sys.stderr)
     return stats
 
 
@@ -1889,7 +1967,8 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cmd == "read":
         path = scope_file(args.scope, args.project)
         if path is None:
-            print(f"[ERROR] 未知作用域: {args.scope}", file=sys.stderr)
+            print(f"[ERROR] 未知作用域或落点被拒（预置链接/跨轨）: {args.scope}",
+                  file=sys.stderr)
             return 2
         try:
             text = read_scope(args.scope, args.project, args.tail)
@@ -1987,9 +2066,10 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             return 1
         proj = data.setdefault("projects", {})
         pid = args.pid or derive_id(args.path)
-        if args.pid and not safe_segment(pid):
+        if args.pid and (not safe_segment(pid) or pid == "ids"):
             print("[ERROR] --id 只能是单层目录名（字母数字 _ - .；不能是 . / .. / 路径；"
-                  "不能是 con/NUL/com1 等 Windows 设备名；不能以点结尾）", file=sys.stderr)
+                  "不能是 con/NUL/com1 等 Windows 设备名；不能以点结尾；不能叫 ids"
+                  "——索引里 projects.ids 是保留键）", file=sys.stderr)
             return 2
         proj[pid] = {"path": os.path.abspath(os.path.expanduser(args.path))}
         data.setdefault("ids", {})[pid] = pid
