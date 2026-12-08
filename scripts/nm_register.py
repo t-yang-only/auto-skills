@@ -449,7 +449,12 @@ def hashlib_short(text: str) -> str:
 
 
 def get_task_claims(locks_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """读取所有活跃的任务锁"""
+    """读取所有活跃的任务锁（宽容口径）。
+
+    ⚠️ 只给「只读展示」用（看板、whoami、日志）。它把每个锁的读取/解析异常都吞掉，
+    因此无法区分「没有这个锁」和「这个锁坏了」。任何**据此放行**的判定都必须改用
+    read_task_claims_strict()——否则一个坏锁就等于一次静默放行。
+    """
     claims = {}
     for lock_file in locks_dir.glob("task_*.json"):
         try:
@@ -460,6 +465,66 @@ def get_task_claims(locks_dir: Path) -> Dict[str, Dict[str, Any]]:
         except Exception:
             pass
     return claims
+
+
+def read_task_claims_strict(locks_dir: Path):
+    """严格读取任务锁：返回 (claims, problems)。
+
+    与 get_task_claims 的差别只有一条，但很关键：**任何无法确认的锁都进 problems**，
+    绝不当成「没有这个锁」。调用方拿到非空 problems 时必须按「无法确认」处理，
+    不得再打印「可安全编辑」，也不得代为删除或清理这些锁（坏锁里可能就是别人的
+    活跃占用，自动清理等于替人释放）。
+    """
+    claims: Dict[str, Dict[str, Any]] = {}
+    problems: List[str] = []
+
+    if not locks_dir.exists():
+        problems.append("锁目录不存在: %s" % locks_dir)
+        return claims, problems
+    try:
+        lock_files = sorted(locks_dir.glob("task_*.json"))
+    except OSError as e:
+        problems.append("锁目录枚举失败: %s" % e)
+        return claims, problems
+
+    for lock_file in lock_files:
+        name = lock_file.name
+        try:
+            raw = lock_file.read_text(encoding="utf-8")
+        except OSError as e:
+            problems.append("锁不可读 %s: %s" % (name, e))
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError) as e:
+            problems.append("锁 JSON 损坏 %s: %s" % (name, e))
+            continue
+        if not isinstance(data, dict):
+            problems.append("锁内容不是对象 %s: %s" % (name, type(data).__name__))
+            continue
+
+        tid = data.get("task_id")
+        if not isinstance(tid, str) or not tid.strip():
+            problems.append("锁缺少合法 task_id %s: %r" % (name, tid))
+            continue
+
+        exp = data.get("expires_at_ts", 0)
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            problems.append("锁 expires_at_ts 类型非法 %s: %r" % (name, exp))
+            continue
+
+        files = data.get("files", [])
+        if files is None:
+            files = []
+        if isinstance(files, str):
+            files = [x.strip() for x in files.split(",") if x.strip()]
+        elif not isinstance(files, list) or not all(isinstance(x, str) for x in files):
+            problems.append("锁 files 字段非法 %s: %s" % (name, type(files).__name__))
+            continue
+        data["files"] = files
+        claims[tid] = data
+
+    return claims, problems
 
 
 def claim_task_atomic(
@@ -915,16 +980,32 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30) -> boo
             return False
 
 
-def check_file_conflicts_atomic(root: Path, files: str) -> Dict[str, Any]:
+def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) -> Dict[str, Any]:
     """
-    检查指定文件列表是否与其他 Agent 正在进行中的任务或文件锁冲突
+    检查指定文件列表是否与其他 Agent 正在进行中的任务或文件锁冲突。
+
+    strict=False（默认）：宽容口径，供只读展示/兼容旧调用方使用。
+    strict=True ：**放行判定专用**。任何无法确认的锁都会进 problems，并在返回值里
+                  带 confirmed=False；调用方在 confirmed 为假时不得放行。
+
+    为什么会打印「可安全编辑」却其实不安全：get_task_claims 把坏锁吞成「没有这个锁」，
+    于是剩余锁里没冲突就被判成无冲突。损坏的锁里可能正持有你要改的文件。
     """
     _, locks_dir = get_agent_paths(root)
     file_list = [f.strip() for f in files.split(",") if f.strip()]
     if not file_list:
-        return {"has_conflict": False, "conflicts": []}
+        # 没有要检查的文件：这是「无需检查」，不是「确认安全」，但仍可如实返回。
+        out_empty = {"has_conflict": False, "conflicts": []}
+        if strict:
+            out_empty["confirmed"] = True
+            out_empty["problems"] = []
+        return out_empty
 
-    claims = get_task_claims(locks_dir)
+    if strict:
+        claims, problems = read_task_claims_strict(locks_dir)
+    else:
+        claims, problems = get_task_claims(locks_dir), []
+
     now_ts = time.time()
     conflicts = []
 
@@ -941,10 +1022,14 @@ def check_file_conflicts_atomic(root: Path, files: str) -> Dict[str, Any]:
                     "expires_at": c.get("expires_at")
                 })
 
-    return {
+    result = {
         "has_conflict": len(conflicts) > 0,
         "conflicts": conflicts
     }
+    if strict:
+        result["confirmed"] = not problems
+        result["problems"] = problems
+    return result
 
 
 def cmd_whoami(root: Path):
@@ -1182,16 +1267,26 @@ def main():
         sys.exit(0 if ok else 1)
 
     elif args.action == "check-file":
-        res = check_file_conflicts_atomic(root=root, files=args.files)
+        # 放行判定必须走严格口径：不能因为某个锁坏了就当成「没有这个锁」。
+        # 退出码三态：0 = 确认无冲突；1 = 确定冲突；4 = 无法确认（复用既有的
+        # 协同异常类别，与排他锁等待超时同一档——两者都意味着「没进成临界区」）。
+        res = check_file_conflicts_atomic(root=root, files=args.files, strict=True)
         if res.get("has_conflict"):
             print(f"⚠️ 检测到 {len(res['conflicts'])} 处文件占用冲突：")
             for c in res["conflicts"]:
                 print(f"  - 任务: [{c['task_id']}] (持有者: {c['holder']}, 任务名: {c['task_name']})")
                 print(f"    冲突文件: {c['overlapping_files']} | 截止时间: {c['expires_at']}")
             sys.exit(1)
-        else:
-            print("✅ 检查通过：所选文件当前无任何 Agent 占用冲突，可安全编辑！")
-            sys.exit(0)
+        if not res.get("confirmed", True):
+            # 关键：这里绝不能打印「可安全编辑」。宁可让人去看一眼，也不放一个人进冲突区。
+            print("⚠️ 无法确认文件占用状态 —— 不能判定为安全，请勿据此放行编辑。", file=sys.stderr)
+            for p in res.get("problems", []):
+                print(f"  - {p}", file=sys.stderr)
+            print("  处理：检查锁目录下的损坏锁；确认无人在用后可显式 gc 回收过期锁。"
+                  "（本命令不会自动删除或清理任何锁）", file=sys.stderr)
+            sys.exit(4)
+        print("✅ 检查通过：所选文件当前无任何 Agent 占用冲突，可安全编辑！")
+        sys.exit(0)
 
     elif args.action == "whoami":
         cmd_whoami(root=root)
