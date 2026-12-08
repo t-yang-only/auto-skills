@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 REGISTRY = os.path.join(TOOLS, "registry.json")
 
-PASS, FAIL = [], []
+PASS, FAIL, SKIPS, NA = [], [], [], []
 
 # 路由档位夹具（第 [14] 段用它验证「CLI 与函数直调同档」）。
 # 这三条是**测试数据**，本不该出现在生产库里：route 每调一次都会写一行
@@ -61,6 +61,37 @@ from skill_contract import (  # noqa: E402
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append((name, detail))
     print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name, ("  -- " + detail) if detail else ""))
+
+
+def skip(name, detail=""):
+    """前置条件缺失、判据未执行：既不算通过也不算失败，独立记账并进退出码。
+
+    以前这些分支写的是 check(name, True)，把「没测」粉饰成「通过」——
+    环境一变（缺依赖 / 无数据库 / 未初始化私有层）就静默变绿，没人知道判据没跑。
+    """
+    if not detail:
+        FAIL.append((name, "SKIP 未写原因（不可审计，按失败处理）"))
+        print("  [FAIL] %s  -- SKIP 未写原因" % name)
+        return
+    SKIPS.append((name, detail))
+    print("  [SKIP] %s  -- %s" % (name, detail))
+
+
+def na(name, detail=""):
+    """此环境不适用：不算通过、不算失败，也不进退出码。
+
+    与 skip() 的分界是「该不该修环境」：
+      skip = 本机能满足却没满足（缺依赖、库该开却连不上）→ 进退出码，逼人处理；
+      na   = 本来就不该在这里测（新克隆没有私有层、功能在本机明确停用）。
+    """
+    if not detail:
+        # 没写原因的 N/A 与「把真判据悄悄改成 N/A」在输出上无法区分：
+        # N/A 不进退出码，所以这里必须 fail-closed。
+        FAIL.append((name, "N/A 未写原因（不可审计，按失败处理）"))
+        print("  [FAIL] %s  -- N/A 未写原因" % name)
+        return
+    NA.append((name, detail))
+    print("  [N/A]  %s  -- %s" % (name, detail))
 
 
 def has_bom(path):
@@ -678,15 +709,25 @@ def main():
             # 让它变空或缺失核心成员的改动都必须立即变红。
             _evo = pathlib.Path(ROOT) / ".evolution"
             _evo_core = ["config.yaml", "db_health.json", "README.md"]
-            _missing_core = [x for x in _evo_core if not (_evo / x).exists()]
-            check("私有进化区核心文件完好（防误删）", not _missing_core,
-                  "缺失: %s —— 若刚跑过 --deploy 请检查是否误用了会跟随链接的删除命令"
-                  % _missing_core)
-            # 目录级成员：允许为空目录，但目录本身要被创建出来
-            _evo_dirs = ["custom_skills", "secrets", "profile"]
-            _missing_dirs = [d for d in _evo_dirs if not (_evo / d).exists()]
-            check("私有进化区目录结构完整", not _missing_dirs,
-                  "缺失目录: %s" % _missing_dirs)
+            _present_core = [x for x in _evo_core if (_evo / x).exists()]
+            # 公开仓库的新克隆里 .evolution 存在但一个核心文件都没有（还没跑过首次向导）。
+            # 此时「防误删」没有保护对象：记成通过是粉饰，记成失败是把环境问题红给用户看。
+            # 只要出现过任意一个核心文件，就立刻回到严格口径——那时缺任何一个都是真删除。
+            if not _present_core:
+                na("私有进化区核心文件完好（防误删）",
+                   "私有层尚未初始化（新克隆未跑向导），无保护对象")
+                na("私有进化区目录结构完整",
+                   "私有层尚未初始化（新克隆未跑向导）")
+            else:
+                _missing_core = [x for x in _evo_core if not (_evo / x).exists()]
+                check("私有进化区核心文件完好（防误删）", not _missing_core,
+                      "缺失: %s —— 若刚跑过 --deploy 请检查是否误用了会跟随链接的删除命令"
+                      % _missing_core)
+                # 目录级成员：允许为空目录，但目录本身要被创建出来
+                _evo_dirs = ["custom_skills", "secrets", "profile"]
+                _missing_dirs = [d for d in _evo_dirs if not (_evo / d).exists()]
+                check("私有进化区目录结构完整", not _missing_dirs,
+                      "缺失目录: %s" % _missing_dirs)
     except Exception as e:
         check("部署副本与仓库同步", False, "无法导入 wizard_setup: %s" % e)
 
@@ -1083,14 +1124,36 @@ def main():
 
 def report():
     print("\n" + "=" * 72)
-    total = len(PASS) + len(FAIL)
+    executed = len(PASS) + len(FAIL)
+    declared = executed + len(SKIPS)
     if FAIL:
-        print("  验收：%d/%d 通过  —— 有 %d 项失败" % (len(PASS), total, len(FAIL)))
+        print("  验收：%d/%d 通过  —— 有 %d 项失败" % (len(PASS), declared, len(FAIL)))
         for name, detail in FAIL:
             print("    FAIL: %s  %s" % (name, detail))
         print("=" * 72)
         return 1
-    print("  验收：%d/%d 通过" % (len(PASS), total))
+    # 一条判据都没跑（executed==0）绝不能算通过：那只会出现在入口崩溃、
+    # 全量被 na()/skip() 吞掉、或收集逻辑失效时，退出 0 等于"什么都没测却说全绿"。
+    if executed == 0 and not SKIPS:
+        print("  验收：0 条判据被执行 —— 零账本不算通过（检查入口/收集逻辑）")
+        print("=" * 72)
+        return 1
+    if NA:
+        print("  （另有 %d 项判据在此环境不适用，已逐个标注 [N/A]）" % len(NA))
+    if SKIPS:
+        # 分母必须含未执行的判据，"5/5 通过 —— 有 3 项缺失"会被读成全绿。
+        print("  验收：%d/%d 通过  —— 有 %d 项前置条件缺失、判据未执行"
+              % (len(PASS), declared, len(SKIPS)))
+        for name, detail in SKIPS:
+            print("    SKIP: %s  %s" % (name, detail))
+        print("  （跳过不计入通过；确认本机确实无法满足可加 --allow-skip 放行）")
+        print("=" * 72)
+        if "--allow-skip" in sys.argv:
+            print("  [WARN] --allow-skip：跳过项按放行处理（%d 项仍未执行）" % len(SKIPS))
+            return 0
+        return 3
+    print("  验收：%d/%d 通过%s" % (len(PASS), declared,
+          ("（%d 项 N/A）" % len(NA)) if NA else ""))
     print("=" * 72)
     return 0
 
