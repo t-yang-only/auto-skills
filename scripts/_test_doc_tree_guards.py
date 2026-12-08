@@ -206,7 +206,10 @@ def main() -> int:
             else:
                 first = fails[0]
                 print(f"[ OK ] #{idx} {name}")
-                print(f"         {first[:110]}")
+                # 演示行必须与"真失败"在输出上可区分：直接重打 "FAIL:" 会让
+                # "rc=0 但输出含 FAIL:" 成为无法机器判定的状态，而"只看 rc"正是
+                # 被绕过的判据。改用独立前缀后，门禁可以要求"rc==0 时不得有裸 FAIL:"。
+                print(f"         EXPECT-FAIL: {first[len('FAIL:'):].strip()[:100]}")
         finally:
             shutil.rmtree(repo.parent, ignore_errors=True)
 
