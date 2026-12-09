@@ -88,6 +88,9 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
         if _dec == s:
             break
         s = _dec
+    # 解码到上限后必须再抹一遍：最后一轮 unquote 可能刚好把参数名/令牌解成明文。
+    for _rx, _rep in _REDACT_RULES:
+        s = _rx.sub(_rep, s)
     try:
         _lim = int(limit)
     except (TypeError, ValueError):
@@ -310,7 +313,7 @@ def pull_private_evolution() -> bool:
         before=before or None,
         after=after or None,
         files=len(changed_files),
-        error=(err or out)[:300] if code != 0 else None,
+        error=redact_for_notify((err or out), 300) if code != 0 else None,
     )
     return code == 0
 
@@ -738,7 +741,8 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         if code != 0:
             print(f"[!] git commit 失败: {err}")
             print(f"[!] commit 失败详情: {err}", file=sys.stderr, flush=True)
-            journal_record("repo.push", ok=False, stage="commit", error=err[:300])
+            journal_record("repo.push", ok=False, stage="commit",
+                       error=redact_for_notify(err, 300))
             _set_sync_state("失败：本地提交未成功")
             return False
         # 提取 commit sha
@@ -841,7 +845,8 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             print("   💡 提示: 请确保已为私有远端配置好 SSH 密钥或凭据认证。")
             # --auto 的 stdout 被扔进 DEVNULL，错误只 print 就被吞了：
             # 必须同时进 stderr（落到 sync_auto.log），否则事后完全查不出为什么没推上去。
-            print(f"[!] push 失败详情: {push_err or push_out}", file=sys.stderr, flush=True)
+            print(f"[!] push 失败详情: {redact_for_notify(push_err or push_out, 300)}",
+                  file=sys.stderr, flush=True)
             _set_sync_state("失败：推送到私有远端未成功")
     else:
         print("💡 [提示] 当前尚未配置私有远端 Git 地址 (可通过 --set-remote <url> 绑定)。本地私有版本已提交就绪。")
@@ -909,7 +914,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # 标题与正文都来自纯函数 build_sync_notification：两个分支都脱敏（远端
             # URL 可能内嵌凭据、git 错误可能回显令牌），失败分支不说「已同步」。
             title, desp = build_sync_notification(
-                message=message, commit_sha=commit_sha, remote_url=remote_url,
+                message=redact_for_notify(message, 200), commit_sha=commit_sha, remote_url=remote_url,
                 sync_ok=_sync_ok, push_err=push_err or "", push_out=push_out or "")
             _rep = broadcast_message(title=title, desp=desp, tags="私有同步|进化")
             # 渠道级失败只记在返回值里、且明细打在 stdout —— 而 --auto 模式下 stdout

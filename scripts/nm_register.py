@@ -284,7 +284,7 @@ class FileMutex:
         if holder and holder.get("pid") is not None:
             alive = _pid_alive(holder["pid"])
             if alive is False:
-                return self._unlink_quiet()
+                return self._reclaim_verified(holder.get("token"))
 
             if alive is True:
                 if age is not None and age > self.HARD_LIMIT:
@@ -300,7 +300,7 @@ class FileMutex:
 
         # 无法判定持有者存活（老格式 / 权限不足 / 内容损坏）：按年龄兜底
         if age is not None and age > self.MIN_STEAL_AGE:
-            return self._unlink_quiet()
+            return self._reclaim_verified(holder.get("token") if holder else None)
         return False
 
     def _unlink_quiet(self) -> bool:
@@ -309,6 +309,46 @@ class FileMutex:
             return True
         except Exception:
             return False
+
+    def _reclaim_verified(self, expected_token) -> bool:
+        """只回收「我们判定过的那一把」：先原子改名移出，再核对 token。
+
+        直接 unlink 的问题：判定「已死」到真正删除之间存在窗口，另一个进程可能
+        已经删掉旧锁并写入自己的新锁 —— 那时 unlink 删的是别人的活锁，两个进程
+        都会认为自己持有协调锁（codex 第 10 轮 BLOCKER）。改名是原子的，且改完
+        再核对内容，能保证只删掉自己看过的那一把。
+        """
+        tmp = self.lock_path.with_name(
+            self.lock_path.name + ".reclaim-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
+        try:
+            os.replace(str(self.lock_path), str(tmp))
+        except FileNotFoundError:
+            return False                      # 别人先动了：回主循环重试获取
+        except Exception:
+            return False
+        got = None
+        try:
+            got = json.loads(tmp.read_text(encoding="utf-8")).get("token")
+        except Exception:
+            got = None
+        if got == expected_token:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+            return True
+        # 移走的是别人的新锁：放回去，绝不删除。
+        if not self.lock_path.exists():
+            try:
+                os.replace(str(tmp), str(self.lock_path))
+            except Exception:
+                pass
+        else:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+        return False
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.acquired:
@@ -599,10 +639,14 @@ def claim_task_atomic(
     task_id: Optional[str] = None,
     files: str = "",
     ttl_minutes: int = DEFAULT_LEASE_MINUTES,
-    force: bool = False
+    force: bool = False,
+    lease: str = ""
 ) -> Dict[str, Any]:
     """
     原子认领任务。若该任务已被其他活跃 Agent 抢占且未超时，直接拒绝！
+
+    租约：claim 会打印 `lease=<id>`。同一任务续约、完成、释放、续期都要把该值
+    用 `--lease` 传回；不带或与锁内不符会被拒绝（client 只是标签，不能证明持有权）。
     """
     agent_dir, locks_dir = get_agent_paths(root)
     init_workspace_files(agent_dir)
@@ -698,6 +742,21 @@ def claim_task_atomic(
             _prev = None
         if _prev is not None and not file_list and isinstance(_prev.get("files"), list):
             file_list = [x for x in _prev["files"] if isinstance(x, str)]
+        # 同一 client 只是一句自报的标签（CLI 默认都是 CODE）：两个独立调用先后认领
+        # 同一活任务时，不能凭「client 相同」就当成续约。活跃锁必须出示当前租约，
+        # 否则拒绝；显式 --force 接管一律换新租约（codex 第 10 轮 BLOCKER）。
+        _lease_in = (lease or "").strip()
+        if _prev is not None and not force:
+            _prev_exp = float(_prev.get("expires_at_ts") or 0)
+            _prev_lk = str(_prev.get("lease_id") or "")
+            if now_ts < _prev_exp and _prev_lk and _lease_in != _prev_lk:
+                return _reg({
+                    "success": False,
+                    "task_id": tid,
+                    "status": "LEASE_REQUIRED",
+                    "message": ("❌ 【认领被拒绝】任务 [%s] 已有活跃锁。续约请带 --lease "
+                                "（认领时打印的 lease_id）；确要接管请用 --force。" % tid),
+                })
         # 无论本次是否声明了文件，都先严格读一遍锁目录：自己这个 task 的旧锁若是
         # 「无法确认」状态（NaN/坏 JSON/坏编码），直接覆盖等于替别人释放占用。
         all_claims, claim_problems = read_task_claims_strict(locks_dir)
@@ -733,7 +792,7 @@ def claim_task_atomic(
             for other_key, other_c in all_claims.items():
                 # 只跳过「本次将要写的这一把」，同一 task_id 的其它锁仍要逐把判定：
                 # 按 task_id 整批跳过会漏掉历史遗留的有效锁。
-                if other_key.split("#", 1)[-1].lower() == _target_lock.lower():
+                if str(other_key).rsplit("#", 1)[-1].lower() == _target_lock.lower():
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])
@@ -780,7 +839,8 @@ def claim_task_atomic(
             _prev_active = bool(_prev) and float((_prev or {}).get("expires_at_ts") or 0) > now_ts
         except (TypeError, ValueError):
             _prev_active = False
-        _lease_id = _prev_lease if (_prev_lease and _prev_active) else os.urandom(8).hex()
+        _lease_id = (_prev_lease if (_prev_lease and _prev_active and _lease_in == _prev_lease)
+                     else os.urandom(8).hex())
         claim_info = {
             "task_id": tid,
             "task_name": task_name,
@@ -957,6 +1017,17 @@ def complete_task_atomic(
 
     with coordination_lock:
         lock_file = locks_dir / f"task_{tid}.json"
+        if not lock_file.exists():
+            print("[!] 任务 [%s] 没有活跃锁：done 只用于结束自己认领的任务" % tid)
+            return False
+        try:
+            _pre_done = json.loads(lock_file.read_text(encoding="utf-8"))
+        except Exception as _e:
+            print("[!] 任务 [%s] 的锁无法解析，拒绝落账：%s" % (tid, _e))
+            return False
+        if time.time() >= float(_pre_done.get("expires_at_ts") or 0):
+            print("[!] 任务 [%s] 的租约已过期，拒绝落账；请重新认领" % tid)
+            return False
         if lease and not lock_file.exists():
             # 带着租约来「完成」却没有锁：锁可能已被接管或被释放。此时落账等于
             # 把别人的任务标成自己完成（codex/agy 第 9 轮）。
@@ -1151,6 +1222,9 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
                           % (tid, lease, _lk))
                     return False
             now_ts = time.time()
+            if now_ts >= float(curr.get("expires_at_ts") or 0):
+                print("[!] 任务 [%s] 的租约已过期，不能续期；请重新认领" % tid)
+                return False
             old_exp = curr.get("expires_at_ts", now_ts)
             base_ts = max(now_ts, old_exp)
             new_ts = base_ts + (extend_minutes * 60)
@@ -1365,6 +1439,7 @@ def main():
     p_claim.add_argument("--ttl", type=int, default=DEFAULT_LEASE_MINUTES,
                          help=f"租约有效时长分钟 (默认 {DEFAULT_LEASE_MINUTES})")
     p_claim.add_argument("--force", action="store_true", help="强制抢占接管任务")
+    p_claim.add_argument("--lease", default="", help="续约已持有任务时必填（上次认领打印的 lease_id）")
 
     # 2. done 任务完成
     p_done = subparsers.add_parser("done", parents=[root_parser], help="完成任务并释放排他锁")
@@ -1417,7 +1492,8 @@ def main():
             task_id=args.task_id,
             files=args.files,
             ttl_minutes=args.ttl,
-            force=args.force
+            force=args.force,
+            lease=getattr(args, "lease", ""),
         )
         if not res.get("success"):
             print(res.get("message"))
