@@ -238,8 +238,13 @@ def _redact_kv(text: str, enc_nl: int = 0) -> str:
                 if ch == quote:
                     # 紧跟字符不是值终止符 -> 这个引号本身就是值的一部分
                     # （`{"token": "A%22MARK"}` 解码后 `A"MARK`，codex 第 11 轮 HIGH）。
+                    # 空格是弱信号：`redact_for_notify` 会先整体解码，值里的 `%22` 这时
+                    # 已经是真引号（`{"token":"A%22 TAIL"}` -> `A" TAIL`），它后面恰好是
+                    # 空格、真正的闭引号在行尾。同一行后面还有引号 => 这个是值内部引号，
+                    # 继续往下扫，否则尾巴会留成明文（codex 第 12 轮 HIGH）。
                     _nx = text[j + 1:j + 2]
-                    if _nx and _nx not in " \t\r\n,;:)]}&#|/>\\":
+                    _weak_close = _nx in (" ", "\t") and quote in text[j + 1:line_end]
+                    if (_nx and _nx not in " \t\r\n,;:)]}&#|/>\\") or _weak_close:
                         j += 1
                         continue
                     closed = j
