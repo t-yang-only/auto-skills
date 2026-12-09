@@ -93,8 +93,12 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
         s = _rx.sub(_rep, s)
     # 到上限仍有百分号 + 敏感词：说明多重编码没解完，半解码结果会把「参数名已编码、
     # 值已明文」的密钥原样带出去。此时整条隐去，绝不输出半解码结果。
-    if "%" in s and re.search(
-            r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", s):
+    try:
+        _still_encoded = _up.unquote(s) != s
+    except Exception:
+        _still_encoded = False
+    if _still_encoded or ("%" in s and re.search(
+            r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", s)):
         return "[诊断疑似含多重编码凭据，已整条隐去]"
     try:
         _lim = int(limit)
@@ -742,7 +746,8 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
 
     commit_sha = ""
     if has_changes:
-        code, commit_out, err = run_git_cmd(["commit", "-m", message], EVOLUTION_DIR)
+        _safe_message = redact_for_notify(message, 200)
+        code, commit_out, err = run_git_cmd(["commit", "-m", _safe_message], EVOLUTION_DIR)
         if code != 0:
             _cmsg = redact_for_notify(err, 300)
             print(f"[!] git commit 失败: {_cmsg}")
@@ -754,7 +759,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         # 提取 commit sha
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
         commit_sha = c_sha if c_code == 0 else "HEAD"
-        print(f"[OK] 私有进化内容已提交: {message} ({commit_sha})")
+        print(f"[OK] 私有进化内容已提交: {redact_for_notify(message, 200)} ({commit_sha})")
     else:
         print("[*] 私有进化工作区整洁，无待提交改动。")
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
@@ -895,7 +900,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             if receipt.get("pushed_projects"):
                 print(f"[OK] 项目登记：{receipt['pushed_projects']} 个项目的推送回执已记录")
         except Exception as _e:
-            print(f"[WARN] 项目登记回执写入失败（同步本身已成功）: {_e}")
+            print(f"[WARN] 项目登记回执写入失败（同步本身已成功）: {redact_for_notify(_e, 300)}")
 
         # 回执这段落盘必然让工作区再脏一次（journal 一条 + registry 事件/索引若干）。
         # 不补这一步，就只剩「数据上去了、回执留在本机」，本机与 origin 永远差几行。

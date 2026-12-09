@@ -216,6 +216,8 @@ class FileMutex:
         self.poll_interval = poll_interval
         self.acquired = False
         self.token = f"{os.getpid()}-{time.time():.6f}-{random.randint(0, 1 << 30)}"
+        self._observed_raw = None
+        self._restore_error = None
 
     # ---- 锁文件读写 ----
     def _read_holder(self) -> Optional[Dict[str, Any]]:
@@ -319,6 +321,15 @@ class FileMutex:
                     reclaimed = self._try_reclaim_locked()
             finally:
                 self._release_guard(guard)
+            if self._restore_error is not None:
+                # 回收时把别人的锁移走了却放不回去：此时 lock_path 为空，
+                # 继续循环等于「凭空获得」一把锁。必须停手，把 tmp 保留下来。
+                _tmp, _why = self._restore_error
+                raise TimeoutError(
+                    "⚠️ 回收僵锁失败：移出的锁无法放回（%s）。\n"
+                    "    已保留副本: %s\n"
+                    "    💡 请人工确认后把它移回 %s，再重试。"
+                    % (_why, _tmp, self.lock_path))
             if reclaimed:
                 continue
             if time.time() - start > self.timeout:
@@ -351,6 +362,10 @@ class FileMutex:
         if holder and holder.get("pid") is not None:
             alive = _pid_alive(holder["pid"])
             if alive is False:
+                try:
+                    self._observed_raw = self.lock_path.read_bytes()
+                except Exception:
+                    return False
                 return self._reclaim_verified(holder.get("token"))
 
             if alive is True:
@@ -366,6 +381,10 @@ class FileMutex:
                 return False     # 活着 → 不抢，继续 poll
 
         if age is not None and age > self.MIN_STEAL_AGE:
+            try:
+                self._observed_raw = self.lock_path.read_bytes()
+            except Exception:
+                return False
             return self._reclaim_verified(holder.get("token") if holder else None)
         return False
 
@@ -395,34 +414,25 @@ class FileMutex:
             got = None
         ok = (got == expected_token)
         if ok and expected_token is None:
-            # expected_token=None 表示「老格式 / 内容不可解析」。空文件且仍很新
-            # 只能解释为别人刚 O_CREAT 还没写完——放回，绝不删（None==None 误删）。
-            if not raw.strip():
-                try:
-                    age = time.time() - tmp.stat().st_mtime
-                except Exception:
-                    age = 0.0
-                if age <= self.MIN_STEAL_AGE:
-                    ok = False
+            # 无 token 时不能用两个缺失值证明同一性：必须与「决策时读过的那一份」
+            # 逐字节相同（老格式 pid:42;time:1 与刚建的空文件都不是同一份）。
+            ok = bool(self._observed_raw is not None and raw == self._observed_raw)
         if ok:
             try:
                 tmp.unlink()
             except Exception:
                 pass
             return True
-        # 放回：link 在目标已存在时失败（不覆盖），随后删掉 tmp。
+        # 放回只允许 os.link：目标已存在即失败，绝不覆盖第三方（含未装本版
+        # 伴生锁的旧进程）新建的锁。不支持硬链接时 fail-closed：
+        # 保留 tmp、记下失败，由调用方中止获取（绝不 unlink 掉唯一副本）。
         try:
             os.link(str(tmp), str(self.lock_path))
         except FileExistsError:
             pass
-        except OSError:
-            # 不支持硬链接（跨卷等）：守卫仍持有，存在性检查 + replace 是安全的。
-            if not self.lock_path.exists():
-                try:
-                    os.replace(str(tmp), str(self.lock_path))
-                    return False
-                except Exception:
-                    pass
+        except OSError as _le:
+            self._restore_error = (str(tmp), str(_le))
+            return False
         try:
             tmp.unlink()
         except Exception:
@@ -610,9 +620,15 @@ def _valid_ts(exp) -> bool:
     if isinstance(exp, bool) or not isinstance(exp, (int, float)):
         return False
     try:
-        return math.isfinite(float(exp))
+        _f = float(exp)
     except (OverflowError, ValueError):
         return False
+    if not math.isfinite(_f):
+        return False
+    # 有限但过大的值（1e100）能过 isfinite，却会在 datetime.fromtimestamp /
+    # 平台时间函数上抛 OverflowError。限定在 1970..3000 年之间：
+    # 早于 0 是历史坏值，晚于 3000 年没有任何租约语义。
+    return 0 <= _f <= 32503680000.0
 
 
 def read_task_claims_strict(locks_dir: Path):
@@ -810,7 +826,7 @@ def claim_task_atomic(
                         "message": msg
                     })
                 else:
-                    if now_ts >= expires_at:
+                    if _valid_ts(curr.get("expires_at_ts")) and now_ts >= expires_at:
                         print(f"[*] 任务 [{tid}] 原持有者【{holder}】的租约已超时，执行自动回收并重新认领...")
             except Exception:
                 pass
