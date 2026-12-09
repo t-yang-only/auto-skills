@@ -387,37 +387,41 @@ def _redact_once(text: str) -> str:
 _AMBIG_PLACEHOLDER = "[诊断含凭据或编码边界不确定，已整条隐去]"
 
 
-_B64URL_SEG = re.compile(r"^[A-Za-z0-9_\-]+$")
+_B64URL_RUN = re.compile(r"[A-Za-z0-9_\-]+")
 
 
 def _looks_like_jwt(text: str) -> bool:
-    """点分三段里**任意连续三字段**都可能是 JWT——头段解出来是 JSON 就算。
+    """任意三个由 `.` 相连的 base64url 串，头段解出来是 JSON 就算 JWT。
 
-    不能用 finditer 找「头段.载荷.签名」：`release.<JWT>` 这种点号前缀会让第一次
-    匹配吃掉 `release.<头段>.<载荷段>`，扫描越过真正的头段，整条 JWT 原样外发
-    （codex 第 21 轮）。所以按空白切成 token，再在每个 token 里按点分字段滑窗。
+    为什么不用一条匹配整条 JWT 的正则：
+      * 非重叠 finditer 会被点号前缀带偏（`release.<JWT>`，codex 第 21 轮）；
+      * 要求每段「纯 base64url」时，引号/括号/尾逗号/URL 路径贴在边缘就会整窗跳过
+        （codex 第 22 轮）。
+    所以先把文本里所有 base64url 串抽出来，再看相邻三个是否恰好被 `.` 连起来。
     """
     if text.count(".") < 2:
         return False
+    runs = [(m.start(), m.end(), m.group(0)) for m in _B64URL_RUN.finditer(text)]
+    if len(runs) < 3:
+        return False
     import base64 as _b64
-    for tok in re.split(r"\s+", text):
-        if tok.count(".") < 2:
+    for i in range(len(runs) - 2):
+        a, b, c = runs[i], runs[i + 1], runs[i + 2]
+        # 相邻三个串必须正好隔着一个 `.`（中间没有别的字符）
+        if text[a[1]:a[1] + 1] != "." or text[b[1]:b[1] + 1] != ".":
             continue
-        parts = tok.split(".")
-        for k in range(len(parts) - 2):
-            _h, _p, _s = parts[k], parts[k + 1], parts[k + 2]
-            if len(_h) < 2 or not _p or not _s:
-                continue
-            if not (_B64URL_SEG.match(_h) and _B64URL_SEG.match(_p)
-                    and _B64URL_SEG.match(_s)):
-                continue
-            try:
-                _dec = _b64.urlsafe_b64decode(
-                    _h + "=" * (-len(_h) % 4)).decode("utf-8", "ignore").strip()
-            except Exception:
-                continue
-            if _dec.startswith("{"):
-                return True
+        if b[0] != a[1] + 1 or c[0] != b[1] + 1:
+            continue
+        h = a[2]
+        if len(h) < 2:
+            continue
+        try:
+            _dec = _b64.urlsafe_b64decode(
+                h + "=" * (-len(h) % 4)).decode("utf-8", "ignore").strip()
+        except Exception:
+            continue
+        if _dec.startswith("{"):
+            return True
     return False
 
 
