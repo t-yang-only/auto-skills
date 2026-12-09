@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""第 12 轮加固判据：协调锁回收 / 含 # 的任务 ID / 非法过期时间 / force 换租约。
+
+只依赖标准库与 nm_register；全部在临时目录里跑，不碰真实台账。
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+from pathlib import Path
+
+# 隔离旁路：这三个模块一旦被真实导入，claim/done 会写 .evolution 下的登记、
+# 技能统计与数据库失败记录（codex 第 3 轮 MED）。测试只验证锁与校验逻辑，
+# 它们全部替换成空实现——判据运行的唯一副作用是临时目录。
+# 静态隔离记号：账本落点指向临时目录（L10 要求「提及 nm_register 的套件」
+# 必须自带隔离记号，空实现不是该门禁认可的隔离方式）。
+os.environ["AUTO_SKILLS_STATS_DIR"] = str(
+    Path(tempfile.mkdtemp(prefix="r12_stats_")) / "stats")
+for _mod_name in ("db_sync", "project_registry", "skill_usage"):
+    _stub = types.ModuleType(_mod_name)
+    sys.modules[_mod_name] = _stub
+sys.modules["db_sync"].record_task_claim_db = lambda *a, **k: None
+sys.modules["db_sync"].record_task_done_db = lambda *a, **k: None
+sys.modules["db_sync"].record_tool_trace_db = lambda *a, **k: None
+sys.modules["project_registry"].detect_project = lambda *a, **k: None
+sys.modules["project_registry"].hook_claim = lambda *a, **k: None
+sys.modules["project_registry"].hook_release = lambda *a, **k: None
+sys.modules["project_registry"].flush_push = lambda *a, **k: {}
+sys.modules["skill_usage"].maybe_auto_sync = lambda *a, **k: None
+sys.modules["skill_usage"].record_invocation = lambda *a, **k: None
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nm_register as nm
+
+FAILS = []
+
+
+def ck(name, cond, extra=""):
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else " :: " + str(extra)))
+    if not cond:
+        FAILS.append(name)
+
+
+def main():
+    root = Path(tempfile.mkdtemp(prefix="r12_nm_"))
+    _, locks = nm.get_agent_paths(root)
+    locks.mkdir(parents=True, exist_ok=True)
+    lk = locks / "task_coordination.lock"
+
+    # 1) 空且很新的锁：绝不能因 None == None 被误删
+    lk.write_text("", encoding="utf-8")
+    try:
+        with nm.FileMutex(lk, timeout=0.4):
+            ck("空新锁未被抢走", False, "意外获得了锁")
+    except TimeoutError:
+        ck("空新锁未被抢走", True)
+    ck("空新锁仍存在", lk.exists())
+
+    # 2) 空且已老：按无主兜底回收
+    old = time.time() - 120
+    os.utime(str(lk), (old, old))
+    try:
+        with nm.FileMutex(lk, timeout=2.0):
+            pass
+        ck("老空锁被回收并获取", True)
+    except TimeoutError as e:
+        ck("老空锁被回收并获取", False, e)
+    ck("释放后锁已删除", not lk.exists())
+
+    # 3) 互斥仍然成立
+    a = nm.FileMutex(lk, timeout=2.0)
+    a.__enter__()
+    try:
+        b = nm.FileMutex(lk, timeout=0.3)
+        try:
+            b.__enter__()
+            ck("并发互斥", False, "B 抢到了")
+        except TimeoutError:
+            ck("并发互斥", True)
+        finally:
+            if b.acquired:
+                b.__exit__(None, None, None)
+    finally:
+        a.__exit__(None, None, None)
+
+    # 4) 任务 ID 本身含 #：续领不得被自己挡成 FILE_CONFLICT
+    r1 = nm.claim_task_atomic(root, "含井号任务", "C1", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30)
+    ck("claim #1", r1.get("success") is True, r1)
+    lease1 = r1.get("lease_id")
+    r2 = nm.claim_task_atomic(root, "含井号任务", "C1", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, lease=lease1)
+    ck("含#任务可续领", r2.get("success") is True, r2)
+    ck("续领复用租约", r2.get("lease_id") == lease1, (r2.get("lease_id"), lease1))
+
+    # 5) force 接管必须换新租约（即使带着正确旧租约）
+    r3 = nm.claim_task_atomic(root, "含井号任务", "C2", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, force=True)
+    ck("force 接管成功", r3.get("success") is True, r3)
+    ck("force 换新租约", bool(r3.get("lease_id")) and r3.get("lease_id") != lease1,
+       (r3.get("lease_id"), lease1))
+    r4 = nm.claim_task_atomic(root, "含井号任务", "C2", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, force=True,
+                              lease=r3.get("lease_id"))
+    ck("force+正确租约仍换新",
+       r4.get("lease_id") not in (None, lease1, r3.get("lease_id")),
+       (r4.get("lease_id"), r3.get("lease_id")))
+
+    # 6) done / renew：非法 expires_at_ts 必须拒绝且不抛未捕获异常
+    lockf = locks / "task_bad.json"
+    for val, tag in ((float("nan"), "NaN"), ("oops", "字符串"), (None, "None")):
+        lockf.write_text(json.dumps({"task_id": "BAD", "expires_at_ts": val,
+                                     "files": []}), encoding="utf-8")
+        try:
+            ck("done 拒绝非法 ts(%s)" % tag,
+               nm.complete_task_atomic(root, "BAD", "x") is False)
+        except Exception as e:  # noqa: BLE001
+            ck("done 拒绝非法 ts(%s)" % tag, False, "异常 %s" % e)
+    lockf.write_text(json.dumps(["not", "dict"]), encoding="utf-8")
+    try:
+        ck("done 拒绝非对象锁", nm.complete_task_atomic(root, "BAD", "x") is False)
+    except Exception as e:  # noqa: BLE001
+        ck("done 拒绝非对象锁", False, "异常 %s" % e)
+
+    lockf.write_text(json.dumps({"task_id": "BAD", "expires_at_ts": float("nan"),
+                                 "files": []}), encoding="utf-8")
+    try:
+        ck("renew 拒绝 NaN", nm.renew_task_atomic(root, "BAD", 30) is False)
+    except Exception as e:  # noqa: BLE001
+        ck("renew 拒绝 NaN", False, "异常 %s" % e)
+
+    # 7) 新建租约：超大 TTL 必须在写盘前被拒，不得抛 OverflowError/OSError
+    try:
+        lockf.unlink()          # 清掉上一段故意留的坏锁：它会让严格读取先行拦截
+    except OSError:
+        pass
+    for ttl in (10 ** 30, 600_000_000, 0, -5):
+        try:
+            r = nm.claim_task_atomic(root, "ttl", "C1", task_id="TTL_BAD",
+                                     files="", ttl_minutes=ttl)
+            ck("拒绝非法 TTL %r" % (ttl,),
+               r.get("success") is not True and r.get("status") == "INVALID_TTL", r)
+        except Exception as e:  # noqa: BLE001
+            ck("拒绝非法 TTL %r" % (ttl,), False, "异常 %r" % e)
+
+    # 8) 释放：短暂守卫竞争必须重试成功；一直拿不到才保留锁
+    rel = locks / "task_rel.json"
+    m = nm.FileMutex(rel, timeout=1.0)
+    m.__enter__()
+    _real_guard = m._acquire_guard
+    _calls = {"n": 0}
+
+    def _flaky():
+        _calls["n"] += 1
+        return None if _calls["n"] <= 5 else _real_guard()
+
+    m._acquire_guard = _flaky
+    m.__exit__(None, None, None)
+    ck("短暂竞争后仍释放", not rel.exists(), "guard calls=%d" % _calls["n"])
+
+    rel.write_text("x", encoding="utf-8")
+    m2 = nm.FileMutex(rel, timeout=1.0)
+    m2.acquired = True
+    m2._acquire_guard = lambda: None
+    m2.__exit__(None, None, None)
+    ck("无守卫时不删锁", rel.exists())
+
+    # 9) 结构化脱敏：整段值（含空格 / 转义引号 / 逗号分号）
+    import sync_evolution as se
+    for _s in ('{"password":"first DEMOONLY"}',
+               '{"password":"a\\"b DEMOONLY"}',
+               '{\\"password\\":\\"first DEMOONLY\\"}',
+               "token: first, DEMOONLY",
+               "token:'first DEMOONLY'",
+               'token: "a\\"b DEMOONLY"'):
+        _out = se.redact_for_notify(_s, 300)
+        ck("整段遮蔽 %s" % _s[:18], "DEMOONLY" not in _out, _out)
+    _bs = "\\" * 3
+    _multi = "{" + _bs + '"password' + _bs + '":' + _bs + '"first DEMOONLY' + _bs + '"' + "}"
+    ck("整段遮蔽 三反斜杠转义",
+       "DEMOONLY" not in se.redact_for_notify(_multi, 300))
+
+    print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
+    return 1 if FAILS else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
