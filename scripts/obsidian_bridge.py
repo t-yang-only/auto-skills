@@ -550,11 +550,18 @@ def main():
         changes.append(f"访问密钥已更新为: {mask_token(cfg['access_token'])}")
 
     if args.auto_detect:
-        new_detected = auto_detect_obsidian_env(
-            explicit_vault=cfg.get("vault_path"),
-            explicit_online_url=cfg.get("online_url"),
-            explicit_token=cfg.get("access_token")
-        )
+        # 配置里存下来的空串表示「没设」。原样传给 auto_detect 会被当成显式路径，
+        # 于是 --auto-detect 抛 ValueError（Path("")==cwd 那一类问题的入口）。
+        try:
+            new_detected = auto_detect_obsidian_env(
+                explicit_vault=(cfg.get("vault_path") or "").strip() or None,
+                explicit_online_url=(cfg.get("online_url") or "").strip() or None,
+                explicit_token=(cfg.get("access_token") or "").strip() or None
+            )
+        except ValueError as _ve:
+            print("[ERROR] 自动探测失败：%s" % _ve)
+            print("        请用 --set-vault <路径> 指定明确的知识库目录，或清空该配置后重试。")
+            return 2
         cfg.update(new_detected)
         modified = True
 

@@ -252,6 +252,15 @@ def _stage_all(memory_sync_on: bool) -> None:
     if not memory_sync_on:
         args += ["--", ".", MEMORY_EXCLUDE_PATHSPEC]
     run_git_cmd(args, EVOLUTION_DIR)
+    # 凭据类路径永远不进暂存面。.git/info/exclude 只挡未跟踪文件：已经进过索引的
+    # secrets/ 或 obsidian_sync/config.json 仍会被这次 add -A 留在提交树里。
+    # `-f` 必需（索引里内容与 HEAD 不同时 git rm --cached 会拒绝执行）。
+    code, out, err = run_git_cmd(
+        ["rm", "-r", "-f", "--cached", "--ignore-unmatch", "--",
+         "secrets", "obsidian_sync/config.json"], EVOLUTION_DIR)
+    if code != 0:
+        print("[!] 从索引移除凭据路径失败：%s" % ((err or out).strip()),
+              file=sys.stderr, flush=True)
 
 
 def _status_porcelain(memory_sync_on: bool, short: bool = False):
@@ -655,13 +664,24 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             else:
                 push_err = ("%s | pull --rebase 失败 (rc=%s)" % (push_err, _rb))[:300]
         if code == 0:
-            print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
             push_success = True
             # 以「远端引用真的动了」为准，而不是猜：首次推送/ahead 算错都能被这一步兜住。
             _lr2, _lo2, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
-            if _lr2 == 0 and (_lo2 or "").strip():
+            _post_ok = _lr2 == 0 and bool((_lo2 or "").strip())
+            if _post_ok:
                 _post_remote = _lo2.split()[0]
                 _remote_moved = bool(_post_remote and _post_remote != _pre_remote)
+            if _post_ok and not _remote_moved:
+                # push rc=0 但远端引用原地不动 = 本来就是最新的（up to date）。
+                # 把它说成「成功推送」会让「没东西可推」与「真的推上去了」在日志里
+                # 长得一模一样——事后排查时根本分不清。
+                print("🎉 [OK] 私有远端已是最新（本轮没有新提交需要上传）")
+            elif not _post_ok:
+                # 探测失败不是「已推送」：明确标注未做引用比对，避免拿 rc=0 当证据。
+                print("🎉 [OK] 推送命令返回 0（远端探测失败，未做引用比对，"
+                      "请用 git ls-remote 自行确认）")
+            else:
+                print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
         else:
             print(f"⚠️ [WARN] 私有远端推送提示: {push_err or push_out}")
             print("   💡 提示: 请确保已为私有远端配置好 SSH 密钥或凭据认证。")
