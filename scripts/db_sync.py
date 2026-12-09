@@ -1416,22 +1416,46 @@ def _notify(title: str, body: str) -> None:
     使用者看到的是「功能没生效但没有任何信号」。改为 best-effort 继续，
     但失败必须打到 stderr。
     """
+    def _emit(msg: str) -> None:
+        """诊断输出：stderr 为 None（pythonw 无控制台）或写不进去都不能逸出。"""
+        try:
+            if sys.stderr is None:
+                return
+            print(msg, file=sys.stderr, flush=True)
+        except Exception:
+            pass
+
     try:
         if not _fo_get("notify_on_breaker", False):
             return
         cfg = config_manager.get_value("notifications", {}) or {}
         if not isinstance(cfg, dict):
-            return
+            # 开关开着、配置却坏了：这本身就是「你以为会告警、其实不会」，
+            # 静默 return 等于让使用者永远查不出原因。
+            raise RuntimeError("notifications 配置不是对象，取不到 SendKey（告警不会发出）")
         key = (cfg.get("serverchan_sendkey") or "").strip()
         if not key:
-            return
+            raise RuntimeError("熔断告警已开启但未配置 notifications.serverchan_sendkey（告警不会发出）")
+        import decimal
         import urllib.parse
         import urllib.request
         data = urllib.parse.urlencode({"title": title, "desp": body}).encode("utf-8")
         req = urllib.request.Request(
             f"https://sctapi.ftqq.com/{key}.send", data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
-        _raw = urllib.request.urlopen(req, timeout=8).read()
+        _resp = urllib.request.urlopen(req, timeout=8)
+        try:
+            # 只接受 200：206/重定向/网关错误页都可能带着一段「看起来正常」的 body，
+            # 把部分响应当送达确认比直接报错更危险。
+            _status = getattr(_resp, "status", None)
+            if _status is not None and int(_status) != 200:
+                raise RuntimeError("HTTP 状态 %s（只接受 200 的完整响应）" % _status)
+            _raw = _resp.read()
+        finally:
+            try:
+                _resp.close()
+            except Exception:
+                pass
         # 只 read() 不看内容等于没送达确认：Server酱 的失败是 HTTP 200 + 业务码非 0，
         # 坏字节/网关错误页同样不会抛异常。必须严格解码、解析并把非 0 码说清楚，
         # 否则「告警推送失败」与「告警已送达」在使用者眼里没有区别。
@@ -1447,22 +1471,43 @@ def _notify(title: str, body: str) -> None:
         if _text.startswith("\ufeff"):     # 带 BOM 的 JSON 不是「非法响应」，先去掉
             _text = _text[1:]
         import json as _json
+
+        def _no_consts(_name):
+            raise ValueError("非标准 JSON 常量: %s" % _name)
+
+        def _no_dup_keys(_pairs):
+            # `{"code":12,"code":0}` 在 JSON 里是合法但语义未定义：Python 取后者，
+            # 于是失败码被成功码覆盖 —— 必须当成「响应不可信」而不是挑一个信。
+            _seen = set()
+            for _k, _v in _pairs:
+                if _k in _seen:
+                    raise ValueError("响应含重复键: %s" % _k)
+                _seen.add(_k)
+            return dict(_pairs)
+
         try:
-            _obj = _json.loads(_text)
-        except ValueError:
-            raise RuntimeError("响应不是 JSON（前 80 字符）：%r" % _text[:80])
+            _obj = _json.loads(
+                _text, parse_constant=_no_consts, object_pairs_hook=_no_dup_keys,
+                # Decimal 而不是 float：`1e-400` 会被浮点下溢成 0.0，让一个天文数字
+                # 以外的「正值」冒充成功码。
+                parse_float=decimal.Decimal, parse_int=decimal.Decimal)
+        except ValueError as _je:
+            raise RuntimeError("响应不是可确认的 JSON（%s；前 80 字符）：%r"
+                               % (_je, _text[:80]))
         if not isinstance(_obj, dict):
             raise RuntimeError("响应不是 JSON 对象（前 80 字符）：%r" % _text[:80])
         _codes = [(k, _obj[k]) for k in ("code", "errno", "err_code") if k in _obj]
         if not _codes:
             raise RuntimeError("响应缺少确认码，无法确认送达（前 80 字符）：%r" % _text[:80])
+        _checked = 0
         for _k, _v in _codes:
             if _v is None or (isinstance(_v, str) and not _v.strip()):
                 continue                    # 空值＝该渠道没填这个码，跳过
+            _checked += 1
             if isinstance(_v, bool):
                 _ok = False                 # True/False 都不是确认码
-            elif isinstance(_v, (int, float)):
-                _ok = (_v == 0)             # 0.0 也算成功
+            elif isinstance(_v, decimal.Decimal):
+                _ok = (_v == 0)             # 精确比较：0 / 0.0 成功，1e-400 失败
             elif isinstance(_v, str):
                 _ok = _v.strip() in ("0", "0.0")
             else:
@@ -1470,14 +1515,16 @@ def _notify(title: str, body: str) -> None:
             if not _ok:
                 raise RuntimeError("服务端拒绝：%s=%s message=%s"
                                    % (_k, _v, _obj.get("message") or _obj.get("errmsg") or ""))
+        if _checked == 0:
+            # 键都在、值全是 null/空串：一个确认码都没有 → 无法确认送达，
+            # 不能因为「键存在」就当成成功。
+            raise RuntimeError("响应里的确认码全为空值，无法确认送达（前 80 字符）：%r"
+                               % _text[:80])
     except Exception as e:
-        # stderr 本身也可能写不进去（被关闭/重定向到坏管道）。诊断输出失败绝不能
-        # 反过来把主流程打断 —— 这是 best-effort 的最后一道边界。
-        try:
-            print("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
-                  "%s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
-        except Exception:
-            pass
+        # stderr 本身也可能写不进去（被关闭/重定向到坏管道，或 pythonw 下为 None）。
+        # 诊断输出失败绝不能反过来把主流程打断 —— 这是 best-effort 的最后一道边界。
+        _emit("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
+              "%s: %s" % (type(e).__name__, e))
 
 
 # ---------------------------------------------------------------- 健康状态

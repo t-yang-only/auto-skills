@@ -426,9 +426,18 @@ def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "icon": "https://img.icons8.com/fluency/96/rocket.png"
     }
     ok, res = http_post_json(url, payload)
-    if ok:
+    if not ok:
+        return False, res
+    # HTTP 200 只说明请求被接收：Bark 的失败是 200 + 业务码非 0。
+    r, why = _parse_confirm(res, "Bark")
+    if r is None:
+        return False, why
+    _code = r.get("code")
+    if isinstance(_code, bool) or not isinstance(_code, int):
+        return False, "Bark 响应 code 缺失或类型非法，未能确认是否送达: %s" % res[:200]
+    if _code == 0:
         return True, "Bark 推送成功"
-    return False, res
+    return False, "Bark 返回错误: %s" % (r.get("message") or r)
 
 
 def send_to_custom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
