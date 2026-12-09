@@ -211,6 +211,22 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
         return False, str(e)
 
 
+def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
+    """把一次 HTTP 200 的响应解析成对象，供各渠道按自己的协议判定成败。
+
+    拿到 200 只说明「请求被接收」，不说明「消息被送达」。响应体不是 JSON
+    或不是对象时一律返回 (None, 说明) —— 调用方必须记成「未确认」：既不能
+    算成功（会把没发出去的通知说成已送达），也不自动重发（会造成重复通知）。
+    """
+    try:
+        r = json.loads(res)
+    except Exception:
+        return None, "%s返回非 JSON，未能确认是否送达: %s" % (channel, str(res)[:200])
+    if not isinstance(r, dict):
+        return None, "%s返回非对象，未能确认是否送达: %s" % (channel, str(res)[:200])
+    return r, ""
+
+
 def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通知") -> Tuple[bool, str]:
     sendkey = cfg.get("sendkey", "").strip()
     if not sendkey:
@@ -239,15 +255,16 @@ def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "markdown": {"content": markdown_content}
     }
     ok, res = http_post_json(url, payload)
-    if ok:
-        try:
-            r = json.loads(res)
-            if r.get("errcode") == 0:
-                return True, "企业微信机器人推送成功"
-            return False, f"企业微信错误: {r.get('errmsg')}"
-        except Exception:
-            return True, "企业微信已发送"
-    return False, res
+    if not ok:
+        return False, res
+    r, why = _parse_confirm(res, "企业微信")
+    if r is None:
+        return False, why
+    if r.get("errcode") == 0:
+        return True, "企业微信机器人推送成功"
+    if "errcode" not in r:
+        return False, "企业微信响应缺少 errcode，未能确认是否送达: %s" % str(res)[:200]
+    return False, f"企业微信错误: {r.get('errmsg')}"
 
 
 def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -261,15 +278,16 @@ def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         }
     }
     ok, res = http_post_json(url, payload)
-    if ok:
-        try:
-            r = json.loads(res)
-            if r.get("code") == 0 or r.get("StatusCode") == 0:
-                return True, "飞书群机器人推送成功"
-            return False, f"飞书返回错误: {r.get('msg', res)}"
-        except Exception:
-            return True, "飞书已发送"
-    return False, res
+    if not ok:
+        return False, res
+    r, why = _parse_confirm(res, "飞书")
+    if r is None:
+        return False, why
+    if r.get("code") == 0 or r.get("StatusCode") == 0:
+        return True, "飞书群机器人推送成功"
+    if "code" not in r and "StatusCode" not in r:
+        return False, "飞书响应缺少 code/StatusCode，未能确认是否送达: %s" % str(res)[:200]
+    return False, f"飞书返回错误: {r.get('msg', res)}"
 
 
 def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -297,15 +315,16 @@ def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         }
     }
     ok, res = http_post_json(target_url, payload)
-    if ok:
-        try:
-            r = json.loads(res)
-            if r.get("errcode") == 0:
-                return True, "钉钉机器人推送成功"
-            return False, f"钉钉返回错误: {r.get('errmsg')}"
-        except Exception:
-            return True, "钉钉已发送"
-    return False, res
+    if not ok:
+        return False, res
+    r, why = _parse_confirm(res, "钉钉")
+    if r is None:
+        return False, why
+    if r.get("errcode") == 0:
+        return True, "钉钉机器人推送成功"
+    if "errcode" not in r:
+        return False, "钉钉响应缺少 errcode，未能确认是否送达: %s" % str(res)[:200]
+    return False, f"钉钉返回错误: {r.get('errmsg')}"
 
 
 def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -320,15 +339,16 @@ def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "template": "markdown"
     }
     ok, res = http_post_json(url, payload)
-    if ok:
-        try:
-            r = json.loads(res)
-            if r.get("code") == 200:
-                return True, "PushPlus 推送成功"
-            return False, f"PushPlus 返回: {r.get('msg')}"
-        except Exception:
-            return True, "PushPlus 已发送"
-    return False, res
+    if not ok:
+        return False, res
+    r, why = _parse_confirm(res, "PushPlus")
+    if r is None:
+        return False, why
+    if r.get("code") == 200:
+        return True, "PushPlus 推送成功"
+    if "code" not in r:
+        return False, "PushPlus 响应缺少 code，未能确认是否送达: %s" % str(res)[:200]
+    return False, f"PushPlus 返回: {r.get('msg')}"
 
 
 def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -343,15 +363,16 @@ def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "parse_mode": "Markdown"
     }
     ok, res = http_post_json(url, payload)
-    if ok:
-        try:
-            r = json.loads(res)
-            if r.get("ok"):
-                return True, "Telegram 推送成功"
-            return False, f"TG 错误: {r.get('description')}"
-        except Exception:
-            return True, "Telegram 已发送"
-    return False, res
+    if not ok:
+        return False, res
+    r, why = _parse_confirm(res, "Telegram")
+    if r is None:
+        return False, why
+    if r.get("ok") is True:
+        return True, "Telegram 推送成功"
+    if "ok" not in r:
+        return False, "Telegram 响应缺少 ok 字段，未能确认是否送达: %s" % str(res)[:200]
+    return False, f"TG 错误: {r.get('description')}"
 
 
 def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -488,6 +509,12 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
     for ch_name in targets:
         ch_cfg = channels.get(ch_name)
         if not ch_cfg:
+            # 显式点名一个配置里没有的渠道：静默 continue 会让调用方读出
+            # 「检查过、没毛病」（成功 0 / 失败 0 → 退出码 0），实际一次都没发。
+            report["details"][ch_name] = {
+                "success": False, "message": "渠道未配置（配置里没有该渠道）"}
+            report["failed_count"] += 1
+            print(f"  [-] 【{ch_name}】渠道未配置，未发送", file=sys.stderr)
             continue
         if not target_channel and not ch_cfg.get("enabled", False):
             continue
@@ -756,8 +783,15 @@ def main():
         apply_sendkey_override(args.sendkey)
     title = f"【{args.project}】{args.title}" if args.project else args.title
 
-    broadcast_message(title=title, desp=args.desp, tags=args.tags,
-                      target_channel=args.channel)
+    report = broadcast_message(title=title, desp=args.desp, tags=args.tags,
+                               target_channel=args.channel)
+    if report.get("failed_count"):
+        print(f"[FAIL] 发送未全部成功：成功 {report.get('success_count', 0)} 个、"
+              f"失败 {report.get('failed_count', 0)} 个（明细见上）。", file=sys.stderr)
+        sys.exit(1)
+    if report.get("skipped"):
+        print(f"[SKIP] 本次未发送：{report.get('skip_reason', '通知已关闭')}")
+        sys.exit(0)
 
 
 if __name__ == "__main__":
