@@ -15,10 +15,7 @@
 
 </div>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/cover-dark.svg">
-  <img src="assets/cover.svg" alt="auto-skills: Multiple agents share one skill set, one queue, and one state.">
-</picture>
+<img src="assets/cover.svg" alt="auto-skills — shared workflow for AI agents.">
 
 > **给多个 coding agent 共用的一套技能与状态。** 50 个工程技能、一份排他任务队列、
 > SDLC 阶段门禁都落在仓库旁的磁盘目录里，任意 agent 读写同一份；换工具不丢上下文，并发不抢同一件事。
