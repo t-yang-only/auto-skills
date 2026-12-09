@@ -161,16 +161,29 @@ def _finish_private_git(private_remote):
 
     # 提交面只认「本轮自己写入的明确文件」：把目录交给 `git commit -- <dir>` 会把
     # 目录里用户的未暂存改动一起带上，且索引里没有条目时整次 commit 直接失败。
+    _had_head, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
     _files = [x for x in ("README.md", "profile/user_habits.yaml")
               if (EVOLUTION_DIR / x).is_file()]
+    if _had_head:
+        # 已有首个提交：这条路径（重跑 --init、或仅补绑远端）只补远端，**绝不
+        # add / commit**。用「文件是否已在 HEAD」过滤不够——只要有一次 add 落进索引，
+        # 用户对 README / 习惯配置的日常编辑就会被当成「初始化内容」提交掉
+        # （评审实测：重跑一次就多出一个 commit，内容全是用户的改动）。
+        _files = []
     for _rel in _files:
         ok, why = _git_run(["add", "--", _rel], EVOLUTION_DIR)
         if not ok:
             return False, "Git 初始化未完成（暂存失败）：" + why
     # info/exclude 只挡未跟踪文件；已跟踪/已暂存的凭据必须从索引里摘掉。
+    # `-f` 是必需的：文件已在索引里且与 HEAD 不同时，`git rm --cached` 会拒绝执行，
+    # 而忽略返回值会让「以为摘掉了、其实还在索引里」一路走到提交。
     for _rel in ("secrets", "obsidian_sync/config.json"):
-        _git_run(["rm", "-r", "--cached", "--ignore-unmatch", "--", _rel], EVOLUTION_DIR)
-    if not _files:
+        ok, why = _git_run(
+            ["rm", "-r", "-f", "--cached", "--ignore-unmatch", "--", _rel],
+            EVOLUTION_DIR)
+        if not ok:
+            return False, "Git 初始化未完成（未能从索引移除凭据路径）：" + why
+    if not _had_head and not _files:
         return False, "Git 初始化未完成（没有可提交的初始化文件）"
 
     head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
@@ -179,7 +192,7 @@ def _finish_private_git(private_remote):
     st_ok, st_out = _git_out(["diff", "--cached", "--name-only", "--"] + _files, EVOLUTION_DIR)
     dirty = bool((st_out or "").strip()) if st_ok else True
     commit_ok, commit_why = True, ""
-    if head_ok and st_ok and not dirty:
+    if head_ok and st_ok and (not dirty or not _files):
         # 已有有效 HEAD 且没有待提交的初始化内容：**不要再调 commit**。
         # 否则「没有东西可提交」的 rc≠0 会和真正的提交失败混在一起，
         # 而工作区恰好干净时又会把真实失败读成「沿用已有提交」。
@@ -296,6 +309,7 @@ obsidian:
         # 写盘失败不能当成功：配置没落盘时，后面所有同步都按旧配置跑。
         if not save_obs_config(obs_cfg):
             obsidian_cfg_ok = False
+            obsidian_error = "保存 Obsidian 配置失败（配置未落盘，同步会按旧配置运行）"
         _vp = (obs_cfg or {}).get("vault_path") or ""
         target_obsidian = Path(_vp) if _vp else None
     except ValueError as e:
@@ -326,7 +340,15 @@ obsidian:
             "sync_folders": ["skills", "workflows", "knowledge", "prompts"],
             "tag_filter": ["#skill", "#workflow", "#prompt"]
         }
-        obsidian_cfg.write_text(json.dumps(obs_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 兜底分支里的写盘同样可能失败（只读卷/权限不足）：不能让它把
+        # 「返回 incomplete 状态」变成未捕获的 PermissionError。
+        try:
+            obsidian_cfg.parent.mkdir(parents=True, exist_ok=True)
+            obsidian_cfg.write_text(json.dumps(obs_cfg, ensure_ascii=False, indent=2),
+                                    encoding="utf-8")
+        except Exception as _we:
+            obsidian_error = (obsidian_error + " | " if obsidian_error else "") + \
+                "兜底配置写盘失败: %s: %s" % (type(_we).__name__, _we)
 
     # 4. 初始化独立私有 git 仓库
     # 口径：init / add / commit / remote 都是必要步骤，任一失败即「未完成」；

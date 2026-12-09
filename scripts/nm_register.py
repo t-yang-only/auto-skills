@@ -568,6 +568,30 @@ def read_task_claims_strict(locks_dir: Path):
     return claims, problems
 
 
+def _norm_paths(items, root: Path):
+    """把文件清单归一成可比较的集合。
+
+    只做 set(字符串) 相交会把 `x.py`、`./X.py`、`X.py`、绝对路径当成四个不同文件，
+    于是「同一份文件被两个 Agent 同时改」这种最该拦住的冲突反而漏过。这里统一
+    按「相对 root 解析 + resolve + Windows 小写」归一，解析失败退回原文小写。
+    """
+    out = set()
+    for _x in items or []:
+        if not isinstance(_x, str):
+            continue
+        _s = _x.strip()
+        if not _s:
+            continue
+        try:
+            _p = Path(_s)
+            if not _p.is_absolute():
+                _p = root / _p
+            out.add(os.path.normcase(str(_p.resolve())))
+        except Exception:
+            out.add(os.path.normcase(_s))
+    return out
+
+
 def claim_task_atomic(
     root: Path,
     task_name: str,
@@ -655,8 +679,6 @@ def claim_task_atomic(
                 else:
                     if now_ts >= expires_at:
                         print(f"[*] 任务 [{tid}] 原持有者【{holder}】的租约已超时，执行自动回收并重新认领...")
-                    elif force:
-                        print(f"[!] 正在强制接管任务 [{tid}] (原持有者: {holder})...")
             except Exception:
                 pass
 
@@ -696,7 +718,8 @@ def claim_task_atomic(
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])
-                    conflict_files = set(file_list).intersection(set(other_files))
+                    _mine = _norm_paths(file_list, root)
+                    conflict_files = _mine & _norm_paths(other_files, root)
                     if conflict_files and not force:
                         msg = (
                             f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {list(conflict_files)} "
@@ -712,7 +735,35 @@ def claim_task_atomic(
 
         # 成功获得认领权：分配严格单调 Agent ID
         agent_id = allocate_id_atomic(client, agent_dir, locks_dir)
-        expire_time = datetime.now() + timedelta(minutes=ttl_minutes)
+        expire_ts = now_ts + (ttl_minutes * 60)
+
+        # 同一 client 重入是「续约」，不是新建占用：沿用原持有者编号（否则台账里
+        # 同一个人变成两个 Agent），保留没被重新声明的文件清单（否则一次不带
+        # --files 的续约会静默放开原本占着的文件），到期时间只能前进不能后退
+        # （否则用更短的 ttl 续约反而缩短了自己的租约）。
+        _prev = None
+        try:
+            if task_lock_file.exists():
+                _p = json.loads(task_lock_file.read_text(encoding="utf-8"))
+                if str(_p.get("client") or "") == str(client):
+                    _prev = _p
+        except Exception:
+            _prev = None
+        if _prev is not None:
+            agent_id = _prev.get("holder_id") or agent_id
+            try:
+                expire_ts = max(expire_ts, float(_prev.get("expires_at_ts") or 0))
+            except (TypeError, ValueError):
+                pass
+            if not file_list and isinstance(_prev.get("files"), list):
+                file_list = [x for x in _prev["files"] if isinstance(x, str)]
+            if force:
+                # 走到这里说明前面的校验都过了（没有坏锁、没有他人活租约冲突），
+                # 这才该说「正在接管」——原来在验证之前就打印，遇到无关坏锁会出现
+                # 「先说接管、随后被拒」的自相矛盾输出。
+                print("[!] 正在强制接管任务 [%s]（原持有者: %s）..." % (tid, _prev.get("holder_id")))
+
+        expire_time = datetime.fromtimestamp(expire_ts)
 
         claim_info = {
             "task_id": tid,
@@ -721,7 +772,7 @@ def claim_task_atomic(
             "client": client,
             "claimed_at": now_str(),
             "expires_at": expire_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "expires_at_ts": now_ts + (ttl_minutes * 60),
+            "expires_at_ts": expire_ts,
             "status": "IN_PROGRESS",
             "files": file_list
         }

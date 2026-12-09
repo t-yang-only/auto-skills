@@ -1925,9 +1925,9 @@ def print_db_doctor() -> bool:
                 return True
             import sqlite3 as _sqlite3
             conn = _sqlite3.connect("file:%s?mode=ro" % str(_iso_path).replace("\\", "/"), uri=True)
-            with conn.cursor() as cur:
-                cur.execute("SELECT sqlite_version()")
-                ver = cur.fetchone()[0]
+            # sqlite3.Cursor 不支持上下文管理器（只有 Connection 支持）：沿用
+            # `with conn.cursor()` 会让健康库也抛 AttributeError，自检恒返回 1。
+            ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
         else:
             # 刻意绕过连接池（_get_db_connection_raw）：
             # 复用池里的旧连接会让「实时连通性」变成一句假话——
