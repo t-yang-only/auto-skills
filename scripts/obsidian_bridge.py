@@ -79,7 +79,11 @@ def auto_detect_obsidian_env(
 
     # 1. 确定本地路径
     local_vault_path = ""
-    if explicit_vault and explicit_vault.strip():
+    if explicit_vault is not None:
+        # 显式传参（哪怕是空白串）就**不再自动探测**：'   '.strip() 为空时若回退，
+        # 会拿内置库把用户原来的有效配置覆盖掉。
+        if not explicit_vault.strip():
+            raise ValueError("显式指定的 Obsidian 知识库路径为空；要让程序自动探测请勿传 --obsidian")
         p = Path(explicit_vault.strip())
         if not p.is_dir():
             # 显式点名一个不存在的路径时**绝不能**悄悄回退到内置库：调用方会以为

@@ -81,7 +81,7 @@ def resolve_sendkey(explicit_key: Optional[str] = None) -> str:
     return k or DEFAULT_SERVERCHAN_KEY
 
 
-def load_channels_config() -> Dict[str, Any]:
+def load_channels_config(create: bool = True) -> Dict[str, Any]:
     """读取所有渠道配置，包含智能回退与默认值"""
     # 查找已有配置
     for p in CONFIG_LOCATIONS:
@@ -103,11 +103,14 @@ def load_channels_config() -> Dict[str, Any]:
                 print("[!] 读取推送渠道配置失败（%s）：%s: %s"
                       % (p, type(e).__name__, e), file=sys.stderr)
     default_cfg = create_default_config(serverchan_key=DEFAULT_SERVERCHAN_KEY)
-    try:
-        cfg_path = get_active_config_path()
-        cfg_path.write_text(json.dumps(default_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    # create=False 用于「只读探测」：通知已关闭时不该为了看一眼配置就在磁盘上
+    # 造出一份默认配置文件（那会让「什么都没发」看起来像「配置被改过」）。
+    if create:
+        try:
+            cfg_path = get_active_config_path()
+            cfg_path.write_text(json.dumps(default_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     return default_cfg
 
 
@@ -242,7 +245,9 @@ def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通�
         data = urllib.parse.urlencode(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            # 严格 UTF-8：替换式解码会把损坏的响应「修补」成合法 JSON，
+            # 于是字节坏掉的消息也被判成推送成功。
+            raw = resp.read().decode("utf-8")
         # 与其它渠道同口径：走严格解析（拒绝裸 NaN/Infinity），并对 code 做类型校验。
         r, why = _parse_confirm(raw, "Server酱")
         if r is None:
@@ -504,8 +509,10 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
     向所有启用的渠道（或指定渠道）并发/聚合广播消息
     """
     allow, cfg_channels = resolve_notify_policy()
-    _cfg_probe = load_channels_config()
-    _probe_channels = _cfg_probe.get("channels", {})
+    _cfg_probe = load_channels_config(create=False)
+    _probe_channels = _cfg_probe.get("channels") or {}
+    if not isinstance(_probe_channels, dict):
+        _probe_channels = {}
     if not allow and target_channel and (
             target_channel not in _probe_channels or not DISPATCH_MAP.get(target_channel)):
         # 显式点名一个不存在的渠道：即便全局通知是关的，也必须如实记一次失败，
@@ -538,7 +545,9 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
         }
 
     cfg = _cfg_probe
-    channels = cfg.get("channels", {})
+    channels = cfg.get("channels") or {}
+    if not isinstance(channels, dict):
+        channels = {}
     report = {
         "title": title,
         "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

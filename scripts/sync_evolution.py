@@ -525,6 +525,16 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         _set_sync_state("跳过：私有库停在未完成的 rebase 上（未提交、未推送）")
         return False
 
+    # 分支不是 main 时绝不能往下走：下面的 commit 会落在当前分支上，而 push 的是
+    # main —— 结果是「本地提交成功、远端 main 没动」，却报成「已推送」。
+    _b_code, _b_out, _ = run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], EVOLUTION_DIR)
+    _branch = (_b_out or "").strip()
+    if _b_code == 0 and _branch and _branch != "main":
+        print(f"[!] 当前分支是 {_branch}，不是 main；本轮跳过（未提交、未推送）",
+              file=sys.stderr, flush=True)
+        _set_sync_state("跳过：当前分支不是 main（%s），未提交、未推送" % _branch)
+        return False
+
     # 记忆层是否随私有库走：关着就把它挡在提交面外（本机 info/exclude），
     # 开着就放回来。这一步必须在 git add -A 之前，否则 add 已经把文件收进去了。
     #
