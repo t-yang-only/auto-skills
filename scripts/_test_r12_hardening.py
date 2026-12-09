@@ -169,6 +169,7 @@ def main():
     for _s in ('{"password":"first DEMOONLY"}',
                '{"password":"a\\"b DEMOONLY"}',
                "token: first, DEMOONLY",
+               "token:'first DEMOONLY'",
                'token: "a\\"b DEMOONLY"'):
         _out = se.redact_for_notify(_s, 300)
         ck("整段遮蔽 %s" % _s[:18], "DEMOONLY" not in _out, _out)
