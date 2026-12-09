@@ -146,7 +146,11 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     # 让 userinfo 规则只遮半截（codex PR#2 回归）。探测本身不破坏线索：
     # 规则会把开引号一起抹掉，所以必须在规则之前做。
     _probe, _hit = s, False
+    _ui_rx, _ui_rep = _REDACT_RULES[0]
     for _ in range(5):
+        # 探测副本若最终被采用，前面的 URL 也必须已遮好：`%2F` 解码成 `/`
+        # 后 userinfo 规则会停在那里（codex PR#2 组合用例）。
+        _probe = _ui_rx.sub(_ui_rep, _probe)
         _m = _mask_unclosed_quotes(_probe)
         if _m != _probe:
             _hit, _probe = True, _m
