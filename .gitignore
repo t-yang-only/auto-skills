@@ -55,3 +55,15 @@ agent_word/
 # 变异测试缓存（*.py[cod] 匹配不到 .mutpyc，曾漏进 git）
 *.mutpyc
 *.bak-*
+# ── 凭据与本地私密文件（公开库硬性拦截）─────────────────────────────────
+# 密钥绝不进代码：这类文件只应存在于本地私有层，或经环境变量注入。
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+secrets/
+credentials*.json

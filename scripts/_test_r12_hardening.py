@@ -182,6 +182,157 @@ def main():
     _multi = "{" + _bs + '"password' + _bs + '":' + _bs + '"first DEMOONLY' + _bs + '"' + "}"
     ck("整段遮蔽 三反斜杠转义",
        "DEMOONLY" not in se.redact_for_notify(_multi, 300))
+    for _s, _mark in (
+            ('{"Authorization": "Basic dXNlcjpwYXNz"}', "dXNlcjpwYXNz"),
+            ("{'Authorization': 'Basic dXNlcjpwYXNz'}", "dXNlcjpwYXNz"),
+            ('{"Authorization": "Bearer abc123"}', "abc123"),
+            ('token: "first\nSECRET123', "SECRET123"),
+            ('a:1 token: "unclosed\nSECRET999', "SECRET999"),
+            ('%74%6f%6b%65%6e%3a%20%22x%0aSECRET5', "SECRET5"),
+            ('token: %22first\nSEC_ENC', "SEC_ENC"),
+            ('Authorization: "first\nSEC_AUTH"', "SEC_AUTH"),
+            ('Authorization: "first\rSEC_CR"', "SEC_CR"),
+            ('token: %25252522first\nSEC_4X', "SEC_4X"),
+            ('https://user:secret%2FUSERINFO@example.invalid/p', "USERINFO"),
+            ('https://user:secret%2FMARK@host token: "x\nSEC_COMBO', "MARK"),
+            ('https://u:p?x=1&key=prefix%26QUERY_TAIL token: %22x\nSEC_Q', "QUERY_TAIL"),
+            ('https://user:sec%2FMARK%40host token: "x\nSEC_U', "MARK"),
+            ('token: \\"first\nSEC_ESC', "SEC_ESC"),
+            ('https://user:p%40ss@host', "ss@host"),
+            ('https://user:p%40ss%40host', "p%40"),
+            ('https://user:p%2FSYNTH_DEPTH%2540host', "SYNTH_DEPTH")):
+        ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
+    ck("已闭合引号保留尾随文本",
+       "tail" in se.redact_for_notify('token: "closed" tail', 300))
+    ck("等号写法保留尾随文本",
+       "tail" in se.redact_for_notify('token="closed" tail', 300))
+    # 混排编码 @（%40 与 %2540 都在）解码后含空格：整条 URL 尾巴必须吞掉
+    for _s in ("https://u:p%40LEAK%20TAIL%2540host/p",
+               "https://u:p%2540LEAK%20TAIL%40host/p"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("混排编码 userinfo %s" % _s[8:26], "LEAK" not in _o and "TAIL" not in _o, _o)
+    # 已闭合的多行值：只遮值，保留同行尾文与后续正常行
+    _o = se.redact_for_notify('token: "a\nb" tail\nNEXT_NORMAL', 300)
+    ck("多行闭合值保留后续行", "NEXT_NORMAL" in _o and "tail" in _o, repr(_o))
+    # 多重编码的未闭合引号：遮值但不吞后面的 key=value 行
+    for _s in ("token: %2522DEMO\nNORMAL=ok", "token: %252522DEMO\nNORMAL=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("多重编码不吞正常行 %s" % _s[:14], "DEMO" not in _o and "NORMAL=ok" in _o, repr(_o))
+    # 解码换行把 URL 切成两行、以及值续行（codex 第 9 轮）
+    for _s in ("https://u:p%2540MARK%250ATAIL%40host/p\nKEEP=ok",
+               "https://u:p%250AMARK%2540host/p\nKEEP=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("解码换行 URL %s" % _s[8:22], "MARK" not in _o and "TAIL" not in _o and "KEEP=ok" in _o, repr(_o))
+    _o = se.redact_for_notify("token: %2522first%250AFRAGMENT=DEMO_VALUE\nKEEP=ok", 300)
+    ck("编码换行值续行", "FRAGMENT" not in _o and "KEEP=ok" in _o, repr(_o))
+
+    # 裸值（不带引号）同样会被编码换行切开：解码后第二行不是 kv 行，必须一起遮蔽；
+    # 但下一条真赋值（KEEP=ok）必须留下 —— 两个方向都断言，否则「吞多了」看不出。
+    for _s in ("token: A%0ASECRETTAIL", "token: A%250ASECRETTAIL"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("裸值编码换行 %s" % _s[7:22], "SECRETTAIL" not in _o, repr(_o))
+    _o = se.redact_for_notify("token: A%250ASECRETTAIL\nKEEP=ok", 300)
+    ck("裸值编码换行不吞下一条赋值",
+       "SECRETTAIL" not in _o and "KEEP=ok" in _o, repr(_o))
+    _o = se.redact_for_notify('token: "first\nNEXT="ok"\nEND=ok', 300)
+    ck("下一条赋值不当闭引号", "first" not in _o and 'NEXT="ok"' in _o and "END=ok" in _o, repr(_o))
+    _o = se.redact_for_notify("token:\nKEEP=ok\nNEXT=ok", 300)
+    ck("空值不吞下一行", "KEEP=ok" in _o and "NEXT=ok" in _o, repr(_o))
+    # 裸值（无引号）的编码换行续行：%0A 之后的尾巴不能落成活文本（codex 第 10 轮 #6）
+    for _s in ("token: DEMOBARE%0ABARETAIL\nKEEP=ok",
+               "token: DEMOBARE%250ABARETAIL\nKEEP=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("裸值编码换行续行 %s" % _s[:18],
+           "BARETAIL" not in _o and "KEEP=ok" in _o, repr(_o))
+    ck("remote_display 隐藏编码 @",
+       "SYNTH" not in se.remote_display('https://SYNTH_REMOTE_TOKEN%40host'))
+    # codex 第 11 轮 5 条 FAIL 的回归
+    _o = se.remote_display("https://u:p%40MARK%2Ftail@host.example/repo")
+    ck("远端摘要不把密码当主机", "MARK" not in _o and "tail" not in _o, repr(_o))
+    _o = se.remote_display("https://user:pass@host.example/repo")
+    ck("远端摘要保留干净主机名", _o == "https://host.example", repr(_o))
+    for _s in ("https://u:ALPHA%0ABETA%0AGAMMA@host.example/repo",
+               "https://u:ALPHA%250ABETA%250AGAMMA%40host.example/repo"):
+        _o = se.redact_for_notify(_s, 400)
+        ck("URL 凭据多段编码换行 %s" % _s[8:16],
+           "ALPHA" not in _o and "BETA" not in _o and "GAMMA" not in _o, repr(_o))
+    _o = se.redact_for_notify('{"token": "A%22MARK"}', 300)
+    ck("解码引号不提前闭合", "MARK" not in _o, repr(_o))
+    _o = se.redact_for_notify("https://host.example/repo?token=ALPHA%0AX=ONE%0AY=MARK", 300)
+    ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
+    ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
+       repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # agy 第 11 轮：key 本身就是凭据参数名 + query 带引号形态
+    for _s in ('key="SECRET_VAL"', "https://example.com/api?x=1&key=%22SECRET_VAL%22",
+               'https://example.com/api?key=abc"SECRET_VAL'):
+        _o = se.redact_for_notify(_s, 300)
+        ck("key 参数遮蔽 %s" % _s[-24:], "SECRET_VAL" not in _o, repr(_o))
+    # 十六进制数字本身被编码的换行
+    for _s in ("token: DEMOBARE%25%30%41FRAGMENT=BARETAIL\nKEEP=ok",
+               "token: %2522first%25%30%41FRAGMENT=DEMO_VALUE\nKEEP=ok"):
+        _o = se.redact_for_notify(_s, 400)
+        ck("编码十六进制的换行 %s" % _s[7:21],
+           "FRAGMENT" not in _o and "BARETAIL" not in _o and "DEMO_VALUE" not in _o
+           and "KEEP=ok" in _o, repr(_o))
+    # 下一行用冒号赋值的键也算「新键」
+    _o = se.redact_for_notify('token: "first\nNEXT: "ok"\nEND=ok', 300)
+    ck("冒号键不当闭引号", "first" not in _o and 'NEXT: "ok"' in _o and "END=ok" in _o, repr(_o))
+    # 转义形态值内部的「转义反斜杠 + 引号」
+    _o = se.redact_for_notify('{\\"password\\":\\"a\\\\\\"b SECRET_TAIL\\"}', 300)
+    ck("转义形态不吃一半", "SECRET_TAIL" not in _o, repr(_o))
+    # 含 @ 的续行即使形似 kv 也要吞
+    for _s in ("https://user:SECRET%0Ax=1@example.com/repo",
+               "https://user:SECRET%0Aline1%0Aline2@example.com/repo"):
+        _o = se.redact_for_notify(_s, 400)
+        ck("kv 形续行仍吞 @ %s" % _s[8:20], "SECRET" not in _o, repr(_o))
+    # 看板首列显示 task_id 而不是复合键
+    _bd = nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
+    _bd = _bd if isinstance(_bd, str) else ""
+    ck("看板首列不显示复合键",
+       "BADN" in _bd and "#task_badneighbor" not in _bd, repr(_bd[:0]))
+
+    # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
+    _bad = locks / "task_badneighbor.json"
+    _bad.write_text(json.dumps({"task_id": "BADN", "expires_at_ts": "oops",
+                                "files": []}), encoding="utf-8")
+    for _fn, _label in ((lambda: nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks), "board"),
+                        (lambda: nm.cmd_whoami(root), "whoami"),
+                        (lambda: nm.check_file_conflicts_atomic(root, "x.py"), "check")):
+        try:
+            _fn()
+            ck("邻锁坏字段不崩 %s" % _label, True)
+        except Exception as _e:  # noqa: BLE001
+            ck("邻锁坏字段不崩 %s" % _label, False, repr(_e))
+    _bad.write_text(json.dumps({"task_id": "BADN", "expires_at_ts": 10 ** 500,
+                                "files": []}), encoding="utf-8")
+    try:
+        nm.clean_stale_locks(root)
+        ck("gc 超大时间戳不崩", True)
+    except Exception as _e:  # noqa: BLE001
+        ck("gc 超大时间戳不崩", False, repr(_e))
+    ck("gc 未误删新锁", _bad.exists())
+    _null = locks / "task_nullfiles.json"
+    _null.write_text(json.dumps({"task_id": "NULLF", "expires_at_ts": time.time() + 600,
+                                 "files": None}), encoding="utf-8")
+    try:
+        nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
+        ck("files:null 不打断看板", True)
+    except Exception as _e:  # noqa: BLE001
+        ck("files:null 不打断看板", False, repr(_e))
+
+    # 11) 唯一一把锁内容不是对象：看板绝不能报「所有任务锁已释放」（codex 第 8 轮）
+    _solo = Path(tempfile.mkdtemp(prefix="r12_solo_"))
+    _sa, _sl = nm.get_agent_paths(_solo)
+    _sl.mkdir(parents=True, exist_ok=True)
+    (_sl / "task_BADONLY.json").write_text("[]", encoding="utf-8")
+    try:
+        nm.refresh_board_markdown(_sa, _sl)
+        _board = (_sa / "任务认领表.md").read_text(encoding="utf-8")
+        ck("非对象锁看板不报空闲",
+           "当前无进行中任务" not in _board and "无法确认" in _board, _board[:200])
+    except Exception as _e:  # noqa: BLE001
+        ck("非对象锁看板不报空闲", False, repr(_e))
+
 
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
