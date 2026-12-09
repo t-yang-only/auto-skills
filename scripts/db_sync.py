@@ -1915,14 +1915,28 @@ def print_db_doctor() -> bool:
         print("=" * 70)
         return True
     try:
-        # 刻意绕过连接池（_get_db_connection_raw）：
-        # 复用池里的旧连接会让「实时连通性」变成一句假话——
-        # 网络已经断了、池里那条还没被发现坏，照样回报 OK。
-        # 自检要的就是一次真实的握手，那个 RTT 是它该花的成本。
-        conn = _get_db_connection_raw()
-        with conn.cursor() as cur:
-            cur.execute("SELECT VERSION()")
-            ver = cur.fetchone()[0]
+        if _isolation_active():
+            # 隔离态：只读打开，库不存在就跳过（一个自检不该顺手建库建表）；
+            # 探测 SQL 也必须换方言，MySQL 的 VERSION() 在 SQLite 下必然失败。
+            _iso_path = _isolation_path()
+            if _iso_path is None or not _iso_path.exists():
+                print("  实时连通性         : 跳过（隔离库尚未创建，未连接、未建表）")
+                print("=" * 70)
+                return True
+            import sqlite3 as _sqlite3
+            conn = _sqlite3.connect("file:%s?mode=ro" % str(_iso_path).replace("\\", "/"), uri=True)
+            with conn.cursor() as cur:
+                cur.execute("SELECT sqlite_version()")
+                ver = cur.fetchone()[0]
+        else:
+            # 刻意绕过连接池（_get_db_connection_raw）：
+            # 复用池里的旧连接会让「实时连通性」变成一句假话——
+            # 网络已经断了、池里那条还没被发现坏，照样回报 OK。
+            # 自检要的就是一次真实的握手，那个 RTT 是它该花的成本。
+            conn = _get_db_connection_raw()
+            with conn.cursor() as cur:
+                cur.execute("SELECT VERSION()")
+                ver = cur.fetchone()[0]
         conn.close()
         print(f"  实时连通性         : OK（服务端 {ver}）")
         conn_ok = True

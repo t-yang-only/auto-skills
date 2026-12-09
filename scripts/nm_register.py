@@ -632,7 +632,10 @@ def claim_task_atomic(
                 holder_task = curr.get("task_name", "")
 
                 # 如果未过期且非强制接管
-                if now_ts < expires_at and not force:
+                # 同一 client 重入不算冲突：它是在续约自己那把锁。只有「别人持有
+                # 且未过期」才拒绝，否则重复认领同一任务会把自己永久挡在门外。
+                if (now_ts < expires_at and not force
+                        and str(curr.get("client") or "") != str(client)):
                     rem_min = int((expires_at - now_ts) / 60)
                     msg = (
                         f"❌ 【认领被拒绝】任务 [{tid}] 当前正被 【{holder}】 进行中！\n"
@@ -670,6 +673,19 @@ def claim_task_atomic(
                 "message": ("⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，"
                             "不能认领：%s" % (len(claim_problems),
                                              "; ".join(claim_problems[:3]))),
+            })
+        # 目标锁本身也要判：循环里跳过它是为了「不和自己冲突」，但一把属于别人、
+        # 尚未过期的活租约若被放过，下面就会直接覆盖掉别人的占用。
+        _cur_target = all_claims.get("%s#task_%s.json" % (tid, tid))
+        if (_cur_target and not force
+                and now_ts < _cur_target.get("expires_at_ts", 0)
+                and str(_cur_target.get("client") or "") != str(client)):
+            return _reg({
+                "success": False,
+                "task_id": tid,
+                "status": "BLOCKED_BY_OTHER_AGENT",
+                "message": ("❌ 【认领被拒绝】任务 [%s] 当前正被 【%s】 持有（租约未过期）。"
+                            % (tid, _cur_target.get("holder_id") or "未知Agent")),
             })
         if file_list:
             _target_lock = "task_%s.json" % tid

@@ -208,7 +208,9 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            resp_text = resp.read().decode("utf-8", errors="replace")
+            # 严格解码：替换式解码会把损坏字节「修补」成合法 JSON，
+            # 让协议确认把一次坏响应判成发送成功。
+            resp_text = resp.read().decode("utf-8")
             return True, resp_text
     except Exception as e:
         return False, str(e)
