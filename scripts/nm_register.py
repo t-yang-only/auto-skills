@@ -141,7 +141,9 @@ def escape_cell(value) -> str:
         text = "" if value is None else str(value)
     except Exception:
         text = ""
-    return text.replace("|", "\\|").replace("\n", " ").strip()
+    # `\r` 必须一起换掉：markdown 表格按行解析，单元格里留一个回车就把整行拆断，
+    # 后面的列会掉到下一行（codex 第 11 轮）。
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _pid_alive(pid: int):
@@ -1649,8 +1651,13 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
             files_str = "、".join(_files) or "全局/未限定"
         else:
             files_str = "⚠️ 文件字段异常"
+        # claims 的键是 `TASK#lockfile` 复合键（read_task_claims_strict 拼的），
+        # 直接写进首列会让看板显示 `TASK-001#task_TASK-001.json`（agy 第 11 轮）。
+        _display_id = c.get("task_id")
+        if not _display_id:
+            _display_id = str(tid).split("#", 1)[0] or tid
         cells = [
-            tid,
+            _display_id,
             c.get("task_name", ""),
             c.get("holder_id", ""),
             c.get("claimed_at", ""),
