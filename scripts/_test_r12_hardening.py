@@ -262,6 +262,17 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 22 轮：标点/括号/尾逗号/路径包着的 JWT
+    import base64 as _b64k
+    _jk = ("%s.e30.c2ln" % _b64k.urlsafe_b64encode(
+        b'{"alg":"HS256"}').decode().rstrip("="))
+    for _s in ('"%s"' % _jk, "(%s)" % _jk, "%s," % _jk,
+               "https://example.invalid/build/%s" % _jk,
+               '{"session": "%s"}' % _jk):
+        ck("标点包裹的 JWT 也隐去 %s" % _s[:14],
+           se.redact_for_notify(_s, 300) == se._AMBIG_PLACEHOLDER,
+           repr(se.redact_for_notify(_s, 300)))
+
     # codex 第 21 轮：点号前缀不得让 JWT 漏判
     import base64 as _b64j
     _j = ("%s.e30.c2ln" % _b64j.urlsafe_b64encode(
