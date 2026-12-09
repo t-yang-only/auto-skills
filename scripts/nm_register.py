@@ -190,6 +190,14 @@ def _pid_alive(pid: int):
         return None
 
 
+def _unlink_quiet(path) -> None:
+    """删除文件且绝不抛异常：回收路径上的清理失败不该改变主流程结论。"""
+    try:
+        os.unlink(str(path))
+    except Exception:
+        pass
+
+
 class FileMutex:
     """跨进程/跨客户端安全的原子排他文件锁（基于独占创建机制）。
 
@@ -387,17 +395,15 @@ class FileMutex:
         return False
 
     def _reclaim_replace(self, observed_raw: bytes, expected_token) -> bool:
-        """守卫已持有：把刚检查过的那一把**原子替换**成本进程的锁。
+        """守卫已持有：把刚检查过的那把锁换成本进程的锁，**绝不覆盖新锁**。
 
-        设计取舍（回应 codex 第 2 轮 BLOCKER）：不再「移出 → 核对 → 放回」。
-        移出会在磁盘上留下一段「锁路径为空」的窗口，一旦放回失败（不支持硬链接、
-        磁盘错误、被杀）就把别人的互斥保护弄丢，且下一个进程能凭空抢入。
-        改为 `os.replace` 原子覆盖：锁路径始终指向一把完整的锁，要么是旧的、
-        要么是我们自己的，失败时旧锁原样保留。
-
-        同一性证明：raw 是守卫内读到的唯一快照；覆盖前再读一次要求逐字节相同，
-        因此「判定 pid 已死之后锁被换掉」的情况会直接放弃，不会误删新锁。
-        无 token 时不再用 `None == None`，同样靠字节相同来证明是同一把。
+        设计（codex 第 8 轮实测后重写）：`os.replace` 在「最后比对通过」到
+        「执行替换」之间仍有一个窗口，第三方写入会被静默覆盖。改成两步：
+          1. `os.replace(lock, old)` 把刚核对过的那把移走（原子，不留半截文件）；
+          2. `os.link(tmp_new, lock)` 放上自己的锁——**路径已存在即失败**，
+             第三方在这个窗口里抢入时我们必然失败并让位，不会覆盖它。
+        移走后先核对 old 的字节是否仍是 observed_raw；不是就把对方的新锁放回去
+        （`os.link`，同样不覆盖），宁可放弃回收也不销毁别人的锁。
         """
         got = None
         try:
@@ -413,18 +419,44 @@ class FileMutex:
                 return False                  # 内容变了：不是我们判定过的那一把
         except Exception:
             return False
-        tmp = self.lock_path.with_name(
-            self.lock_path.name + ".new-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
+        tag = "%d-%d" % (os.getpid(), random.randint(0, 1 << 30))
+        tmp_new = self.lock_path.with_name(self.lock_path.name + ".new-" + tag)
+        tmp_old = self.lock_path.with_name(self.lock_path.name + ".old-" + tag)
         try:
-            with open(str(tmp), "wb") as fh:
+            with open(str(tmp_new), "wb") as fh:
                 fh.write(self._lock_payload())
-            os.replace(str(tmp), str(self.lock_path))
         except Exception:
+            return False
+        try:
+            os.replace(str(self.lock_path), str(tmp_old))
+        except Exception:
+            _unlink_quiet(tmp_new)
+            return False
+        # 移走的到底是不是我们核对过的那把？不是就放回去，不销毁别人的锁。
+        try:
+            same = Path(tmp_old).read_bytes() == observed_raw
+        except Exception:
+            same = False
+        if not same:
             try:
-                os.unlink(str(tmp))
+                os.link(str(tmp_old), str(self.lock_path))
             except Exception:
                 pass
+            _unlink_quiet(tmp_new)
             return False
+        try:
+            os.link(str(tmp_new), str(self.lock_path))
+        except FileExistsError:
+            # 第三方在窗口里抢到了锁：让位，绝不覆盖（也不删他的锁）。
+            _unlink_quiet(tmp_new)
+            _unlink_quiet(tmp_old)
+            return False
+        except Exception:
+            # 放不回去时把旧锁留在 tmp_old 上，内容不丢，交人工可见。
+            _unlink_quiet(tmp_new)
+            return False
+        _unlink_quiet(tmp_new)
+        _unlink_quiet(tmp_old)
         self.acquired = True
         return True
 
@@ -1543,7 +1575,10 @@ def cmd_log(root: Path, limit: int = 15):
 def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     """根据 live locks 刷新 任务认领表.md"""
     board_file = agent_dir / "任务认领表.md"
-    claims = get_task_claims(locks_dir)
+    # 用严格读取：`task_*.json` 内容不是对象时，`get_task_claims` 会把它整条丢掉，
+    # 于是看板渲染出「当前无进行中任务」，而磁盘上明明有锁挡着认领
+    # （codex 第 8 轮 HIGH 实测）。这里同时拿到问题清单，下面单独提示。
+    claims, _board_problems = read_task_claims_strict(locks_dir)
     now_ts = time.time()
 
     rows = []
@@ -1577,6 +1612,13 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     content = f"# 任务认领与互斥看板\n\n> 实时反映各 Agent 正在独占执行的任务。同一任务在同一时刻只允许一个 Agent 认领。\n\n{BOARD_HEADER}\n{BOARD_SEP}\n"
     if rows:
         content += "\n".join(rows) + "\n"
+    elif _board_problems:
+        # 有锁但一条都读不成对象：绝不能报「所有任务锁已释放」。
+        content += ("| - | ⚠️ 有 %d 个任务锁无法确认（占用状态未知） | - | - | - | ⚠️ 占用未知 | - |\n"
+                    % len(_board_problems))
+        content += "\n> ⚠️ 以下锁无法确认，请人工检查：\n"
+        for _p in _board_problems:
+            content += "> - %s\n" % escape_cell(_p)
     else:
         content += "| - | 当前无进行中任务 (所有任务锁已释放) | - | - | - | ⚪ 空闲 | - |\n"
 

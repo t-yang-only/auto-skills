@@ -206,6 +206,18 @@ def main():
        "tail" in se.redact_for_notify('token: "closed" tail', 300))
     ck("等号写法保留尾随文本",
        "tail" in se.redact_for_notify('token="closed" tail', 300))
+    # 混排编码 @（%40 与 %2540 都在）解码后含空格：整条 URL 尾巴必须吞掉
+    for _s in ("https://u:p%40LEAK%20TAIL%2540host/p",
+               "https://u:p%2540LEAK%20TAIL%40host/p"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("混排编码 userinfo %s" % _s[8:26], "LEAK" not in _o and "TAIL" not in _o, _o)
+    # 已闭合的多行值：只遮值，保留同行尾文与后续正常行
+    _o = se.redact_for_notify('token: "a\nb" tail\nNEXT_NORMAL', 300)
+    ck("多行闭合值保留后续行", "NEXT_NORMAL" in _o and "tail" in _o, repr(_o))
+    # 多重编码的未闭合引号：遮值但不吞后面的 key=value 行
+    for _s in ("token: %2522DEMO\nNORMAL=ok", "token: %252522DEMO\nNORMAL=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("多重编码不吞正常行 %s" % _s[:14], "DEMO" not in _o and "NORMAL=ok" in _o, repr(_o))
     ck("remote_display 隐藏编码 @",
        "SYNTH" not in se.remote_display('https://SYNTH_REMOTE_TOKEN%40host'))
 
@@ -237,6 +249,19 @@ def main():
         ck("files:null 不打断看板", True)
     except Exception as _e:  # noqa: BLE001
         ck("files:null 不打断看板", False, repr(_e))
+
+    # 11) 唯一一把锁内容不是对象：看板绝不能报「所有任务锁已释放」（codex 第 8 轮）
+    _solo = Path(tempfile.mkdtemp(prefix="r12_solo_"))
+    _sa, _sl = nm.get_agent_paths(_solo)
+    _sl.mkdir(parents=True, exist_ok=True)
+    (_sl / "task_BADONLY.json").write_text("[]", encoding="utf-8")
+    try:
+        nm.refresh_board_markdown(_sa, _sl)
+        _board = (_sa / "任务认领表.md").read_text(encoding="utf-8")
+        ck("非对象锁看板不报空闲",
+           "当前无进行中任务" not in _board and "无法确认" in _board, _board[:200])
+    except Exception as _e:  # noqa: BLE001
+        ck("非对象锁看板不报空闲", False, repr(_e))
 
 
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))

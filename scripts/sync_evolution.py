@@ -47,153 +47,183 @@ from typing import Dict, List, Any, Optional, Tuple
 
 # 对外通知里的脱敏：远端 URL 可能内嵌凭据（https://user:token@host），git 的错误
 # 输出也可能回显令牌。通知会经第三方渠道（Server酱 / 企业微信）转发并留存，原样
-# 贴出去等于把凭据交给渠道（codex 第 7 轮 High）。顺序有讲究：先抹 URL 里的
-# userinfo，再抹令牌形态，否则 `https://x-access-token:<token>@github.com` 会只被
-# 抹掉一半。
-_REDACT_RULES = (
-    # URL userinfo：`user:pass@` / `user@` / `:pass@` 一律抹成 ***。只认「有冒号的
-    # 用户名」时，`https://<token>@host`（无冒号）与空用户名两种形态会整条漏出。
-    # 贪婪匹配到最后一个 `@`：`user:sec@ret@host` 这类两段式 userinfo 也要整段抹掉。
-    (re.compile(r"(://)[^/\s]*@"), r"\1***@"),
-    # 没有字面 @ 的编码形态（`user:p%40ss`）：整段 authority 遮蔽。
-    # 必须排在字面 @ 规则之后，否则密码里的 %40 会被当成 userinfo 边界。
-    (re.compile(r"(://)[^\s]*?(?:%40|%2540|%252540)"), r"\1***"),
+# 贴出去等于把凭据交给渠道。
+#
+# 设计（codex 第 8 轮实测后重写）：**先把百分号编码完全收敛，再在解码后的文本上
+# 一次性脱敏，并输出同一份文本**。旧实现「边遮边解码、输出半解码结果」会反复出现
+# 同一类漏口：`u:p%40A%20B%2540host` 解出空格后 `[^\s]*@` 断在空格，尾巴留成明文；
+# `%2522` 的多重编码要三轮才成形，中途每一步都可能把值切成两段。分析与输出用同
+# 一份串，才可能同时做到「不泄漏」和「不吞正常文本」。
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
+_SENSITIVE_KEYS = (r"(?:password|passwd|secret|token|authorization|api[_-]?key|"
+                   r"access_token|private_token|client_secret)")
+_SENSITIVE_KEY_RE = re.compile(
+    r'(?i)(?<![A-Za-z0-9_])(\\*[\"\']?' + _SENSITIVE_KEYS + r'\\*[\"\']?\s*[:=]\s*)')
+
+# 令牌形态规则：与编码无关，解码后照样命中。
+_TOKEN_RULES = (
     (re.compile(r"(?i)(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{8,}"), "github_pat_***"),
-    # 整段替换：头四位若含 `_`/`-`，分组写法会整串漏出（grok 第 9 轮）。
     (re.compile(r"(?i)(?<![A-Za-z0-9])glpat-[A-Za-z0-9_\-]{8,}"), "glpat-***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(xox[abposr]-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{4,}"), r"\1***"),
-    # query 里的密钥参数：参数名本身就表明「这是密钥」，值一律抹掉（不管形态）。
-    (re.compile(r"(?i)(?<![A-Za-z0-9_])((?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
-     r"\1***"),
-    # 结构化凭据：`{"password":"x"}`、`token: x`、`Authorization: Bearer x`。
-    # 这类值没有 URL/令牌前缀，只有「键名 + 引号/冒号」这一形状可认。
-    # 带引号的整段值必须整体吃掉（含空格与转义引号），只遮第一段会让
-    # `{"password":"first DEMOONLY"}` 留下尾巴（codex 第 3 轮 HIGH）。
-    (re.compile(r'(?i)("(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)"\s*:\s*")(?:[^"\\]|\\.)*(")'),
-     r"\1***\2"),
-    (re.compile(r"(?i)('(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)'\s*:\s*')(?:[^'\\]|\\.)*(')"),
-     r"\1***\2"),
-    # 键后到行尾整段遮蔽：无引号值可能含逗号/分号（`token: first, DEMOONLY`），
-    # 带引号但键名未加引号（`token: "a\"b DEMOONLY"`）时值边界也难可靠推断。
-    # 一律遮到行尾——宁可多遮，也不留半截明文（codex 第 4 轮 HIGH）。
-    # 键名不带引号、值带引号（`token: "a\"b DEMOONLY"`）：整体吃掉引号内的值。
-    (re.compile(r'''(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)"(?:[^"\\]|\\.)*"'''),
-     r'\1"***"'),
-    # 同一形状的单引号值（`token:'first DEMOONLY'`）：双引号规则管不到。
-    (re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)'(?:[^'\\]|\\.)*'"),
-     r"\1'***'"),
-    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!\s*["'])(?!\*\*\*)([^\r\n]+)"""),
-     r"\1***"),
-    # 兜底：已识别到敏感键，但值边界不可靠（字面 `\\\"`、未闭合引号、裸值里的引号）
-    # 时一律遮到行尾。前面几条规则先做精确遮蔽，这里只吃掉残余——
-    # 宁可多遮一行诊断，也不把半截明文写进 Git/journal（codex 第 6 轮 HIGH）。
-    # 键名可能带任意数量的字面反斜杠（`{\\\\\"password...}`），两侧都允许 \\\\*[\"']?。
-    (re.compile(r"(?i)(\\*[\"']?(?:password|passwd|secret|token|api[_-]?key|"
-                r"access_token|private_token|client_secret)\\*[\"']?\s*[:=]\s*)(?!\s*[\"'])(?!\*\*\*)[^\r\n]*"),
-     r"\1***"),
-    # Authorization 键（可带引号/反斜杠转义）：Basic/Bearer/短令牌一律整行遮蔽。
-    # 旧规则要求 `Authorization: Bearer <>=8 字符>`，JSON 形态与短令牌都会漏。
-    (re.compile(r'(?i)(\\*["\']?authorization\\*["\']?\s*[:=]\s*)[^\r\n]*'),
-     r"\1***"),
-    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
-    (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
-    # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
-    # 路径里可能有空格：抹到行尾。三种形态都要覆盖：`Identity file x`（git 报错）、
-    # `IdentityFile ~/.ssh/x`（ssh_config）、`Load key "x": ...`（ssh 报错）。
+    # query 参数形态：值不带引号（带引号的交给 _redact_kv，否则会把闭引号后的
+    # 正常文本一起吞掉——codex 第 8 轮实测 `token="closed"tail` 丢了 `tail`）。
+    (re.compile(r"(?i)(?<![A-Za-z0-9])((?:access_token|private_token|token|api_key|apikey|"
+                r"key|secret|password)=)(?![\"'])[^\s\"']+"), r"\1***"),
+    (re.compile(r"(?i)(bearer(?:\s+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     (re.compile(r"(?im)(identity\s*file[=\s]+).*$"), r"\1***"),
     (re.compile(r"(?im)(load\s+key\s+)[^\r\n]+"), r"\1***"),
 )
 
 
-_SENSITIVE_KEY_RE = re.compile(
-    r'(?i)(\\*["\']?(?:password|passwd|secret|token|authorization|api[_-]?key|'
-    r'access_token|private_token|client_secret)\\*["\']?\s*[:=]\s*)')
+def _decode_all(text: str, rounds: int = 6) -> str:
+    """把百分号编码反复解到稳定（`%2540` → `%40` → `@`）。"""
+    cur = text
+    for _ in range(rounds):
+        if "%" not in cur:
+            break
+        try:
+            nxt = urllib.parse.unquote(cur)
+        except Exception:
+            break
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
 
 
-def _mask_unclosed_quotes(text: str) -> str:
-    """敏感键后开了引号但找不到未转义闭合 → 从键处截断到末尾。
+def _url_token_end(text: str, start: int) -> int:
+    """URL 记号在解码文本里的右端：空白或成对引号/尖括号/中英标点处截止。"""
+    stop = " \t\r\n\"'<>()（）【】[]，。；、"
+    i = start
+    while i < len(text) and text[i] not in stop:
+        i += 1
+    return i
 
-    在**原始编码**文本上判定：先解码再判定会让 `%2F`→`/`、`%26`→`&` 提前改变
-    值边界，反而把后半截留成明文（codex PR#2 多轮实测）。因此这里把
-    `%22`/`%27` 以及 `%2522...` 这类多重编码都当作引号线索。
+
+def _hide_url_authority(text: str) -> str:
+    """含 `@` 的 URL 整条吞成 `scheme://***`。
+
+    在完全解码后的文本上做。判定用**整条 URL 记号**而不是 authority 段：解码会把
+    `%2F` 还原成 `/`，于是 `user:secret/USERINFO@host` 的 `@` 落在「路径」里，
+    按段切就会把 USERINFO 当路径留下来（codex 第 8 轮实测）。整条含 `@` 一律隐去，
+    既不泄漏也不依赖「@ 一定在 authority 里」这个已经不成立的假设。
     """
-    for m in list(_SENSITIVE_KEY_RE.finditer(text)):
-        rest = text[m.end():]
-        skip = len(rest) - len(rest.lstrip("\\"))
-        off = m.end() + skip
-        tok, width = None, 0
-        if text[off:off + 1] in ('"', "'"):
-            tok, width = text[off], 1
-        elif text[off:off + 1] == "%":
-            head = text[off:off + 24]
-            probe = head
-            for _ in range(5):
-                if probe[:1] in ('"', "'"):
-                    tok, width = probe[:1], None
-                    break
-                try:
-                    _d = urllib.parse.unquote(probe)
-                except Exception:
-                    break
-                if _d == probe:
-                    break
-                probe = _d
-        if tok is None:
+    out = []
+    i = 0
+    while i < len(text):
+        m = _SCHEME_RE.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.end()])
+        end = _url_token_end(text, m.end())
+        # 解码会把 `%20` 还原成空格，而空格正好是 URL 记号的截止符——所以判定要看
+        # **整行**剩余部分：只要含 `@`，就把这一行的 URL 尾巴整段吞掉。
+        # 这样 `u:p%40LEAK%20TAIL%2540host/p` 不会只遮前半截（codex 第 8 轮实测）。
+        line_end = text.find("\n", m.end())
+        if line_end < 0:
+            line_end = len(text)
+        if "@" in text[m.end():line_end]:
+            out.append("***")
+            i = line_end
             continue
-        if width is None:
-            # 多重编码：无法可靠换算原文长度，保守地截到末尾。
-            return text[:m.start()] + m.group(1) + "***"
-        i = off + width
-        closed = False
-        while i < len(text):
-            if text[i] == "\\":
-                i += 2
-                continue
-            if text[i] == tok:
-                closed = True
-                break
+        out.append(text[m.end():end])
+        i = end
+    return "".join(out)
+
+
+def _looks_like_kv_line(line: str) -> bool:
+    """这一行像不像「正常的一行键值/说明」，用于终止未闭合引号的续行吞噬。"""
+    s = line.strip()
+    if not s:
+        return True
+    return bool(re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*[:=]", s))
+
+
+def _redact_kv(text: str) -> str:
+    """敏感键的值：闭合引号吃到闭引号、未闭合吃到行尾（含裸续行）、裸值吃到行尾。
+
+    引号允许被反斜杠转义（`{\\"password\\": ...}` 这类 JSON-in-log）。
+    未闭合时不止吃到行尾：紧随其后的「不像键值行」的裸行也一起遮（真实泄漏常常
+    续到下一行），一旦遇到 `key=value` 形状或空行就停——这样既堵住
+    `token: "first\\nSECRET123`，又保留了 `token: %2522DEMO\\nNORMAL=ok` 的 NORMAL。
+    """
+    out = []
+    pos = 0
+    for m in _SENSITIVE_KEY_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        out.append(text[pos:m.start()])
+        out.append(m.group(1))
+        i = m.end()
+        while i < len(text) and text[i] in " \t\\":
             i += 1
-        if closed and ("\n" in text[off:i] or "\r" in text[off:i]):
-            closed = False
-        if not closed:
-            return text[:m.start()] + m.group(1) + "***"
+        quote = text[i] if i < len(text) and text[i] in ('"', "'") else ""
+        line_end = text.find("\n", i)
+        if line_end < 0:
+            line_end = len(text)
+        if quote:
+            j = i + 1
+            closed = -1
+            while j < len(text):
+                ch = text[j]
+                if ch == "\\":
+                    j += 2
+                    continue
+                if ch == quote:
+                    closed = j
+                    break
+                # 跨行的引号值允许，但遇到空行就认定为未闭合，避免吞掉整篇文档
+                if ch == "\n" and text[j + 1:j + 2] in ("\n", "\r"):
+                    break
+                j += 1
+            if closed >= 0:
+                out.append("***")
+                pos = closed + 1
+            else:
+                end = line_end
+                # 续行：一直吞到「像键值行」或空行为止
+                while end < len(text):
+                    nxt = text.find("\n", end + 1)
+                    if nxt < 0:
+                        nxt = len(text)
+                    if _looks_like_kv_line(text[end + 1:nxt]):
+                        break
+                    end = nxt
+                out.append("***")
+                pos = end
+        else:
+            out.append("***")
+            pos = line_end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _redact_once(text: str) -> str:
+    text = _hide_url_authority(text)
+    for _rx, _rep in _TOKEN_RULES:
+        text = _rx.sub(_rep, text)
+    text = _redact_kv(text)
     return text
 
 
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
-    # 阶段 1：在原始（未解码）文本上探测未闭合引号并截断。
-    # 不在解码后的副本上做：那会让 %2F/%26 提前变成 / 与 &，把值边界切错。
-    s = _mask_unclosed_quotes(s)
-
-    # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
-    # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。
-    import urllib.parse as _up
-    for _ in range(3):
-        for _rx, _rep in _REDACT_RULES:
-            s = _rx.sub(_rep, s)
-        try:
-            _dec = _up.unquote(s)
-        except Exception:
-            break
-        if _dec == s:
-            break
-        s = _mask_unclosed_quotes(_dec)
-    # 解码到上限后必须再抹一遍：最后一轮 unquote 可能刚好把参数名/令牌解成明文。
-    for _rx, _rep in _REDACT_RULES:
-        s = _rx.sub(_rep, s)
-    s = _mask_unclosed_quotes(s)
-    # 到上限仍有百分号 + 敏感词：说明多重编码没解完，半解码结果会把「参数名已编码、
-    # 值已明文」的密钥原样带出去。此时整条隐去，绝不输出半解码结果。
+    decoded = _decode_all(s)
+    # 解到上限仍能继续解码：说明还有一层没解开，半解码结果会把「参数名已编码、
+    # 值已明文」的密钥带出去。此时整条隐去，绝不输出半解码结果。
     try:
-        _still_encoded = _up.unquote(s) != s
+        _left = urllib.parse.unquote(decoded) != decoded
     except Exception:
-        _still_encoded = False
-    if _still_encoded or ("%" in s and re.search(
-            r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", s)):
+        _left = False
+    if _left:
+        return "[诊断疑似含多重编码凭据，已整条隐去]"
+    out = _redact_once(decoded)
+    if "%" in out and re.search(
+            r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", out):
         return "[诊断疑似含多重编码凭据，已整条隐去]"
     try:
         _lim = int(limit)
@@ -201,9 +231,10 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
         _lim = 800
     if _lim <= 0:          # 负数切片会从末尾取字符，等于把关键信息留成尾巴
         _lim = 0
-    if len(s) > _lim:
-        s = s[:_lim] + "…（已截断，原长 %d 字符）" % len(s)
-    return s
+    if len(out) > _lim:
+        out = out[:_lim] + "…（已截断，原长 %d 字符）" % len(out)
+    return out
+
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -714,17 +745,29 @@ def remote_display(url: Optional[str]) -> str:
     """
     if not url:
         return ""
-    # 编码 @ 的 URL 无法安全解析出主机名：`%40` 解出来就是 userinfo 分隔符，
-    # 原样输出会把整段令牌当成 hostname（codex PR#2 HIGH）。
-    if re.search(r"(?i)%(?:25)*40", str(url)):
-        return "（远端地址已隐藏：URL 含编码 @）"
+    # 先完全收敛百分号编码：`credmarker%25%34%30host` 解两轮就是 `credmarker@host`。
+    # 只扫字面 `%40` 会把它当普通主机名整段回吐（codex 第 8 轮 HIGH）。
+    dec = str(url)
+    for _ in range(6):
+        try:
+            _n = urllib.parse.unquote(dec)
+        except Exception:
+            break
+        if _n == dec:
+            break
+        dec = _n
     try:
-        import urllib.parse
-        _sp = urllib.parse.urlsplit(str(url))
+        _sp = urllib.parse.urlsplit(dec)
+    except Exception:
+        _sp = None
+    if _sp is not None and _sp.netloc:
+        # 解码后仍残留百分号：说明编码还没收敛干净，主机名与令牌无法区分，整条隐去。
+        if "%" in _sp.netloc:
+            return "（远端地址已隐藏：URL 含编码字符）"
+        # 带 userinfo 时只保留主机名——把整条隐去会让「同步失败到哪台机器」丢失，
+        # 而主机名本身不含凭据（codex 第 8 轮要求的只是「别把令牌当 hostname」）。
         if _sp.hostname:
             return "%s://%s" % (_sp.scheme or "https", _sp.hostname)
-    except Exception:
-        pass
     # scp 形态（git@host:owner/repo.git）无法解析出主机时也不能原样回吐：
     # 路径里可能有令牌，回退成固定占位。
     return "（远端地址已隐藏）"
