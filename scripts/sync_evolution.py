@@ -397,6 +397,13 @@ def _has_secret_shape(text: str) -> bool:
     _flat = re.sub(r"\s+", "", text)
     if _SENSITIVE_KEY_RE.search(text) or _SENSITIVE_KEY_RE.search(_flat):
         return True
+    # 换行可能把键名从中间拼开（`pass\nword=demo`）：压空后是 `failedpassword=`，
+    # 左边界断言会挡住它。判据只看「键名紧挨分隔符」，不再要求左边界
+    # （`monkey=1` 也会被算进来，fail-closed 下宁可多隐一条，codex 第 16 轮）。
+    _KEYNAMES = (r"(?:password|passwd|secret|token|authorization|api[_\-]?key|"
+                 r"access_token|private_token|client_secret|key)")
+    if re.search(r"(?i)" + _KEYNAMES + r"\s*[:=]", _flat):
+        return True
     for _rx, _rep in _TOKEN_RULES:
         if _rx.search(text):
             return True
@@ -427,7 +434,10 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     except Exception:
         _left = True
     # 编码换行会把一行拆成多行，字段边界因此不可确定 -> 整条隐去。
-    _enc_nl = decoded.count("\n") > s.count("\n")
+    # 行边界不只是 LF：`%0D` 解出来是回车，同样会把一行拆成两行
+    # （codex 第 16 轮）。按 CR/LF/CRLF 三种形态统一计数。
+    _lb = re.compile(r"\r\n|\r|\n")
+    _enc_nl = len(_lb.findall(decoded)) > len(_lb.findall(s))
     if _left or _enc_nl or _has_secret_shape(s) or _has_secret_shape(decoded):
         return _AMBIG_PLACEHOLDER
     # 外发只用**原文**：解码后的文本会把 `%20` 变成空格、把 `%FF` 变成替换符，
@@ -1040,9 +1050,14 @@ def remote_display(url: Optional[str]) -> str:
     # 会把 `DEMO` 当成主机名输出，codex 第 15 轮），整条隐去。
     if dec.count("@") >= 2:
         return "（远端地址已隐藏：凭据位置无法安全解析）"
-    # 主机名必须像个主机名：含空格/奇怪字符的片段不是主机，别当主机回吐。
+    # 主机名必须像个主机名：控制字符（含制表符）会在 urlsplit 里被悄悄拼掉，
+    # 逐段 DNS 标签校验则挡掉 `demo..example`、`-demo.example` 这类无效主机
+    # （codex 第 16 轮）。
+    if re.search(r"[\x00-\x20\x7f]", raw):
+        return "（远端地址已隐藏：凭据位置无法安全解析）"
     _hn = (_sp_raw.hostname or "")
-    if not _hn or not re.match(r"^[A-Za-z0-9._\-]+$", _hn):
+    _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?"
+    if not _hn or not re.match(r"^" + _LABEL + r"(?:\." + _LABEL + r")*$", _hn):
         return "（远端地址已隐藏：凭据位置无法安全解析）"
     # 解码后主机归属变了（换了 host 或解析不出）：说明凭据位置不可信，整条隐去。
     if not _host_raw or _host_dec != _host_raw:
