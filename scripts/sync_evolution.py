@@ -82,6 +82,12 @@ _REDACT_RULES = (
      r"\1'***'"),
     (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!["'])([^\r\n]+)"""),
      r"\1***"),
+    # 兜底：已识别到敏感键，但值边界不可靠（字面 `\\\"`、未闭合引号、裸值里的引号）
+    # 时一律遮到行尾。前面几条规则先做精确遮蔽，这里只吃掉残余——
+    # 宁可多遮一行诊断，也不把半截明文写进 Git/journal（codex 第 6 轮 HIGH）。
+    (re.compile(r"(?i)([\"']?(?:password|passwd|secret|token|api[_-]?key|"
+                r"access_token|private_token|client_secret)[\"']?\s*[:=]\s*)[^\r\n]*"),
+     r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。

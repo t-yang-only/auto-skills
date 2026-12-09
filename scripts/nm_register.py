@@ -306,12 +306,13 @@ class FileMutex:
                 pass
 
     def __enter__(self):
-        start = time.time()
+        # 单调时钟：墙钟回拨会让「超时」永远不到（codex 第 6 轮 MED）。
+        start = time.monotonic()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         while True:
             guard = self._acquire_guard()
             if guard is None:
-                if time.time() - start > self.timeout:
+                if time.monotonic() - start > self.timeout:
                     raise TimeoutError(self._timeout_detail())
                 time.sleep(self.poll_interval)
                 continue
@@ -332,7 +333,7 @@ class FileMutex:
                         return self
             finally:
                 self._release_guard(guard)
-            if time.time() - start > self.timeout:
+            if time.monotonic() - start > self.timeout:
                 raise TimeoutError(self._timeout_detail())
             time.sleep(self.poll_interval)
 
