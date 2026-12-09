@@ -94,6 +94,25 @@ def _git_run(args, cwd):
     )
 
 
+def _git_out(args, cwd):
+    """执行 git 并返回 (ok, stdout)：用于需要读输出的判定（status --porcelain）。
+
+    _git_run 刻意只回 stderr 最后一行，拿不到 stdout；判断「工作区是否干净」
+    必须看 stdout，所以单独给一个读输出的入口。
+    """
+    try:
+        res = subprocess.run(
+            ["git"] + list(args), cwd=str(cwd),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+    except Exception as e:
+        return False, "git %s 无法执行: %s" % (args[0], e)
+    if res.returncode != 0:
+        return False, (res.stderr or res.stdout or "").strip()
+    return True, res.stdout or ""
+
+
 def _ensure_private_git(private_remote):
     """首次初始化私有仓库：init → add → commit → remote，逐步校验。
 
@@ -103,6 +122,16 @@ def _ensure_private_git(private_remote):
     if not ok:
         return False, "Git 初始化未完成：" + why
 
+    return _finish_private_git(private_remote)
+
+
+def _finish_private_git(private_remote):
+    """补齐必要步骤（幂等）：暂存 → 首个提交 → 挂载远端。任一步失败即 ok=False。
+
+    单独拆出来的理由：`.git` 存在但缺首个提交/缺 origin 的重试路径必须能真的补齐。
+    旧实现只做只读校验，却对着使用者写「重新执行 --init 即可补齐」——而 --init 走的
+    正是那条只读分支，于是首次初始化失败后永远补不上（评审实测的死循环）。
+    """
     ok, why = _git_run(["add", "-A"], EVOLUTION_DIR)
     if not ok:
         return False, "Git 初始化未完成（暂存失败）：" + why
@@ -115,31 +144,43 @@ def _ensure_private_git(private_remote):
     if not head_ok:
         return False, "Git 初始化未完成（没有首个提交）：" + (commit_why or "commit 未产生提交")
 
-    msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
-    if not commit_ok:
-        msg = "已创建独立私有 Git 仓库（沿用已有提交）"
+    if commit_ok:
+        msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
+    else:
+        # commit 非零的原因不止「没有可提交的改动」：还有未配 user.identity、钩子
+        # 拒绝、索引锁、磁盘写满。只有「工作区确实干净」才算沿用已有提交；其余
+        # 一律算初始化未完成——否则新文件还躺在工作区，stdout 已经报了成功。
+        st_ok, st_out = _git_out(["status", "--porcelain"], EVOLUTION_DIR)
+        if st_ok and not (st_out or "").strip():
+            msg = "已创建独立私有 Git 仓库（沿用已有提交）"
+        else:
+            return False, "Git 初始化未完成（提交失败）：" + (
+                commit_why or "commit 非零，且工作区仍有未提交内容")
 
     if private_remote:
-        ok, why = _git_run(["remote", "add", "origin", private_remote], EVOLUTION_DIR)
-        if not ok:
-            return False, msg + "，但远端未挂载：" + why
-        msg += "，已挂载远端私有仓库: " + private_remote
+        # 幂等挂载：重跑 --init 时 origin 可能已存在（URL 相同就沿用、不同就改写）。
+        # 直接 `remote add` 会因 "origin already exists" 失败，让补绑远端永远做不成。
+        url_ok, cur_url = _git_run(["remote", "get-url", "origin"], EVOLUTION_DIR)
+        if url_ok and (cur_url or "").strip() == private_remote.strip():
+            msg += "，远端 origin 已挂载: " + private_remote
+        elif url_ok:
+            ok, why = _git_run(["remote", "set-url", "origin", private_remote], EVOLUTION_DIR)
+            if not ok:
+                # 失败文案里绝不能残留「已成功创建…并完成初始化提交」：那会让调用方
+                # 读到「初始化成功」，而远端其实没挂上。
+                return False, "远端挂载失败（origin 改写未成功）：" + why
+            msg += "，已将远端 origin 指向: " + private_remote
+        else:
+            ok, why = _git_run(["remote", "add", "origin", private_remote], EVOLUTION_DIR)
+            if not ok:
+                return False, "远端挂载失败（origin 未挂载）：" + why
+            msg += "，已挂载远端私有仓库: " + private_remote
     return True, msg
 
 
 def _verify_private_git(private_remote):
-    """重试路径：已有 .git 不等于仓库可用，要核对首个提交与显式远端。"""
-    head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
-    if not head_ok:
-        return False, "检测到 .git 但没有首个提交，私有库尚未就绪（重新执行 --init 补齐）"
-
-    msg = "已存在独立 Git 仓库"
-    if private_remote:
-        ok, why = _git_run(["remote", "get-url", "origin"], EVOLUTION_DIR)
-        if not ok:
-            return False, msg + "，但未挂载远端 origin（可用 --remote 重新执行 --init）：" + why
-        msg += "，远端 origin 可用"
-    return True, msg
+    """重试路径：`.git` 存在不等于仓库可用——缺首个提交/缺 origin 都要当场补齐。"""
+    return _finish_private_git(private_remote)
 
 
 def init_evolution_structure(
@@ -198,6 +239,10 @@ obsidian:
 """, encoding="utf-8")
 
     # 3. 配置 obsidian_sync (支持本地路径、在线知识库URL与访问密钥，均可留空，自动探测最优同步方式)
+    # target_obsidian 必须在 try 之前就有值：正常路径（auto_detect 成功）过去不赋值，
+    # 后面 status 里一读它就 UnboundLocalError——`--init` 正常执行时会直接崩掉。
+    target_obsidian = None
+    obsidian_cfg_ok = True
     try:
         from obsidian_bridge import auto_detect_obsidian_env, save_config as save_obs_config
         obs_cfg = auto_detect_obsidian_env(
@@ -205,8 +250,13 @@ obsidian:
             explicit_online_url=online_url,
             explicit_token=access_token
         )
-        save_obs_config(obs_cfg)
+        # 写盘失败不能当成功：配置没落盘时，后面所有同步都按旧配置跑。
+        if not save_obs_config(obs_cfg):
+            obsidian_cfg_ok = False
+        _vp = (obs_cfg or {}).get("vault_path") or ""
+        target_obsidian = Path(_vp) if _vp else None
     except Exception as e:
+        obsidian_cfg_ok = False
         target_obsidian = None
         if obsidian_path:
             target_obsidian = Path(obsidian_path)
@@ -240,9 +290,10 @@ obsidian:
 
     status = {
         "evolution_dir": str(EVOLUTION_DIR),
-        "status": "ready" if git_ok else "incomplete",
+        "status": "ready" if (git_ok and obsidian_cfg_ok) else "incomplete",
         "git_ok": git_ok,
         "git_status": git_msg,
+        "obsidian_config_ok": obsidian_cfg_ok,
         "obsidian_vault": str(target_obsidian) if target_obsidian else "未检测到，可后续手动指定",
         "subdirs": [d.name for d in subdirs]
     }
@@ -308,8 +359,10 @@ def main():
             access_token=args.access_token
         )
         print(json.dumps(st, ensure_ascii=False, indent=2))
-        if not st.get("git_ok", True):
-            print("\n[FAIL] 私有进化目录已创建，但 Git 初始化未完成，不能算成功。", file=sys.stderr)
+        if st.get("status") != "ready":
+            print("\n[FAIL] 私有进化目录已创建，但初始化未全部完成，不能算成功："
+                  "git_ok=%s obsidian_config_ok=%s"
+                  % (st.get("git_ok"), st.get("obsidian_config_ok")), file=sys.stderr)
             print("       已创建的文件全部保留；排查后重新执行 "
                   "`python scripts/init_evolution_vault.py --init` 即可补齐。", file=sys.stderr)
             sys.exit(1)

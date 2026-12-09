@@ -227,8 +227,16 @@ def import_skills_from_obsidian(vault_path: Optional[str] = None) -> Tuple[List[
     意义完全不同，调用方必须能从返回值上分辨这两件事，并据此决定退出码。
     """
     cfg = load_config()
-    target_vault = Path(vault_path or cfg.get("vault_path", ""))
-    if not target_vault.exists():
+    # 必须先在**字符串**上判空：Path("") 等于当前工作目录，既 exists() 为真、也会被
+    # rglob 递归扫描——于是「路径没配」被当成「扫当前目录」，一次都不报错。
+    raw_vault = (vault_path if vault_path is not None else cfg.get("vault_path", "")) or ""
+    raw_vault = str(raw_vault).strip()
+    if not raw_vault:
+        msg = "未配置 Obsidian 本地知识库路径（vault_path 为空），无法导入"
+        print(f"[ERROR] {msg}")
+        return [], [msg]
+    target_vault = Path(raw_vault)
+    if not target_vault.is_dir():
         msg = f"Obsidian 本地知识库路径不存在: {target_vault}"
         print(f"[ERROR] {msg}")
         return [], [msg]
@@ -365,7 +373,10 @@ def export_skill_to_obsidian(
     将指定的本地技能导出为 Obsidian 知识库笔记 (同时支持本地落盘与在线推送)
     """
     cfg = load_config()
-    target_vault = Path(vault_path or cfg.get("vault_path", ""))
+    # 同上：空串不能交给 Path() 兜底成当前目录，否则导出会把笔记写进 cwd/skills。
+    raw_vault = (vault_path if vault_path is not None else cfg.get("vault_path", "")) or ""
+    raw_vault = str(raw_vault).strip()
+    target_vault = Path(raw_vault) if raw_vault else None
     online_url = cfg.get("online_url", "")
     token = cfg.get("access_token", "")
 
@@ -407,7 +418,7 @@ exported_at: "{now_str}"
     # 依然返回 True，使用者拿到的是一条「导出成功」的假信号。
     wrote: List[str] = []
     errors: List[str] = []
-    if target_vault and target_vault.exists():
+    if target_vault is not None and target_vault.is_dir():
         try:
             out_dir = target_vault / target_subfolder
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -418,9 +429,9 @@ exported_at: "{now_str}"
         else:
             print(f"[OK] 技能【{skill_name}】已保存至本地 Obsidian 笔记: {out_file}")
             wrote.append("本地")
-    elif cfg.get("vault_path"):
-        # 配了路径但目录已不存在：静默跳过会让使用者以为已经导出过
-        errors.append(f"配置的本地知识库路径不存在: {target_vault}")
+    elif raw_vault:
+        # 指定了路径（显式参数或配置）但目录不存在：静默跳过会让使用者以为已经导出过
+        errors.append(f"指定的本地知识库路径不存在: {raw_vault}")
 
     # 2. 若配置了在线知识库，尝试在线推送
     if online_url:

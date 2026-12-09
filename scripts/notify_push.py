@@ -218,8 +218,13 @@ def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
     或不是对象时一律返回 (None, 说明) —— 调用方必须记成「未确认」：既不能
     算成功（会把没发出去的通知说成已送达），也不自动重发（会造成重复通知）。
     """
+    def _no_constants(name):
+        raise ValueError("非标准 JSON 常量: %s" % name)
+
     try:
-        r = json.loads(res)
+        # json.loads 默认接受裸 NaN/Infinity：它们不是合法 JSON，却会让
+        # `errcode == 0` 这类判定拿到一个「既非失败也非成功」的怪值。
+        r = json.loads(res, parse_constant=_no_constants)
     except Exception:
         return None, "%s返回非 JSON，未能确认是否送达: %s" % (channel, str(res)[:200])
     if not isinstance(r, dict):
@@ -260,10 +265,12 @@ def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     r, why = _parse_confirm(res, "企业微信")
     if r is None:
         return False, why
-    if r.get("errcode") == 0:
+    _ec = r.get("errcode")
+    if isinstance(_ec, bool) or not isinstance(_ec, int):
+        # bool 是 int 的子类：`errcode: false` 会因为 False == 0 被判成功。
+        return False, "企业微信响应 errcode 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+    if _ec == 0:
         return True, "企业微信机器人推送成功"
-    if "errcode" not in r:
-        return False, "企业微信响应缺少 errcode，未能确认是否送达: %s" % str(res)[:200]
     return False, f"企业微信错误: {r.get('errmsg')}"
 
 
@@ -283,10 +290,23 @@ def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     r, why = _parse_confirm(res, "飞书")
     if r is None:
         return False, why
-    if r.get("code") == 0 or r.get("StatusCode") == 0:
-        return True, "飞书群机器人推送成功"
-    if "code" not in r and "StatusCode" not in r:
-        return False, "飞书响应缺少 code/StatusCode，未能确认是否送达: %s" % str(res)[:200]
+    # 飞书旧版回调用 StatusCode、新版机器人用 code：两个都在时以 code 为准，否则
+    # `code:19024`（失败）会被 `StatusCode:0` 覆盖成成功。
+    if "code" in r:
+        _code = r.get("code")
+        if isinstance(_code, bool) or not isinstance(_code, int):
+            return False, "飞书响应 code 类型非法，未能确认是否送达: %s" % str(res)[:200]
+        if _code == 0:
+            return True, "飞书群机器人推送成功"
+        return False, f"飞书返回错误: {r.get('msg', res)}"
+    if "StatusCode" in r:
+        _sc = r.get("StatusCode")
+        if isinstance(_sc, bool) or not isinstance(_sc, int):
+            return False, "飞书响应 StatusCode 类型非法，未能确认是否送达: %s" % str(res)[:200]
+        if _sc == 0:
+            return True, "飞书群机器人推送成功"
+        return False, f"飞书返回错误: {r.get('StatusMessage', r.get('msg', res))}"
+    return False, "飞书响应缺少 code/StatusCode，未能确认是否送达: %s" % str(res)[:200]
     return False, f"飞书返回错误: {r.get('msg', res)}"
 
 
@@ -320,10 +340,11 @@ def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     r, why = _parse_confirm(res, "钉钉")
     if r is None:
         return False, why
-    if r.get("errcode") == 0:
+    _ec = r.get("errcode")
+    if isinstance(_ec, bool) or not isinstance(_ec, int):
+        return False, "钉钉响应 errcode 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+    if _ec == 0:
         return True, "钉钉机器人推送成功"
-    if "errcode" not in r:
-        return False, "钉钉响应缺少 errcode，未能确认是否送达: %s" % str(res)[:200]
     return False, f"钉钉返回错误: {r.get('errmsg')}"
 
 
@@ -344,10 +365,11 @@ def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     r, why = _parse_confirm(res, "PushPlus")
     if r is None:
         return False, why
-    if r.get("code") == 200:
+    _code = r.get("code")
+    if isinstance(_code, bool) or not isinstance(_code, int):
+        return False, "PushPlus 响应 code 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+    if _code == 200:
         return True, "PushPlus 推送成功"
-    if "code" not in r:
-        return False, "PushPlus 响应缺少 code，未能确认是否送达: %s" % str(res)[:200]
     return False, f"PushPlus 返回: {r.get('msg')}"
 
 
@@ -368,11 +390,13 @@ def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     r, why = _parse_confirm(res, "Telegram")
     if r is None:
         return False, why
-    if r.get("ok") is True:
+    _ok_flag = r.get("ok")
+    if _ok_flag is True:
         return True, "Telegram 推送成功"
-    if "ok" not in r:
-        return False, "Telegram 响应缺少 ok 字段，未能确认是否送达: %s" % str(res)[:200]
-    return False, f"TG 错误: {r.get('description')}"
+    if _ok_flag is False:
+        return False, f"TG 错误: {r.get('description')}"
+    # ok 缺失或为 null/非布尔：协议既没确认成功、也没确认失败，只能记「未确认」。
+    return False, "Telegram 响应 ok 非布尔或缺失，未能确认是否送达: %s" % str(res)[:200]
 
 
 def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -473,6 +497,23 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
     向所有启用的渠道（或指定渠道）并发/聚合广播消息
     """
     allow, cfg_channels = resolve_notify_policy()
+    _cfg_probe = load_channels_config()
+    _probe_channels = _cfg_probe.get("channels", {})
+    if target_channel and target_channel not in _probe_channels:
+        # 显式点名一个不存在的渠道：即便全局通知是关的，也必须如实记一次失败，
+        # 否则调用方读到「成功 0 / 失败 0」——一次都没发却像是检查通过。
+        print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")
+        return {
+            "title": title,
+            "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total_active_channels": 0,
+            "success_count": 0,
+            "failed_count": 1,
+            "skipped": True,
+            "skip_reason": "notifications.enabled=false",
+            "details": {target_channel: {
+                "success": False, "message": "渠道未配置（配置里没有该渠道）"}},
+        }
     if not allow:
         print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")
         return {
@@ -486,7 +527,7 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
             "details": {}
         }
 
-    cfg = load_channels_config()
+    cfg = _cfg_probe
     channels = cfg.get("channels", {})
     report = {
         "title": title,

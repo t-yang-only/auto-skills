@@ -911,7 +911,15 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
         conn = get_db_connection()
         sql = "DELETE FROM `tool_execution_traces` WHERE `created_at` < DATE_SUB(NOW(), INTERVAL %s DAY);"
         with conn.cursor() as cur:
-            affected = cur.execute(sql, (days,))
+            _ret = cur.execute(sql, (days,))
+            if isinstance(_ret, int) and not isinstance(_ret, bool):
+                affected = _ret
+            else:
+                # pymysql 的 execute() 返回受影响行数；隔离模式走 sqlite3 时返回的是
+                # Cursor 本身（行数在 rowcount 上）。按 int 直接用会让下面的
+                # `affected > 0` 抛 TypeError，把「清理成功」记成 OP_FAILED。
+                _rc = getattr(cur, "rowcount", None)
+                affected = int(_rc) if isinstance(_rc, int) and _rc >= 0 else 0
         conn.close()
         # 清理成功才写节流时间戳。
         # 落点必须与上面读取节流时一致（_state_dir）——原先这里写死
@@ -1101,11 +1109,20 @@ def _import_refs_raw(ref_file_path: str) -> int:
                 if attr.startswith("references"):
                     ref_list = getattr(mod, attr)
                     break
-        if not ref_list:
+        if ref_list is None:
             print(f"[ERROR] 未能在模块 {p.name} 中找到 references 数组！")
+            _set_op_result("import_refs", OP_FAILED,
+                           "模块内没有 references 数组: %s" % p.name)
+            return 0
+        if isinstance(ref_list, (list, tuple)) and len(ref_list) == 0:
+            # 合法零项：文件在、数组在、就是空的。与「找不到数组」必须分开——
+            # 一个 exit 0（SKIP），一个 exit 1（FAIL）。
+            print(f"[SKIP] 模块 {p.name} 的 references 数组为空（合法零项），未写入任何行。")
+            _set_op_result("import_refs", OP_NOOP, "references 为空（合法零项）")
             return 0
     except Exception as e:
         print(f"[ERROR] 加载模块失败: {e}")
+        _set_op_result("import_refs", OP_FAILED, "加载模块失败: %s" % e)
         return 0
 
     conn = get_db_connection()
@@ -1172,19 +1189,20 @@ def import_academic_references_file(ref_file_path: str) -> int:
         return 0
 
 
-def print_db_status() -> bool:
+def print_db_status():
     """查看数据库连接与各表行数概览。
 
-    返回 True 表示「看清楚了」：连上了、各启用表的读数都拿到了；按配置停用
-    也算 True（那是**有意的状态**，不是故障）。只有「启用了却查不动」才回
-    False —— --status --strict 用它决定退出码。默认展示（无参数）不看返回值。
+    本函数**只负责打印**（保持原签名、无返回值）：退出码由 CLI 读
+    op_result("status") 决定。改成返回 bool 会让「内部返回值一律不变」这条
+    约束失效，也会让调用方误以为它是个判定函数。
     """
     if not is_db_enabled():
         # 停用不是故障：照常去连再报「连接失败」，以后每次自检都像又坏了，
         # 反而会把真正的连接问题盖掉。
         print("[SKIP] 落库已按配置停用（database.enabled=false），未连接数据库。")
         print("       如需查看真实库状态：把 .evolution/config.yaml 的 database.enabled 改回 true 再执行。")
-        return True
+        _set_op_result("status", OP_NOOP, "database.enabled=false")
+        return
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -1224,11 +1242,14 @@ def print_db_status() -> bool:
         if failures:
             for item in failures:
                 print(f"[FAIL] 表读数失败 {item}", file=sys.stderr)
-            return False
-        return True
+            _set_op_result("status", OP_FAILED, "; ".join(failures)[:300])
+            return
+        _set_op_result("status", OP_DONE, "tables=%d" % len(counts))
+        return
     except Exception as e:
         print(f"[ERROR] 数据库连接失败: {e}")
-        return False
+        _set_op_result("status", OP_FAILED, "%s: %s" % (type(e).__name__, e))
+        return
 
 
 # ==============================================================================
@@ -1964,8 +1985,8 @@ def main():
         sys.exit(0)
 
     if args.status or len(sys.argv) == 1:
-        ok = print_db_status()
-        if args.strict and not ok:
+        print_db_status()
+        if args.strict and op_result("status")["state"] == OP_FAILED:
             print("[FAIL] --strict：落库已启用但状态查询失败。", file=sys.stderr)
             sys.exit(1)
 

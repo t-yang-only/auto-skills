@@ -491,8 +491,10 @@ def read_task_claims_strict(locks_dir: Path):
         name = lock_file.name
         try:
             raw = lock_file.read_text(encoding="utf-8")
-        except OSError as e:
-            problems.append("锁不可读 %s: %s" % (name, e))
+        except (OSError, UnicodeDecodeError) as e:
+            # 编码损坏（含 Windows 上 UTF-16LE 重定向写出的 \xff\xfe）既不是「没有
+            # 这个锁」，也不是「确定冲突」：它属于无法确认，必须进 problems 走 exit 4。
+            problems.append("锁不可读/解码失败 %s: %s" % (name, e))
             continue
         try:
             data = json.loads(raw)
@@ -508,21 +510,35 @@ def read_task_claims_strict(locks_dir: Path):
             problems.append("锁缺少合法 task_id %s: %r" % (name, tid))
             continue
 
-        exp = data.get("expires_at_ts", 0)
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        # 缺字段与「值为空」是两件事：缺 expires_at_ts 判断不了是否过期，缺 files
+        # 判断不了占了哪些文件——两者都只能算「无法确认」。一旦按 0 / [] 兜底，
+        # 「不知道」就会被说成「可安全编辑」。
+        if "expires_at_ts" not in data:
+            problems.append("锁缺少 expires_at_ts %s（无法判断是否仍然有效）" % name)
+            continue
+        exp = data["expires_at_ts"]
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp != exp:
+            # `exp != exp` 只对 NaN 成立：json.loads 默认接受裸 NaN，它不是「已过期」
+            # 也不是「未过期」，比较恒假会让它一路走到「可安全编辑」。
             problems.append("锁 expires_at_ts 类型非法 %s: %r" % (name, exp))
             continue
 
-        files = data.get("files", [])
+        if "files" not in data:
+            problems.append("锁缺少 files %s（无法判断占用了哪些文件）" % name)
+            continue
+        files = data["files"]
         if files is None:
-            files = []
+            problems.append("锁 files 为 null %s（无法判断占用了哪些文件）" % name)
+            continue
         if isinstance(files, str):
             files = [x.strip() for x in files.split(",") if x.strip()]
         elif not isinstance(files, list) or not all(isinstance(x, str) for x in files):
             problems.append("锁 files 字段非法 %s: %s" % (name, type(files).__name__))
             continue
         data["files"] = files
-        claims[tid] = data
+        # 同一 task_id 可能留下多个锁文件（历史重复 / 不同持有者）：按「文件」各存一条，
+        # 否则后读的会覆盖先读的，把已经确定的冲突悄悄抹掉。
+        claims["%s#%s" % (tid, name)] = data
 
     return claims, problems
 
@@ -1009,13 +1025,13 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
     now_ts = time.time()
     conflicts = []
 
-    for tid, c in claims.items():
+    for _key, c in claims.items():
         if now_ts < c.get("expires_at_ts", 0):
             target_files = c.get("files", [])
             overlap = set(file_list).intersection(set(target_files))
             if overlap:
                 conflicts.append({
-                    "task_id": tid,
+                    "task_id": c.get("task_id") or _key,
                     "holder": c.get("holder_id"),
                     "task_name": c.get("task_name"),
                     "overlapping_files": list(overlap),

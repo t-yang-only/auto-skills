@@ -522,6 +522,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         print("[WARN] .evolution 里有未完成的 rebase（.git/rebase-merge|rebase-apply），"
               "本轮跳过同步；请先 `git rebase --continue` 或 `git rebase --abort`。",
               file=sys.stderr, flush=True)
+        _set_sync_state("跳过：私有库停在未完成的 rebase 上（未提交、未推送）")
         return False
 
     # 记忆层是否随私有库走：关着就把它挡在提交面外（本机 info/exclude），
@@ -573,6 +574,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             print(f"[!] git commit 失败: {err}")
             print(f"[!] commit 失败详情: {err}", file=sys.stderr, flush=True)
             journal_record("repo.push", ok=False, stage="commit", error=err[:300])
+            _set_sync_state("失败：本地提交未成功（详见上方 [WARN]）")
             return False
         # 提取 commit sha
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
@@ -632,8 +634,10 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # --auto 的 stdout 被扔进 DEVNULL，错误只 print 就被吞了：
             # 必须同时进 stderr（落到 sync_auto.log），否则事后完全查不出为什么没推上去。
             print(f"[!] push 失败详情: {push_err or push_out}", file=sys.stderr, flush=True)
+            _set_sync_state("失败：推送到私有远端未成功（详见上方 [WARN]）")
     else:
         print("💡 [提示] 当前尚未配置私有远端 Git 地址 (可通过 --set-remote <url> 绑定)。本地私有版本已提交就绪。")
+        _set_sync_state("完成：未配置私有远端，仅本地提交")
 
     # 本轮到底有没有「新东西」上云。并发调用会派生多个 --auto 子进程，后到的那些
     # 通常什么都不用推；如果它们也各写一条 journal + 回执，9 次调用能造出 9 次
@@ -641,6 +645,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     did_work = bool(has_changes or ahead > 0)
     if push_success and remote_url and not did_work:
         print("[*] 本轮没有新内容上云（并发调用的后到者），不写回执")
+        _set_sync_state("无变更：没有需要上传的新内容")
         return True
 
     # 操作日志：拉取/推送是「上传技能到私有库」这条链路的落点，无论有没有改动都记一笔，
@@ -703,6 +708,10 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 有配远端但 push 失败时必须返回 False：旧实现无条件 return True，
     # 于是 `sync_evolution.py -m ...` 在推送失败时仍以 rc=0 退出，
     # 自动化把「没推上去」当成「推好了」（agy 第 55 轮 High #8）。
+    if push_success:
+        _set_sync_state("已推送")
+    elif not remote_url:
+        _set_sync_state("完成：未配置私有远端，仅本地提交")
     return bool(push_success or not remote_url)
 
 
@@ -1046,6 +1055,17 @@ def print_status():
     print("  - 状态查验: python scripts/sync_evolution.py --status\n")
 
 
+# --auto 的唯一结论来源：由 sync_private_evolution 在各出口显式写下，
+# 而不是靠事后匹配输出文本（「成功推送」与「无待提交改动」在无变更轮次会同时出现，
+# 谁先命中谁错）。
+_AUTO_SYNC_STATE = ""
+
+
+def _set_sync_state(text: str) -> None:
+    global _AUTO_SYNC_STATE
+    _AUTO_SYNC_STATE = text
+
+
 def main():
     parser = argparse.ArgumentParser(description="auto-skills 用户个人私有进化仓库自动同步与 Git 推送引擎")
     parser.add_argument("--status", action="store_true", help="查看私有进化仓库状态与远端配置")
@@ -1079,7 +1099,7 @@ def main():
         # 跳过抢锁直接推送（独立复查指出），而残留的旧 token 也会造成同样的无锁并发。
         token = _acquire_auto_sync_lock_wait()
         if not token:
-            print("[auto] 等锁超时，本轮未上传（数据仍在工作区）",
+            print("[auto] 本轮跳过：等锁超时，未上传（数据仍在工作区）",
                   file=sys.stderr, flush=True)
             sys.exit(0)
         try:
@@ -1093,27 +1113,23 @@ def main():
             # .evolution/sync_auto.log。此前返回值被直接丢弃，于是「无变更」「提交失败」
             # 「推送失败」在日志里长得一模一样（都只有一片空白），事后完全查不出
             # 这一轮到底推没推上去。2026-12 按评审意见补。
-            _buf = io.StringIO()
+            _buf, _errbuf = io.StringIO(), io.StringIO()
             try:
-                with contextlib.redirect_stdout(_buf):
+                # 两路都要抓：rebase 守卫等诊断写的是 stderr，只抓 stdout 会让它们
+                # 原样漏进日志，再被汇总成一句错的「推送失败」。
+                with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_errbuf):
                     _ok = sync_private_evolution(
                         message="chore: auto sync after invoke", notify=False)
             except Exception as _e:
-                print("[auto] sync failed: %r" % (_e,), file=sys.stderr, flush=True)
+                _detail = _errbuf.getvalue()
+                if _detail.strip():
+                    print(_detail.rstrip(), file=sys.stderr, flush=True)
+                print("[auto] 本轮失败：同步异常 %r" % (_e,), file=sys.stderr, flush=True)
             else:
-                _out = _buf.getvalue()
-                if not _ok and "未完成的 rebase" in _out:
-                    _state = "跳过：私有库停在未完成的 rebase 上（未提交、未推送）"
-                elif not _ok and "git commit 失败" in _out:
-                    _state = "失败：本地提交未成功（详见上方 [WARN]）"
-                elif not _ok:
-                    _state = "失败：推送到私有远端未成功（详见上方 [WARN]）"
-                elif "成功推送" in _out:
-                    _state = "已推送"
-                elif "无待提交改动" in _out:
-                    _state = "无变更：私有库工作区整洁，没有需要上传的内容"
-                else:
-                    _state = "完成（无新内容上云）"
+                _detail = _errbuf.getvalue()
+                if _detail.strip():
+                    print(_detail.rstrip(), file=sys.stderr, flush=True)
+                _state = _AUTO_SYNC_STATE or ("已推送" if _ok else "失败：未知原因")
                 print("[auto] 本轮%s" % _state, file=sys.stderr, flush=True)
         finally:
             release_auto_sync_lock(token)
