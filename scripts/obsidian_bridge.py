@@ -218,15 +218,20 @@ def push_note_to_online_vault(online_url: str, token: str, subfolder: str, filen
 # 本地与在线导入 / 导出核心动作
 # ==============================================================================
 
-def import_skills_from_obsidian(vault_path: Optional[str] = None) -> List[str]:
+def import_skills_from_obsidian(vault_path: Optional[str] = None) -> Tuple[List[str], List[str]]:
     """
     从 Obsidian 知识库中检索 #skill 笔记并导入为私有 custom_skills
+
+    返回 (imported, errors)。errors 为空才算全部成功：
+    「知识库里没有带 #skill 的笔记」与「有笔记但全部解析失败」对使用者的
+    意义完全不同，调用方必须能从返回值上分辨这两件事，并据此决定退出码。
     """
     cfg = load_config()
     target_vault = Path(vault_path or cfg.get("vault_path", ""))
     if not target_vault.exists():
-        print(f"[ERROR] Obsidian 本地知识库路径不存在: {target_vault}")
-        return []
+        msg = f"Obsidian 本地知识库路径不存在: {target_vault}"
+        print(f"[ERROR] {msg}")
+        return [], [msg]
 
     CUSTOM_SKILLS_DIR.mkdir(parents=True, exist_ok=True)
     imported = []
@@ -348,7 +353,7 @@ metadata:
         )
     except Exception:
         pass
-    return imported
+    return imported, failed
 
 
 def export_skill_to_obsidian(
@@ -396,14 +401,26 @@ exported_at: "{now_str}"
 """
 
     # 1. 本地落盘
-    local_ok = False
+    # 口径：返回值只代表「该写的都写成功了」。配了路径却写不出去、
+    # 配了在线端点却推不上去，都不能靠「另一个目标看起来可用」糊过去——
+    # 旧实现 return local_ok or bool(online_url) 在本地未绑定、在线推送失败时
+    # 依然返回 True，使用者拿到的是一条「导出成功」的假信号。
+    wrote: List[str] = []
+    errors: List[str] = []
     if target_vault and target_vault.exists():
-        out_dir = target_vault / target_subfolder
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_file = out_dir / f"{skill_name}.md"
-        out_file.write_text(obsidian_note, encoding="utf-8")
-        print(f"[OK] 技能【{skill_name}】已保存至本地 Obsidian 笔记: {out_file}")
-        local_ok = True
+        try:
+            out_dir = target_vault / target_subfolder
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_file = out_dir / f"{skill_name}.md"
+            out_file.write_text(obsidian_note, encoding="utf-8")
+        except Exception as e:
+            errors.append(f"写入本地知识库失败: {type(e).__name__}: {e}")
+        else:
+            print(f"[OK] 技能【{skill_name}】已保存至本地 Obsidian 笔记: {out_file}")
+            wrote.append("本地")
+    elif cfg.get("vault_path"):
+        # 配了路径但目录已不存在：静默跳过会让使用者以为已经导出过
+        errors.append(f"配置的本地知识库路径不存在: {target_vault}")
 
     # 2. 若配置了在线知识库，尝试在线推送
     if online_url:
@@ -417,10 +434,20 @@ exported_at: "{now_str}"
         )
         if ok:
             print(f"  [+] 在线同步成功: {msg}")
+            wrote.append("在线")
         else:
-            print(f"  [!] 在线同步提示: {msg}")
+            print(f"  [!] 在线同步失败: {msg}", file=sys.stderr)
+            errors.append(f"在线推送失败: {msg}")
 
-    return local_ok or bool(online_url)
+    for item in errors:
+        print(f"[FAIL] {item}", file=sys.stderr)
+    if errors:
+        return False
+    if not wrote:
+        print("[FAIL] 未绑定本地知识库路径，也未配置在线端点，没有任何可写目标。",
+              file=sys.stderr)
+        return False
+    return True
 
 
 def print_bridge_status():
@@ -478,27 +505,31 @@ def main():
     cfg = load_config()
 
     # 处理设置更改
+    # 口径：先把配置写进磁盘，成功之后才报「已更新」。
+    # 旧实现是先打 [OK]、再调用 save_config 并把返回值丢掉——写盘失败时
+    # 使用者看到的是「已更新为 …」，而文件里根本没有这行。
     modified = False
+    changes: List[str] = []
     if args.clear_online:
         cfg["online_url"] = ""
         cfg["access_token"] = ""
         modified = True
-        print("[OK] 已清空在线知识库地址与访问密钥 (恢复纯本地模式)")
+        changes.append("已清空在线知识库地址与访问密钥 (恢复纯本地模式)")
 
     if args.set_vault is not None:
         cfg["vault_path"] = args.set_vault.strip()
         modified = True
-        print(f"[OK] 本地知识库路径已更新为: {cfg['vault_path']}")
+        changes.append(f"本地知识库路径已更新为: {cfg['vault_path'] or '<留空>'}")
 
     if args.set_online is not None:
         cfg["online_url"] = args.set_online.strip()
         modified = True
-        print(f"[OK] 在线知识库地址已更新为: {cfg['online_url'] or '<留空>'}")
+        changes.append(f"在线知识库地址已更新为: {cfg['online_url'] or '<留空>'}")
 
     if args.set_token is not None:
         cfg["access_token"] = args.set_token.strip()
         modified = True
-        print(f"[OK] 访问密钥已更新为: {mask_token(cfg['access_token'])}")
+        changes.append(f"访问密钥已更新为: {mask_token(cfg['access_token'])}")
 
     if args.auto_detect:
         new_detected = auto_detect_obsidian_env(
@@ -510,18 +541,29 @@ def main():
         modified = True
 
     if modified:
-        save_config(cfg)
+        if not save_config(cfg):
+            print("[FAIL] 配置没有写入磁盘，以上改动一律未生效。", file=sys.stderr)
+            sys.exit(1)
+        for msg in changes:
+            print(f"[OK] {msg}")
 
     if args.status:
         print_bridge_status()
         sys.exit(0)
 
     if args.import_all:
-        import_skills_from_obsidian()
+        imported, errors = import_skills_from_obsidian()
+        if errors:
+            print(f"[FAIL] 导入未完成：{len(imported)} 个成功、{len(errors)} 项失败"
+                  f"（明细见上）。", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     if args.export:
-        export_skill_to_obsidian(args.export)
+        if not export_skill_to_obsidian(args.export):
+            print("[FAIL] 导出未全部完成，未写入的目标见上方 [FAIL] 明细。",
+                  file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     # 默认打印状态
