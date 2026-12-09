@@ -36,6 +36,8 @@ import json
 import time
 import uuid
 import argparse
+import io
+import contextlib
 import subprocess
 from pathlib import Path
 from datetime import datetime
@@ -1085,10 +1087,34 @@ def main():
             # 只能在 push 成功之后写，所以由 sync_private_evolution 内部再做一次
             # 「只认回执路径」的收尾提交 —— 否则回执永远留在本机，「每轮都推」
             # 就名不副实（本机数据与 origin 长期差几行，账实不符）。
+            #
+            # 退出码合同不变（--auto 恒 0：它是后台派生的尽力而为工作），但**结果必须
+            # 留痕**：本进程的 stdout 被父进程接到 DEVNULL，只有 stderr 会落进
+            # .evolution/sync_auto.log。此前返回值被直接丢弃，于是「无变更」「提交失败」
+            # 「推送失败」在日志里长得一模一样（都只有一片空白），事后完全查不出
+            # 这一轮到底推没推上去。2026-12 按评审意见补。
+            _buf = io.StringIO()
             try:
-                sync_private_evolution(message="chore: auto sync after invoke", notify=False)
+                with contextlib.redirect_stdout(_buf):
+                    _ok = sync_private_evolution(
+                        message="chore: auto sync after invoke", notify=False)
             except Exception as _e:
                 print("[auto] sync failed: %r" % (_e,), file=sys.stderr, flush=True)
+            else:
+                _out = _buf.getvalue()
+                if not _ok and "未完成的 rebase" in _out:
+                    _state = "跳过：私有库停在未完成的 rebase 上（未提交、未推送）"
+                elif not _ok and "git commit 失败" in _out:
+                    _state = "失败：本地提交未成功（详见上方 [WARN]）"
+                elif not _ok:
+                    _state = "失败：推送到私有远端未成功（详见上方 [WARN]）"
+                elif "成功推送" in _out:
+                    _state = "已推送"
+                elif "无待提交改动" in _out:
+                    _state = "无变更：私有库工作区整洁，没有需要上传的内容"
+                else:
+                    _state = "完成（无新内容上云）"
+                print("[auto] 本轮%s" % _state, file=sys.stderr, flush=True)
         finally:
             release_auto_sync_lock(token)
         sys.exit(0)
