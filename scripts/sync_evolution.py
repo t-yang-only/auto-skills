@@ -57,7 +57,7 @@ _REDACT_RULES = (
     (re.compile(r"(://)[^/\s]*@"), r"\1***@"),
     # 没有字面 @ 的编码形态（`user:p%40ss`）：整段 authority 遮蔽。
     # 必须排在字面 @ 规则之后，否则密码里的 %40 会被当成 userinfo 边界。
-    (re.compile(r"(://)[^/\s]*%40[^/\s]*"), r"\1***"),
+    (re.compile(r"(://)[^\s]*?(?:%40|%2540|%252540)"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{8,}"), "github_pat_***"),
     # 整段替换：头四位若含 `_`/`-`，分组写法会整串漏出（grok 第 9 轮）。
@@ -84,14 +84,14 @@ _REDACT_RULES = (
     # 同一形状的单引号值（`token:'first DEMOONLY'`）：双引号规则管不到。
     (re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)'(?:[^'\\]|\\.)*'"),
      r"\1'***'"),
-    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!\s*["'])([^\r\n]+)"""),
+    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!\s*["'])(?!\*\*\*)([^\r\n]+)"""),
      r"\1***"),
     # 兜底：已识别到敏感键，但值边界不可靠（字面 `\\\"`、未闭合引号、裸值里的引号）
     # 时一律遮到行尾。前面几条规则先做精确遮蔽，这里只吃掉残余——
     # 宁可多遮一行诊断，也不把半截明文写进 Git/journal（codex 第 6 轮 HIGH）。
     # 键名可能带任意数量的字面反斜杠（`{\\\\\"password...}`），两侧都允许 \\\\*[\"']?。
     (re.compile(r"(?i)(\\*[\"']?(?:password|passwd|secret|token|api[_-]?key|"
-                r"access_token|private_token|client_secret)\\*[\"']?\s*[:=]\s*)(?!\s*[\"'])[^\r\n]*"),
+                r"access_token|private_token|client_secret)\\*[\"']?\s*[:=]\s*)(?!\s*[\"'])(?!\*\*\*)[^\r\n]*"),
      r"\1***"),
     # Authorization 键（可带引号/反斜杠转义）：Basic/Bearer/短令牌一律整行遮蔽。
     # 旧规则要求 `Authorization: Bearer <>=8 字符>`，JSON 形态与短令牌都会漏。
@@ -714,6 +714,10 @@ def remote_display(url: Optional[str]) -> str:
     """
     if not url:
         return ""
+    # 编码 @ 的 URL 无法安全解析出主机名：`%40` 解出来就是 userinfo 分隔符，
+    # 原样输出会把整段令牌当成 hostname（codex PR#2 HIGH）。
+    if re.search(r"(?i)%(?:25)*40", str(url)):
+        return "（远端地址已隐藏：URL 含编码 @）"
     try:
         import urllib.parse
         _sp = urllib.parse.urlsplit(str(url))
