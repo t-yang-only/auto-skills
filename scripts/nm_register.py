@@ -430,16 +430,27 @@ class FileMutex:
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.acquired:
             return
-        guard = self._acquire_guard()
+        # 守卫只覆盖瞬时窗口，正常等待者可能正好占着它。这里不能「一次拿不到就
+        # 放弃」——那会把自己的锁留成必须等进程退出（或 600 秒）才能回收的僵锁
+        # （codex 第 4 轮 HIGH 实测）。有界重试约 2 秒；仍拿不到才跳过。
+        guard = None
+        _deadline = time.time() + 2.0
+        while True:
+            guard = self._acquire_guard()
+            if guard is not None:
+                break
+            if time.time() >= _deadline:
+                break
+            time.sleep(0.02)
         if guard is None:
             # 拿不到守卫时「读 token → unlink」之间存在窗口：另一个进程可能
             # 正好回收并接管，这一删就删掉了新持有者的锁（codex 第 3 轮 BLOCKER，
             # Windows 受控并发实测 B/C 同时 acquired=True）。
             # 宁可留一把会被兜底回收的残锁，也不冒双持的风险。
-            print("[!] 排他锁释放跳过：无法取得回收守卫（可能有其它进程正在回收）：%s"
+            print("[!] 排他锁释放跳过：2 秒内无法取得回收守卫（可能有其它进程正在回收）：%s"
                   % self.lock_path, file=sys.stderr)
-            print("    该锁已过期会被自动回收；如需立即继续，请确认无进程持有后手工删除。",
-                  file=sys.stderr)
+            print("    本进程仍存活期间该锁不会被自动回收；请确认无进程持有后手工删除，"
+                  "或等本进程退出。", file=sys.stderr)
             return
         try:
             self._exit_locked()

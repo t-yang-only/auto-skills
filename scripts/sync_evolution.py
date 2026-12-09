@@ -71,7 +71,13 @@ _REDACT_RULES = (
      r"\1***\2"),
     (re.compile(r"(?i)('(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)'\s*:\s*')(?:[^'\\]|\\.)*(')"),
      r"\1***\2"),
-    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*["']?)([^\r\n,;}"']+)"""),
+    # 键后到行尾整段遮蔽：无引号值可能含逗号/分号（`token: first, DEMOONLY`），
+    # 带引号但键名未加引号（`token: "a\"b DEMOONLY"`）时值边界也难可靠推断。
+    # 一律遮到行尾——宁可多遮，也不留半截明文（codex 第 4 轮 HIGH）。
+    # 键名不带引号、值带引号（`token: "a\"b DEMOONLY"`）：整体吃掉引号内的值。
+    (re.compile(r'''(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)"(?:[^"\\]|\\.)*"'''),
+     r'\1"***"'),
+    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!["'])([^\r\n]+)"""),
      r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),

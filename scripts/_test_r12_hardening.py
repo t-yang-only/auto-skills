@@ -142,9 +142,39 @@ def main():
         except Exception as e:  # noqa: BLE001
             ck("拒绝非法 TTL %r" % (ttl,), False, "异常 %r" % e)
 
+    # 8) 释放：短暂守卫竞争必须重试成功；一直拿不到才保留锁
+    rel = locks / "task_rel.json"
+    m = nm.FileMutex(rel, timeout=1.0)
+    m.__enter__()
+    _real_guard = m._acquire_guard
+    _calls = {"n": 0}
+
+    def _flaky():
+        _calls["n"] += 1
+        return None if _calls["n"] <= 5 else _real_guard()
+
+    m._acquire_guard = _flaky
+    m.__exit__(None, None, None)
+    ck("短暂竞争后仍释放", not rel.exists(), "guard calls=%d" % _calls["n"])
+
+    rel.write_text("x", encoding="utf-8")
+    m2 = nm.FileMutex(rel, timeout=1.0)
+    m2.acquired = True
+    m2._acquire_guard = lambda: None
+    m2.__exit__(None, None, None)
+    ck("无守卫时不删锁", rel.exists())
+
+    # 9) 结构化脱敏：整段值（含空格 / 转义引号 / 逗号分号）
+    import sync_evolution as se
+    for _s in ('{"password":"first DEMOONLY"}',
+               '{"password":"a\\"b DEMOONLY"}',
+               "token: first, DEMOONLY",
+               'token: "a\\"b DEMOONLY"'):
+        _out = se.redact_for_notify(_s, 300)
+        ck("整段遮蔽 %s" % _s[:18], "DEMOONLY" not in _out, _out)
+
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())
