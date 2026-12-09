@@ -168,6 +168,7 @@ def main():
     import sync_evolution as se
     for _s in ('{"password":"first DEMOONLY"}',
                '{"password":"a\\"b DEMOONLY"}',
+               '{\\"password\\":\\"first DEMOONLY\\"}',
                "token: first, DEMOONLY",
                "token:'first DEMOONLY'",
                'token: "a\\"b DEMOONLY"'):
