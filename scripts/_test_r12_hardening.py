@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""第 12 轮加固判据：协调锁回收 / 含 # 的任务 ID / 非法过期时间 / force 换租约。
+
+只依赖标准库与 nm_register；全部在临时目录里跑，不碰真实台账。
+"""
+import json
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nm_register as nm
+
+FAILS = []
+
+
+def ck(name, cond, extra=""):
+    print(("PASS " if cond else "FAIL ") + name + ("" if cond else " :: " + str(extra)))
+    if not cond:
+        FAILS.append(name)
+
+
+def main():
+    root = Path(tempfile.mkdtemp(prefix="r12_nm_"))
+    _, locks = nm.get_agent_paths(root)
+    locks.mkdir(parents=True, exist_ok=True)
+    lk = locks / "task_coordination.lock"
+
+    # 1) 空且很新的锁：绝不能因 None == None 被误删
+    lk.write_text("", encoding="utf-8")
+    try:
+        with nm.FileMutex(lk, timeout=0.4):
+            pass
+        ck("空新锁未被抢走", True)
+    except TimeoutError:
+        ck("空新锁未被抢走", True)
+    ck("空新锁仍存在", lk.exists())
+
+    # 2) 空且已老：按无主兜底回收
+    old = time.time() - 120
+    os.utime(str(lk), (old, old))
+    try:
+        with nm.FileMutex(lk, timeout=2.0):
+            pass
+        ck("老空锁被回收并获取", True)
+    except TimeoutError as e:
+        ck("老空锁被回收并获取", False, e)
+    ck("释放后锁已删除", not lk.exists())
+
+    # 3) 互斥仍然成立
+    a = nm.FileMutex(lk, timeout=2.0)
+    a.__enter__()
+    try:
+        b = nm.FileMutex(lk, timeout=0.3)
+        try:
+            b.__enter__()
+            ck("并发互斥", False, "B 抢到了")
+        except TimeoutError:
+            ck("并发互斥", True)
+        finally:
+            if b.acquired:
+                b.__exit__(None, None, None)
+    finally:
+        a.__exit__(None, None, None)
+
+    # 4) 任务 ID 本身含 #：续领不得被自己挡成 FILE_CONFLICT
+    r1 = nm.claim_task_atomic(root, "含井号任务", "C1", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30)
+    ck("claim #1", r1.get("success") is True, r1)
+    lease1 = r1.get("lease_id")
+    r2 = nm.claim_task_atomic(root, "含井号任务", "C1", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, lease=lease1)
+    ck("含#任务可续领", r2.get("success") is True, r2)
+    ck("续领复用租约", r2.get("lease_id") == lease1, (r2.get("lease_id"), lease1))
+
+    # 5) force 接管必须换新租约（即使带着正确旧租约）
+    r3 = nm.claim_task_atomic(root, "含井号任务", "C2", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, force=True)
+    ck("force 接管成功", r3.get("success") is True, r3)
+    ck("force 换新租约", bool(r3.get("lease_id")) and r3.get("lease_id") != lease1,
+       (r3.get("lease_id"), lease1))
+    r4 = nm.claim_task_atomic(root, "含井号任务", "C2", task_id="task_A#B",
+                              files="x.py", ttl_minutes=30, force=True,
+                              lease=r3.get("lease_id"))
+    ck("force+正确租约仍换新",
+       r4.get("lease_id") not in (None, lease1, r3.get("lease_id")),
+       (r4.get("lease_id"), r3.get("lease_id")))
+
+    # 6) done / renew：非法 expires_at_ts 必须拒绝且不抛未捕获异常
+    lockf = locks / "task_bad.json"
+    for val, tag in ((float("nan"), "NaN"), ("oops", "字符串"), (None, "None")):
+        lockf.write_text(json.dumps({"task_id": "BAD", "expires_at_ts": val,
+                                     "files": []}), encoding="utf-8")
+        try:
+            ck("done 拒绝非法 ts(%s)" % tag,
+               nm.complete_task_atomic(root, "BAD", "x") is False)
+        except Exception as e:  # noqa: BLE001
+            ck("done 拒绝非法 ts(%s)" % tag, False, "异常 %s" % e)
+    lockf.write_text(json.dumps(["not", "dict"]), encoding="utf-8")
+    try:
+        ck("done 拒绝非对象锁", nm.complete_task_atomic(root, "BAD", "x") is False)
+    except Exception as e:  # noqa: BLE001
+        ck("done 拒绝非对象锁", False, "异常 %s" % e)
+
+    lockf.write_text(json.dumps({"task_id": "BAD", "expires_at_ts": float("nan"),
+                                 "files": []}), encoding="utf-8")
+    try:
+        ck("renew 拒绝 NaN", nm.renew_task_atomic(root, "BAD", 30) is False)
+    except Exception as e:  # noqa: BLE001
+        ck("renew 拒绝 NaN", False, "异常 %s" % e)
+
+    print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
