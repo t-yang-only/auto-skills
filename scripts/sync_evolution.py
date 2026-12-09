@@ -124,6 +124,91 @@ def _starts_new_key(line: str) -> bool:
     return bool(_SENSITIVE_KEY_RE.match(s) or re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*[:=]", s))
 
 
+# —— 句子里的邮箱：`@` 两边都是散文时，它不是凭据形态 ——
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 只认**句末**标点：顿号与汉字都能被塞进 URL 路径（`a.co/密 汉字X@a.co`），
+# 而句号要真出现在凭据中间就罕见得多（codex 第 16 轮 1800 条交叉）。
+_CJK_PUNCT_RE = re.compile(r"[\u3002\uff01\uff1f\u2026]")
+# 一个「@ 记号」：两侧都是 URL/邮箱里会出现的 ASCII 字符。中文字与中文标点不并入，
+# 这样「有问题联系 ops@c.com，处理」里的邮箱不会被中文拖进同一个记号。
+_AT_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+\-/:=?&@#~]+@[A-Za-z0-9._%+\-/:=?&@#~]+")
+# 邮箱形状：local@domain.tld。userinfo/路径里才有的字符（`/` `:` `=` `?`）都不算。
+_EMAIL_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$")
+_EMAIL_SENTINEL = "\x00"
+
+
+def _is_email_token(tok: str) -> bool:
+    return bool(_EMAIL_TOKEN_RE.match(tok.rstrip(".,;:!?")))
+
+
+def _prose_email(seg: str, prefix: str) -> bool:
+    """这一段里的 `@` 是否只是**句子里的邮箱**（于是这个 URL 没有 userinfo）。
+
+    六道闸缺一不可，方向都是「判不出就按凭据处理、整条隐去」：
+      * scheme 之前要有汉字 —— 散文里的 URL 长在句子里；凭据行前面什么都没有。
+        这一条让「把中文塞进 URL 路径」的构造结构上就过不去；
+      * 只中和**第一个** `@` 记号 —— 同一行还有别的 `@`（`admin/P@ssw0rd`）时它留着
+        不动，整条仍隐去；
+      * 这个记号必须是**邮箱形状** —— `admin/P@ssw0rd`、`ALPHA@internal/repo` 都不算；
+      * 空白之前第一段要像 URL body（含 `.` 或 `/`）—— `https://密 X@a.co` 的第一段
+        是凭据本身；
+      * 空白之前不含冒号 —— `u:p with space@host` 的冒号是口令段；
+      * 空白之后要有**句末**标点 —— 证明这是一句话，而不是塞进路径的一段字。
+    """
+    if not _CJK_RE.search(prefix):
+        return False
+    toks = _AT_TOKEN_RE.findall(seg)
+    if not toks or not _is_email_token(toks[0]):
+        return False
+    # 不要求「本行只有这一个 `@`」：`_neutralize_prose_emails` 只中和第一个 `@`，
+    # 同行还有别的 `@`（`admin/P@ssw0rd`、`密@主机`）时它留着不动，于是仍然整条隐去。
+    # 变异 M4 证实「唯一 @ 记号」这个条件是冗余的（删掉后没有用例变红）。
+    head = seg.split("@", 1)[0]
+    parts = head.split(None, 1)
+    if len(parts) < 2:
+        return False
+    first, rest = parts[0], parts[1]
+    if not ("." in first or "/" in first):
+        return False
+    if ":" in head:
+        return False
+    return bool(_CJK_PUNCT_RE.search(rest))
+
+
+def _neutralize_prose_emails(text: str) -> str:
+    """把「句子里的邮箱」的 `@` 换成哨兵；剩下的 `@` 才按凭据形态处理。
+
+    fail-closed 的代价是「自由文本里出现 `@` 就整条隐去」（codex 第 14 轮裁决），
+    而中文通知里 `见 https://a/b 这份文档。联系 ops@x.com` 很常见 —— 整条消息会变成
+    占位符，人什么都看不到。判定交给 `_prose_email` 的六道闸：任何一条不成立就不中和。
+
+    只处理**同一行**。跨行的邮箱（`见 https://a/b 这份文档。\n联系 ops@x.com`）刻意
+    不处理：那要判断「上一行的 URL 与下一行的邮箱属于同一句」，不确定就按凭据处理。
+    """
+    if "@" not in text:
+        return text
+    out = []
+    i = 0
+    while i < len(text):
+        m = _SCHEME_RE.search(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:m.end()])
+        line_end = text.find("\n", m.end())
+        if line_end < 0:
+            line_end = len(text)
+        seg = text[m.end():line_end]
+        if "@" in seg and _prose_email(seg, text[i:m.start()]):
+            k = seg.index("@")
+            out.append(seg[:k] + _EMAIL_SENTINEL + seg[k + 1:])
+        else:
+            out.append(seg)
+        i = line_end
+    return "".join(out)
+
+
 def _hide_url_authority(text: str) -> str:
     """含 `@` 的 URL 整段吞成 `scheme://***`（含解码出来的换行续行）。
 
@@ -421,7 +506,16 @@ def _looks_like_jwt(text: str) -> bool:
                     h + "=" * (-len(h) % 4)).decode("utf-8", "ignore").strip()
             except Exception:
                 continue
-            if _dec.startswith("{"):
+            if not _dec.startswith("{"):
+                continue
+            # 只认**真的** JSON 对象：`example` 这类普通词 base64 解出来的随机字节
+            # 偶尔以 `{` 开头，只看首字符会把含 `example.com` 的文本整条隐去
+            # （第 26 轮实测：`_looks_like_jwt("example.com") == True`）。
+            try:
+                _obj = json.loads(_dec)
+            except Exception:
+                continue
+            if isinstance(_obj, dict) and _obj:
                 return True
     return False
 
@@ -453,9 +547,11 @@ def _shape_hit(text: str) -> bool:
         return True
     if _looks_like_jwt(text):
         return True
-    # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
-    # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
-    if "@" in text:
+    # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者在解码后的文本上无法
+    # 区分，默认按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。例外是
+    # 「句子里的邮箱」——中文通知里 `见 https://a/b 这份文档。联系 ops@x.com` 很常见，
+    # 中和掉这处 `@` 之后若没有别的 `@`，就正常外发（见 `_neutralize_prose_emails`）。
+    if "@" in _neutralize_prose_emails(text):
         return True
     return False
 
