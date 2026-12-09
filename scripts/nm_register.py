@@ -431,11 +431,20 @@ class FileMutex:
         if not self.acquired:
             return
         guard = self._acquire_guard()
+        if guard is None:
+            # 拿不到守卫时「读 token → unlink」之间存在窗口：另一个进程可能
+            # 正好回收并接管，这一删就删掉了新持有者的锁（codex 第 3 轮 BLOCKER，
+            # Windows 受控并发实测 B/C 同时 acquired=True）。
+            # 宁可留一把会被兜底回收的残锁，也不冒双持的风险。
+            print("[!] 排他锁释放跳过：无法取得回收守卫（可能有其它进程正在回收）：%s"
+                  % self.lock_path, file=sys.stderr)
+            print("    该锁已过期会被自动回收；如需立即继续，请确认无进程持有后手工删除。",
+                  file=sys.stderr)
+            return
         try:
             self._exit_locked()
         finally:
-            if guard is not None:
-                self._release_guard(guard)
+            self._release_guard(guard)
 
     def _exit_locked(self):
         try:
@@ -907,10 +916,14 @@ def claim_task_atomic(
                         })
 
         # 成功获得认领权：分配严格单调 Agent ID
-        try:
-            _ttl_min = int(ttl_minutes)
-        except (TypeError, ValueError):
-            _ttl_min = -1
+        _ttl_min = -1
+        if not isinstance(ttl_minutes, bool) and isinstance(ttl_minutes, (int, float)):
+            try:
+                _f = float(ttl_minutes)
+                if math.isfinite(_f) and _f.is_integer():
+                    _ttl_min = int(_f)
+            except (OverflowError, ValueError):
+                _ttl_min = -1
         if not (1 <= _ttl_min <= 7 * 24 * 60):
             return _reg({
                 "success": False,
@@ -1350,10 +1363,14 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
             if now_ts >= float(_cur_exp):
                 print("[!] 任务 [%s] 的租约已过期，不能续期；请重新认领" % tid)
                 return False
-            try:
-                _ext = int(extend_minutes)
-            except (TypeError, ValueError):
-                _ext = -1
+            _ext = -1
+            if not isinstance(extend_minutes, bool) and isinstance(extend_minutes, (int, float)):
+                try:
+                    _ef = float(extend_minutes)
+                    if math.isfinite(_ef) and _ef.is_integer():
+                        _ext = int(_ef)
+                except (OverflowError, ValueError):
+                    _ext = -1
             if not (1 <= _ext <= 7 * 24 * 60):
                 print("[!] extend_minutes 必须是 1..10080 的整数，收到 %r" % (extend_minutes,))
                 return False
