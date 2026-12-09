@@ -1113,17 +1113,18 @@ def _import_refs_raw(ref_file_path: str) -> int:
         spec.loader.exec_module(mod)
         # 按「字段是否存在」选，不按真值选：`references = {}` / `references = ""` 是
         # falsy，用 `or` 链会让它们掉到 dir() 兜底里，最后被当成「合法零项」。
-        ref_list = None
+        _MISSING = object()
+        ref_list = _MISSING
         for _attr in ("references_100", "references_85", "references"):
             if hasattr(mod, _attr):
                 ref_list = getattr(mod, _attr)
                 break
-        if ref_list is None:
+        if ref_list is _MISSING:
             for attr in dir(mod):
                 if attr.startswith("references"):
                     ref_list = getattr(mod, attr)
                     break
-        if ref_list is None:
+        if ref_list is _MISSING:
             print(f"[ERROR] 未能在模块 {p.name} 中找到 references 数组！")
             _set_op_result("import_refs", OP_FAILED,
                            "模块内没有 references 数组: %s" % p.name)
@@ -1145,6 +1146,11 @@ def _import_refs_raw(ref_file_path: str) -> int:
             print(f"[SKIP] 模块 {p.name} 的 references 数组为空（合法零项），未写入任何行。")
             _set_op_result("import_refs", OP_NOOP, "references 为空（合法零项）")
             return 0
+    except SystemExit as e:
+        # 模块在导入期自己 sys.exit(0)：既没入库、也没失败信号，只能记失败。
+        print(f"[ERROR] 模块 {p.name} 在导入期调用了 sys.exit({e.code})，未完成任何导入。")
+        _set_op_result("import_refs", OP_FAILED, "模块导入期 SystemExit(%s)" % (e.code,))
+        return 0
     except Exception as e:
         print(f"[ERROR] 加载模块失败: {e}")
         _set_op_result("import_refs", OP_FAILED, "加载模块失败: %s" % e)
@@ -1209,8 +1215,14 @@ def import_academic_references_file(ref_file_path: str) -> int:
         return _import_refs_raw(ref_file_path)
     except Exception as e:
         _set_op_result("import_refs", OP_FAILED, "%s: %s" % (type(e).__name__, e))
+        _before = spool_count()
         _spool_on_failure("academic_references", "_import_refs_raw",
                           (str(ref_file_path),), {}, e)
+        # 只有暂存队列真的变长，才允许对外说「已写入本地暂存」。
+        _spooled = spool_count() > _before
+        _set_op_result("import_refs", OP_FAILED,
+                       "落库失败: %s: %s%s" % (type(e).__name__, e,
+                                            "；已写入本地暂存" if _spooled else ""))
         return 0
 
 
@@ -1229,13 +1241,22 @@ def print_db_status():
         _set_op_result("status", OP_NOOP, "database.enabled=false")
         return
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-        # 探测 SQL 必须按后端选：隔离模式跑的是 SQLite，MySQL 的 VERSION() 在那里
-        # 直接报 "no such function: VERSION"，会把「库好好的」判成连接失败。
-        if _isolation_active():
+        _iso = _isolation_active()
+        if _iso:
+            # 只读探测：库文件不存在就**不要建**它（一个标称只读的 --test 不该在
+            # 磁盘上留下新库），直接按「尚未创建」跳过。
+            _iso_path = _isolation_path()
+            if _iso_path is None or not _iso_path.exists():
+                print("[SKIP] 隔离库尚未创建（%s），未连接、未建表。" % (_iso_path or "<未设置>"))
+                _set_op_result("status", OP_NOOP, "isolated db absent")
+                return
+            import sqlite3 as _sqlite3
+            conn = _sqlite3.connect("file:%s?mode=ro" % str(_iso_path).replace("\\", "/"), uri=True)
+            cur = conn.cursor()
             cur.execute("SELECT sqlite_version(), 'sqlite(isolated)', 'n/a'")
         else:
+            conn = get_db_connection()
+            cur = conn.cursor()
             cur.execute("SELECT VERSION(), DATABASE(), CURRENT_USER()")
         v, db, u = cur.fetchone()
 
@@ -1260,7 +1281,7 @@ def print_db_status():
         print("\n" + "=" * 70)
         print("🐬 auto-skills 数据库存储状态 (MySQL 8.4 Engine)")
         print("=" * 70)
-        print(f"- 数据库引擎 : MySQL {v}")
+        print(f"- 数据库引擎 : {'SQLite' if _iso else 'MySQL'} {v}")
         print(f"- 当前数据库 : {db}")
         print(f"- 数据库用户 : {u}")
         print(f"- 主机与端口 : (见 config.yaml / 环境变量)")
@@ -2018,8 +2039,8 @@ def main():
             _d = op_result("import_refs")["detail"]
             # 只有真走了落库失败（写了暂存）才提 --flush-spool；文件/模块本身的问题
             # 根本没进暂存，再提示「已暂存」就是谎报。
-            _hint = ("" if ("加载模块失败" in _d or "references" in _d)
-                     else "（记录已暂存，恢复后可用 --flush-spool 补传）")
+            _hint = ("（记录已暂存，恢复后可用 --flush-spool 补传）"
+                     if "已写入本地暂存" in _d else "")
             print(f"[FAIL] 参考文献入库失败：{_d}{_hint}", file=sys.stderr)
             sys.exit(1)
         sys.exit(0)

@@ -348,7 +348,13 @@ def get_agent_paths(root: Path) -> Tuple[Path, Path]:
     agent_dir = root / AGENT_DIR_NAME
     locks_dir = agent_dir / LOCKS_DIR_NAME
     agent_dir.mkdir(parents=True, exist_ok=True)
-    locks_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        locks_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # 锁路径被普通文件/坏链接占着：这里**不能**抛。探测阶段一抛，check-file
+        # 就变成 traceback（exit 1，恰好是「确定冲突」那个码）；留给严格读取器
+        # 按「无法确认」处理，才能给出约定的 exit 4。
+        pass
     return agent_dir, locks_dir
 
 
@@ -468,6 +474,20 @@ def get_task_claims(locks_dir: Path) -> Dict[str, Dict[str, Any]]:
     return claims
 
 
+def _valid_ts(exp) -> bool:
+    """时间戳是否可安全比较：拒 bool、非数字、NaN、±Infinity 与超大整数。
+
+    超大 int（如 1 后面 310 个 0）过 math.isfinite 时会被转成 float 而抛
+    OverflowError——那是个未捕获异常，会把「无法确认」变成 traceback。
+    """
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(exp))
+    except (OverflowError, ValueError):
+        return False
+
+
 def read_task_claims_strict(locks_dir: Path):
     """严格读取任务锁：返回 (claims, problems)。
 
@@ -481,6 +501,10 @@ def read_task_claims_strict(locks_dir: Path):
 
     if not locks_dir.exists():
         problems.append("锁目录不存在: %s" % locks_dir)
+        return claims, problems
+    if not locks_dir.is_dir():
+        # 同名普通文件：枚举会抛 NotADirectoryError/FileExistsError，属无法确认。
+        problems.append("锁路径不是目录: %s" % locks_dir)
         return claims, problems
     try:
         lock_files = sorted(locks_dir.glob("task_*.json"))
@@ -518,7 +542,7 @@ def read_task_claims_strict(locks_dir: Path):
             problems.append("锁缺少 expires_at_ts %s（无法判断是否仍然有效）" % name)
             continue
         exp = data["expires_at_ts"]
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+        if not _valid_ts(exp):
             # NaN / ±Infinity 都不是合法时间戳：json.loads 默认接受裸 NaN 与 -Infinity，
             # 前者比较恒假、后者比较恒真，两种都会让「无法确认」一路走到「可安全编辑」。
             problems.append("锁 expires_at_ts 类型非法 %s: %r" % (name, exp))
@@ -635,21 +659,24 @@ def claim_task_atomic(
 
         # 检查涉及的文件是否有其他 Agent 正在修改
         file_list = [f.strip() for f in files.split(",") if f.strip()]
+        # 无论本次是否声明了文件，都先严格读一遍锁目录：自己这个 task 的旧锁若是
+        # 「无法确认」状态（NaN/坏 JSON/坏编码），直接覆盖等于替别人释放占用。
+        all_claims, claim_problems = read_task_claims_strict(locks_dir)
+        if claim_problems:
+            return _reg({
+                "success": False,
+                "task_id": tid,
+                "status": "FILE_CONFLICT_UNCONFIRMED",
+                "message": ("⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，"
+                            "不能认领：%s" % (len(claim_problems),
+                                             "; ".join(claim_problems[:3]))),
+            })
         if file_list:
-            # 必须用严格读取器：宽容口径会把坏锁吞成「没有这个锁」，于是别人手里
-            # 那把锁（可能正握着你要改的文件）等于不存在，认领直接放行。
-            all_claims, claim_problems = read_task_claims_strict(locks_dir)
-            if claim_problems:
-                return _reg({
-                    "success": False,
-                    "task_id": tid,
-                    "status": "FILE_CONFLICT_UNCONFIRMED",
-                    "message": ("⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，"
-                                "不能判定为安全：%s" % (len(claim_problems),
-                                                        "; ".join(claim_problems[:3]))),
-                })
+            _target_lock = "task_%s.json" % tid
             for other_key, other_c in all_claims.items():
-                if (other_c.get("task_id") or "").upper() == tid:
+                # 只跳过「本次将要写的这一把」，同一 task_id 的其它锁仍要逐把判定：
+                # 按 task_id 整批跳过会漏掉历史遗留的有效锁。
+                if other_key.split("#", 1)[-1] == _target_lock:
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])

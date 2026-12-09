@@ -132,21 +132,43 @@ def _finish_private_git(private_remote):
     旧实现只做只读校验，却对着使用者写「重新执行 --init 即可补齐」——而 --init 走的
     正是那条只读分支，于是首次初始化失败后永远补不上（评审实测的死循环）。
     """
+    # 私有层里有两类东西绝不能进 Git：凭据目录，和向导自己写下的访问令牌。
+    # 用仓库本地的 info/exclude（不进提交、也不改上游 .gitignore）。
+    try:
+        _excl = EVOLUTION_DIR / ".git" / "info" / "exclude"
+        _excl.parent.mkdir(parents=True, exist_ok=True)
+        _have = _excl.read_text(encoding="utf-8") if _excl.exists() else ""
+        _need = [x for x in ("secrets/", "obsidian_sync/config.json") if x not in _have]
+        if _need:
+            _excl.write_text((_have + ("" if not _have or _have.endswith("\n") else "\n")
+                              + "\n".join(_need) + "\n"), encoding="utf-8")
+    except Exception:
+        pass
+
     # 只暂存向导自己负责的内容：`git add -A` 会把 secrets/ 里的凭据、以及用户之后
     # 随手放进 .evolution 的任何文件一起提交进私有库——那不是本向导的写域。
     _owned = ("README.md", "profile", "custom_skills", "obsidian_sync", "journal")
+    # 只对**实际存在**的路径做 add / diff / commit：把不存在的路径交给
+    # `git commit -- <paths>` 会直接报 `pathspec ... did not match`，把一次健康的
+    # 重跑判成初始化失败。
+    def _trackable(_p):
+        if _p.is_file():
+            return True
+        if _p.is_dir():
+            # 空目录 git 不跟踪：把它写进 pathspec 会得到 "did not match"。
+            return any(_x.is_file() for _x in _p.rglob("*"))
+        return False
+
+    _owned = tuple(x for x in _owned if _trackable(EVOLUTION_DIR / x))
     for _rel in _owned:
-        if not (EVOLUTION_DIR / _rel).exists():
-            continue
         ok, why = _git_run(["add", "--", _rel], EVOLUTION_DIR)
         if not ok:
             return False, "Git 初始化未完成（暂存失败）：" + why
 
     head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
-    # `--untracked-files=no`：未跟踪文件（例如用户后来放进 secrets/ 的凭据）不该
-    # 把「向导是否有东西要提交」判成脏——否则每次重跑都会去 commit，然后因
-    # 「nothing to commit」返回非零，把一个健康仓库报成初始化失败。
-    st_ok, st_out = _git_out(["status", "--porcelain", "--untracked-files=no"], EVOLUTION_DIR)
+    # 只认「自有路径里已暂存的差异」：未跟踪文件（如用户放进 secrets/ 的凭据）
+    # 不该把仓库判成脏；用户自己 git add 的其它文件也必须留在暂存区、不被本向导带走。
+    st_ok, st_out = _git_out(["diff", "--cached", "--name-only", "--"] + list(_owned), EVOLUTION_DIR)
     dirty = bool((st_out or "").strip()) if st_ok else True
     commit_ok, commit_why = True, ""
     if head_ok and st_ok and not dirty:
@@ -155,8 +177,10 @@ def _finish_private_git(private_remote):
         # 而工作区恰好干净时又会把真实失败读成「沿用已有提交」。
         msg = "已创建独立私有 Git 仓库（沿用已有提交）"
     else:
+        # 带 pathspec：只提交自有路径，用户已暂存的其它文件仍留在暂存区。
         commit_ok, commit_why = _git_run(
-            ["commit", "-m", "chore: init private evolution vault"], EVOLUTION_DIR
+            ["commit", "-m", "chore: init private evolution vault", "--"] + list(_owned),
+            EVOLUTION_DIR
         )
         head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
         if not head_ok:
