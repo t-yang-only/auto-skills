@@ -77,6 +77,9 @@ _REDACT_RULES = (
     # 键名不带引号、值带引号（`token: "a\"b DEMOONLY"`）：整体吃掉引号内的值。
     (re.compile(r'''(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)"(?:[^"\\]|\\.)*"'''),
      r'\1"***"'),
+    # 同一形状的单引号值（`token:'first DEMOONLY'`）：双引号规则管不到。
+    (re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)'(?:[^'\\]|\\.)*'"),
+     r"\1'***'"),
     (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!["'])([^\r\n]+)"""),
      r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),

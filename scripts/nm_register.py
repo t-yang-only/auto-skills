@@ -434,12 +434,14 @@ class FileMutex:
         # 放弃」——那会把自己的锁留成必须等进程退出（或 600 秒）才能回收的僵锁
         # （codex 第 4 轮 HIGH 实测）。有界重试约 2 秒；仍拿不到才跳过。
         guard = None
-        _deadline = time.time() + 2.0
+        # 截止时间用单调时钟：系统时钟回拨时 time.time() 会让重试远超上限
+        # （codex 第 5 轮 MED 实测回拨 30 秒 → 实际等了 2.31s 以上仍在等）。
+        _deadline = time.monotonic() + 2.0
         while True:
             guard = self._acquire_guard()
             if guard is not None:
                 break
-            if time.time() >= _deadline:
+            if time.monotonic() >= _deadline:
                 break
             time.sleep(0.02)
         if guard is None:
