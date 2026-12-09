@@ -199,10 +199,15 @@ def main():
             ('https://user:sec%2FMARK%40host token: "x\nSEC_U', "MARK"),
             ('token: \\"first\nSEC_ESC', "SEC_ESC"),
             ('https://user:p%40ss@host', "ss@host"),
-            ('https://user:p%40ss%40host', "p%40")):
+            ('https://user:p%40ss%40host', "p%40"),
+            ('https://user:p%2FSYNTH_DEPTH%2540host', "SYNTH_DEPTH")):
         ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
     ck("已闭合引号保留尾随文本",
        "tail" in se.redact_for_notify('token: "closed" tail', 300))
+    ck("等号写法保留尾随文本",
+       "tail" in se.redact_for_notify('token="closed" tail', 300))
+    ck("remote_display 隐藏编码 @",
+       "SYNTH" not in se.remote_display('https://SYNTH_REMOTE_TOKEN%40host'))
 
     # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
     _bad = locks / "task_badneighbor.json"
