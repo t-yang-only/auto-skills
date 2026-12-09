@@ -103,24 +103,42 @@ _REDACT_RULES = (
 )
 
 
+_SENSITIVE_KEY_RE = re.compile(
+    r'(?i)(\\*["\']?(?:password|passwd|secret|token|authorization|api[_-]?key|'
+    r'access_token|private_token|client_secret)\\*["\']?\s*[:=]\s*)')
+
+
+def _mask_unclosed_quotes(text: str) -> str:
+    """敏感键后开了引号但全文找不到未转义闭合 → 从键处截断到末尾。
+
+    必须遍历所有敏感字段（codex PR#2 复核：只看第一个会漏），并按转义语义
+    跳过 `\"`（按原始引号计数会把转义引号当成闭合）。
+    """
+    for m in list(_SENSITIVE_KEY_RE.finditer(text)):
+        q = text[m.end():m.end() + 1]
+        if q not in ('"', "'"):
+            continue
+        i = m.end() + 1
+        closed = False
+        while i < len(text):
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == q:
+                closed = True
+                break
+            i += 1
+        if not closed:
+            return text[:m.start()] + m.group(1) + "***"
+    return text
+
+
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
+    s = _mask_unclosed_quotes(s)
 
-    # 未闭合引号：敏感键后开了引号、但本行没有闭合 → 从键处截断到文本末尾。
-    # 单行规则只遮到 \n，第二行会原样留下（agy 第 12 轮 MED）。
-    try:
-        _u = re.search(
-            r'(?i)(\\*["\']?(?:password|passwd|secret|token|authorization|api[_-]?key|'
-            r'access_token|private_token|client_secret)\\*["\']?\s*[:=]\s*)(["\'])', s)
-        if _u:
-            _q = _u.group(2)
-            _end = s.find("\n", _u.end())
-            _seg = s[_u.end(): _end if _end != -1 else len(s)]
-            if _seg.count(_q) % 2 == 0:
-                s = s[: _u.start()] + _u.group(1) + "***"
-    except Exception:
-        pass
     # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
     # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。
     import urllib.parse as _up
@@ -133,10 +151,11 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
             break
         if _dec == s:
             break
-        s = _dec
+        s = _mask_unclosed_quotes(_dec)
     # 解码到上限后必须再抹一遍：最后一轮 unquote 可能刚好把参数名/令牌解成明文。
     for _rx, _rep in _REDACT_RULES:
         s = _rx.sub(_rep, s)
+    s = _mask_unclosed_quotes(s)
     # 到上限仍有百分号 + 敏感词：说明多重编码没解完，半解码结果会把「参数名已编码、
     # 值已明文」的密钥原样带出去。此时整条隐去，绝不输出半解码结果。
     try:
