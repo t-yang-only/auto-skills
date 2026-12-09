@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -517,9 +518,9 @@ def read_task_claims_strict(locks_dir: Path):
             problems.append("锁缺少 expires_at_ts %s（无法判断是否仍然有效）" % name)
             continue
         exp = data["expires_at_ts"]
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp != exp:
-            # `exp != exp` 只对 NaN 成立：json.loads 默认接受裸 NaN，它不是「已过期」
-            # 也不是「未过期」，比较恒假会让它一路走到「可安全编辑」。
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or not math.isfinite(exp):
+            # NaN / ±Infinity 都不是合法时间戳：json.loads 默认接受裸 NaN 与 -Infinity，
+            # 前者比较恒假、后者比较恒真，两种都会让「无法确认」一路走到「可安全编辑」。
             problems.append("锁 expires_at_ts 类型非法 %s: %r" % (name, exp))
             continue
 
@@ -635,9 +636,20 @@ def claim_task_atomic(
         # 检查涉及的文件是否有其他 Agent 正在修改
         file_list = [f.strip() for f in files.split(",") if f.strip()]
         if file_list:
-            all_claims = get_task_claims(locks_dir)
-            for other_tid, other_c in all_claims.items():
-                if other_tid == tid:
+            # 必须用严格读取器：宽容口径会把坏锁吞成「没有这个锁」，于是别人手里
+            # 那把锁（可能正握着你要改的文件）等于不存在，认领直接放行。
+            all_claims, claim_problems = read_task_claims_strict(locks_dir)
+            if claim_problems:
+                return _reg({
+                    "success": False,
+                    "task_id": tid,
+                    "status": "FILE_CONFLICT_UNCONFIRMED",
+                    "message": ("⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，"
+                                "不能判定为安全：%s" % (len(claim_problems),
+                                                        "; ".join(claim_problems[:3]))),
+                })
+            for other_key, other_c in all_claims.items():
+                if (other_c.get("task_id") or "").upper() == tid:
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])
@@ -645,7 +657,7 @@ def claim_task_atomic(
                     if conflict_files and not force:
                         msg = (
                             f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {list(conflict_files)} "
-                            f"正由任务 [{other_tid}] ({other_c.get('holder_id')}) 编辑中！请稍后再试。"
+                            f"正由任务 [{other_c.get('task_id') or other_key}] ({other_c.get('holder_id')}) 编辑中！请稍后再试。"
                         )
                         return _reg({
                             "success": False,

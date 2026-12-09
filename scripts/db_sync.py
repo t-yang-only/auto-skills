@@ -158,6 +158,14 @@ def db_config() -> Dict[str, Any]:
     return cfg if isinstance(cfg, dict) else {}
 
 
+def _isolation_active() -> bool:
+    """当前进程是否跑在隔离 SQLite 上（决定探测 SQL 用 MySQL 还是 SQLite 那套）。"""
+    try:
+        return _isolation_path() is not None
+    except Exception:
+        return False
+
+
 def is_db_enabled() -> bool:
     """总开关：database.enabled=false 或 database.type=disabled 时，任何表都不写。"""
     cfg = db_config()
@@ -1103,8 +1111,14 @@ def _import_refs_raw(ref_file_path: str) -> int:
         spec = importlib.util.spec_from_file_location("ref_module_auto", str(p))
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        ref_list = getattr(mod, "references_100", None) or getattr(mod, "references_85", None) or getattr(mod, "references", None)
-        if not ref_list:
+        # 按「字段是否存在」选，不按真值选：`references = {}` / `references = ""` 是
+        # falsy，用 `or` 链会让它们掉到 dir() 兜底里，最后被当成「合法零项」。
+        ref_list = None
+        for _attr in ("references_100", "references_85", "references"):
+            if hasattr(mod, _attr):
+                ref_list = getattr(mod, _attr)
+                break
+        if ref_list is None:
             for attr in dir(mod):
                 if attr.startswith("references"):
                     ref_list = getattr(mod, attr)
@@ -1114,7 +1128,18 @@ def _import_refs_raw(ref_file_path: str) -> int:
             _set_op_result("import_refs", OP_FAILED,
                            "模块内没有 references 数组: %s" % p.name)
             return 0
-        if isinstance(ref_list, (list, tuple)) and len(ref_list) == 0:
+        if not isinstance(ref_list, (list, tuple)):
+            print(f"[ERROR] 模块 {p.name} 的 references 不是数组（实际类型 {type(ref_list).__name__}）！")
+            _set_op_result("import_refs", OP_FAILED,
+                           "references 类型非法: %s" % type(ref_list).__name__)
+            return 0
+        _bad_elems = [i for i, _it in enumerate(ref_list, 1) if not isinstance(_it, str)]
+        if _bad_elems:
+            print(f"[ERROR] 模块 {p.name} 的 references 第 {_bad_elems[:5]} 项不是字符串，无法解析！")
+            _set_op_result("import_refs", OP_FAILED,
+                           "references 元素类型非法: %s" % _bad_elems[:5])
+            return 0
+        if len(ref_list) == 0:
             # 合法零项：文件在、数组在、就是空的。与「找不到数组」必须分开——
             # 一个 exit 0（SKIP），一个 exit 1（FAIL）。
             print(f"[SKIP] 模块 {p.name} 的 references 数组为空（合法零项），未写入任何行。")
@@ -1206,7 +1231,12 @@ def print_db_status():
     try:
         conn = get_db_connection()
         cur = conn.cursor()
-        cur.execute("SELECT VERSION(), DATABASE(), CURRENT_USER()")
+        # 探测 SQL 必须按后端选：隔离模式跑的是 SQLite，MySQL 的 VERSION() 在那里
+        # 直接报 "no such function: VERSION"，会把「库好好的」判成连接失败。
+        if _isolation_active():
+            cur.execute("SELECT sqlite_version(), 'sqlite(isolated)', 'n/a'")
+        else:
+            cur.execute("SELECT VERSION(), DATABASE(), CURRENT_USER()")
         v, db, u = cur.fetchone()
 
         tables = ["nm_tasks", "nm_work_logs", "tool_execution_traces", "skill_registry", "router_audit_logs", "academic_references"]
@@ -1248,6 +1278,10 @@ def print_db_status():
         return
     except Exception as e:
         print(f"[ERROR] 数据库连接失败: {e}")
+        try:
+            conn.close()
+        except Exception:
+            pass
         _set_op_result("status", OP_FAILED, "%s: %s" % (type(e).__name__, e))
         return
 
@@ -1947,7 +1981,9 @@ def main():
         sys.exit(0)
 
     if args.test:
-        if not print_db_status():
+        # 结果从结果层读：print_db_status() 只负责打印（保持无返回值）。
+        print_db_status()
+        if op_result("status")["state"] == OP_FAILED:
             print("[FAIL] 数据库连接或查询失败（--test 需要一次真实读数）。", file=sys.stderr)
             sys.exit(1)
         sys.exit(0)
@@ -1979,8 +2015,12 @@ def main():
             sys.exit(0)
         import_academic_references_file(args.import_refs)
         if op_result("import_refs")["state"] == OP_FAILED:
-            print(f"[FAIL] 参考文献入库失败：{op_result('import_refs')['detail']}"
-                  f"（记录已暂存，恢复后可用 --flush-spool 补传）", file=sys.stderr)
+            _d = op_result("import_refs")["detail"]
+            # 只有真走了落库失败（写了暂存）才提 --flush-spool；文件/模块本身的问题
+            # 根本没进暂存，再提示「已暂存」就是谎报。
+            _hint = ("" if ("加载模块失败" in _d or "references" in _d)
+                     else "（记录已暂存，恢复后可用 --flush-spool 补传）")
+            print(f"[FAIL] 参考文献入库失败：{_d}{_hint}", file=sys.stderr)
             sys.exit(1)
         sys.exit(0)
 

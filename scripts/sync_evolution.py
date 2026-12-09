@@ -564,6 +564,12 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
 
     # 检查是否有改动
     code, status_out, _ = _status_porcelain(memory_sync_on, short=True)
+    if code != 0:
+        # 状态查询失败绝不能当成「没有改动」：那会让推送被跳过，还报成「无变更」。
+        print(f"[!] git status 失败 (rc={code})，无法确认工作区状态",
+              file=sys.stderr, flush=True)
+        _set_sync_state("失败：无法确认工作区状态（git status 非零）")
+        return False
     staged = [l for l in status_out.splitlines() if l.strip()]
     has_changes = bool(staged)
 
@@ -574,7 +580,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             print(f"[!] git commit 失败: {err}")
             print(f"[!] commit 失败详情: {err}", file=sys.stderr, flush=True)
             journal_record("repo.push", ok=False, stage="commit", error=err[:300])
-            _set_sync_state("失败：本地提交未成功（详见上方 [WARN]）")
+            _set_sync_state("失败：本地提交未成功")
             return False
         # 提取 commit sha
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
@@ -588,16 +594,29 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 推送远端
     remote_url = get_private_remote_url()
     push_success = False
+    _remote_moved = False
     # 本轮到底有没有「新东西」要上云：并发调用会派生多个 --auto 子进程，后到的那些
     # 通常什么都不用推。区分开它们，才不会每个子进程都写一遍回执（否则 9 次调用
     # 能造出 9 次回执提交，把历史搅成噪音）。
     ahead = 0
+    _pre_remote = ""
     if remote_url:
         _ac, _ao, _ = run_git_cmd(["rev-list", "--count", "origin/main..HEAD"], EVOLUTION_DIR)
         try:
             ahead = int((_ao or "0").strip() or 0) if _ac == 0 else 0
         except Exception:
             ahead = 0
+        if _ac != 0:
+            # 远端分支还不存在（首次推送）：`origin/main..HEAD` 必然失败，把它当成 0
+            # 会让「首次推送成功」被误报成「无变更」。
+            _ac2, _ao2, _ = run_git_cmd(["rev-list", "--count", "HEAD"], EVOLUTION_DIR)
+            try:
+                ahead = int((_ao2 or "0").strip() or 0) if _ac2 == 0 else 0
+            except Exception:
+                ahead = 0
+        _lr, _lo, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
+        if _lr == 0 and (_lo or "").strip():
+            _pre_remote = _lo.split()[0]
     if remote_url:
         print(f"[*] 正在推送到用户私有 Git 仓库 ({remote_url})...")
         code, push_out, push_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
@@ -628,13 +647,18 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         if code == 0:
             print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
             push_success = True
+            # 以「远端引用真的动了」为准，而不是猜：首次推送/ahead 算错都能被这一步兜住。
+            _lr2, _lo2, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
+            if _lr2 == 0 and (_lo2 or "").strip():
+                _post_remote = _lo2.split()[0]
+                _remote_moved = bool(_post_remote and _post_remote != _pre_remote)
         else:
             print(f"⚠️ [WARN] 私有远端推送提示: {push_err or push_out}")
             print("   💡 提示: 请确保已为私有远端配置好 SSH 密钥或凭据认证。")
             # --auto 的 stdout 被扔进 DEVNULL，错误只 print 就被吞了：
             # 必须同时进 stderr（落到 sync_auto.log），否则事后完全查不出为什么没推上去。
             print(f"[!] push 失败详情: {push_err or push_out}", file=sys.stderr, flush=True)
-            _set_sync_state("失败：推送到私有远端未成功（详见上方 [WARN]）")
+            _set_sync_state("失败：推送到私有远端未成功")
     else:
         print("💡 [提示] 当前尚未配置私有远端 Git 地址 (可通过 --set-remote <url> 绑定)。本地私有版本已提交就绪。")
         _set_sync_state("完成：未配置私有远端，仅本地提交")
@@ -642,7 +666,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 本轮到底有没有「新东西」上云。并发调用会派生多个 --auto 子进程，后到的那些
     # 通常什么都不用推；如果它们也各写一条 journal + 回执，9 次调用能造出 9 次
     # 一模一样的提交与 9 行日志，把真正的记录淹没在噪音里。
-    did_work = bool(has_changes or ahead > 0)
+    did_work = bool(has_changes or ahead > 0 or _remote_moved)
     if push_success and remote_url and not did_work:
         print("[*] 本轮没有新内容上云（并发调用的后到者），不写回执")
         _set_sync_state("无变更：没有需要上传的新内容")
@@ -1066,6 +1090,19 @@ def _set_sync_state(text: str) -> None:
     _AUTO_SYNC_STATE = text
 
 
+def _first_reason(text: str) -> str:
+    """从被捕获的 stderr 里取第一条诊断的可读正文（压进同一行状态用）。"""
+    for line in (text or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        for _p in ("[WARN]", "[!]", "[ERROR]", "[FAIL]"):
+            if s.startswith(_p):
+                return s[len(_p):].strip()[:120]
+        return s[:120]
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="auto-skills 用户个人私有进化仓库自动同步与 Git 推送引擎")
     parser.add_argument("--status", action="store_true", help="查看私有进化仓库状态与远端配置")
@@ -1121,15 +1158,17 @@ def main():
                     _ok = sync_private_evolution(
                         message="chore: auto sync after invoke", notify=False)
             except Exception as _e:
-                _detail = _errbuf.getvalue()
-                if _detail.strip():
-                    print(_detail.rstrip(), file=sys.stderr, flush=True)
-                print("[auto] 本轮失败：同步异常 %r" % (_e,), file=sys.stderr, flush=True)
+                _r = _first_reason(_errbuf.getvalue())
+                print("[auto] 本轮失败：同步异常 %s%s"
+                      % (type(_e).__name__, ("｜" + _r) if _r else ""),
+                      file=sys.stderr, flush=True)
             else:
-                _detail = _errbuf.getvalue()
-                if _detail.strip():
-                    print(_detail.rstrip(), file=sys.stderr, flush=True)
                 _state = _AUTO_SYNC_STATE or ("已推送" if _ok else "失败：未知原因")
+                if not _ok or _state.startswith(("失败", "跳过")):
+                    _r = _first_reason(_errbuf.getvalue())
+                    if _r:
+                        _state = "%s｜%s" % (_state, _r)
+                # 自动模式只输出一条状态：多行会掩盖「本轮到底成没成」。
                 print("[auto] 本轮%s" % _state, file=sys.stderr, flush=True)
         finally:
             release_auto_sync_lock(token)
