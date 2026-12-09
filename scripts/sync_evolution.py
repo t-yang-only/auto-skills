@@ -144,42 +144,62 @@ def _hide_url_authority(text: str) -> str:
             line_end = len(text)
         seg = text[m.end():line_end]
         if "@" in seg:
-            j = line_end
-            while j < len(text):
-                nxt_end = text.find("\n", j + 1)
+            # 首行就含 `@` 也要往下吞：`%0A` 可能把 authority 的尾巴切到后面几行
+            # （`u:p@A%0AB%0AC@host`），只吞「也含 @ 的行」会留下中间那段明文。
+            # 往下找 authority 的收尾 `@`：`u:p@A%0AB%0AC@host` 里中间那段
+            # `B` 不含 @，按「只吞含 @ 的行」会把它留成明文。找不到 `@` 就只吞首行
+            # （否则会把后面真正独立的文本一起吞掉）。
+            _tail = seg.split("@", 1)[1] if "@" in seg else ""
+            _looks_complete = bool(_tail) and bool(re.search(r"[./\\]", _tail))
+            cur = line_end
+            hops2 = 0
+            found = -1
+            seen_at = False
+            # urlsplit 以**最后一个** `@` 分界，所以不能遇到第一个含 @ 的续行就停；
+            # 密码片段里出现 `scheme://` 字样也不算「新 URL 开始」（agy 第 13 轮）。
+            while (not _looks_complete) and cur < len(text) and hops2 < 40:
+                nxt_end = text.find("\n", cur + 1)
                 if nxt_end < 0:
                     nxt_end = len(text)
-                nxt = text[j + 1:nxt_end]
-                if "@" in nxt and not _looks_like_kv_line(nxt):
-                    j = nxt_end
+                nxt = text[cur + 1:nxt_end]
+                hops2 += 1
+                cur = nxt_end
+                if "@" in nxt:
+                    seen_at = True
+                    found = nxt_end
                     continue
-                break
+                if seen_at:
+                    break
             out.append("***")
-            i = j
+            i = found if found >= 0 else line_end
             continue
         # 本行没有 `@`，但后面某行有且不像赋值行：那是 `%0A` 把 URL 切开，
         # 凭据可能被切成**多段**（`u:ALPHA%0ABETA%0AGAMMA@host`，codex 第 11 轮），
         # 只看下一行会让第二段之后留在通知里。向下最多看 6 行，遇到新 scheme 或
         # 像 kv 的行就停（避免把正常内容一起吞掉）。
+        # 只有 `scheme://user:pass` 这种带 userinfo 的形态才可能在后面被
+        # `%0A` 切断；普通 `https://host/path` 后面出现 `@` 是别的字段里的邮箱
+        # （`contact=ops@example.com`，codex 第 13 轮）。
+        _has_userinfo = ":" in seg.split("/", 1)[0]
         scan = line_end
         hit_end = -1
         hops = 0
-        while scan < len(text) and hops < 6:
+        seen_at2 = False
+        while _has_userinfo and scan < len(text) and hops < 40:
             nxt_end = text.find("\n", scan + 1)
             if nxt_end < 0:
                 nxt_end = len(text)
             nxt = text[scan + 1:nxt_end] if scan + 1 <= len(text) else ""
-            if not nxt:
-                break
-            # 含 `@` 的行优先按「凭据续行」处理：`SECRET%0Ax=1@example.com/repo`
-            # 形似 kv，但它的 `@` 证明这一段就是那个 URL（agy 第 11 轮）。
-            if "@" in nxt:
-                hit_end = nxt_end
-                break
-            if _SCHEME_RE.search(nxt) or _looks_like_kv_line(nxt):
-                break
+            # 不因「看起来像新 scheme」或行数上限提前放弃：密码里可能就含 `http://`
+            # 字样，urlsplit 也只认最后一个 `@`（agy 第 13 轮）。
             hops += 1
             scan = nxt_end
+            if "@" in nxt:
+                seen_at2 = True
+                hit_end = nxt_end
+                continue
+            if seen_at2:
+                break
         if hit_end >= 0:
             out.append("***")
             i = hit_end
@@ -189,7 +209,7 @@ def _hide_url_authority(text: str) -> str:
     return "".join(out)
 
 
-def _redact_kv(text: str, enc_nl: int = 0) -> str:
+def _redact_kv(text: str) -> str:
     """敏感键的值：闭合引号吃到闭引号、未闭合吃到行尾（含续行）、裸值吃到行尾。
 
     三条来自 codex 第 9 轮的硬约束：
@@ -236,10 +256,20 @@ def _redact_kv(text: str, enc_nl: int = 0) -> str:
                     j += _k
                     continue
                 if ch == quote:
-                    # 紧跟字符不是值终止符 -> 这个引号本身就是值的一部分
-                    # （`{"token": "A%22MARK"}` 解码后 `A"MARK`，codex 第 11 轮 HIGH）。
+                    # 判「这个引号是值的结束还是值内部」。两条都要满足才算闭合：
+                    #   1) 紧跟字符是值终止符（`{"token":"x"}`、`token: "x" tail`）；
+                    #   2) 本行余下不再出现同种引号 —— 否则说明这个引号是值内部的，
+                    #      真正的结束在更后面（`{"token":"A%22%20TAIL"}` 解码后是
+                    #      `A" TAIL"`，紧跟空格但后面还有一个引号，codex 第 12 轮 HIGH）。
                     _nx = text[j + 1:j + 2]
-                    if _nx and _nx not in " \t\r\n,;:)]}&#|/>\\":
+                    _rest_end = len(text)
+                    _later = quote in text[j + 1:_rest_end]
+                    # 结构性终止符（逗号/括号/分号等）就是值的结束：紧凑 JSON
+                    # `{"token":"a","status":"b"}` 的后续字段必须留着（codex 第 13 轮）。
+                    # `&` 不算结构终止符：编码进值里的 `&`（`%22A%22%26TAIL%22`）
+                    # 会把值切早，尾巴留成明文（codex 第 12 轮那条 query 回归）。
+                    _structural = bool(_nx) and _nx in ",;:)]}#|/>\\"
+                    if _later and not _structural and _nx not in ("", "\n"):
                         j += 1
                         continue
                     closed = j
@@ -257,7 +287,7 @@ def _redact_kv(text: str, enc_nl: int = 0) -> str:
                 pos = closed + 1
             else:
                 end = line_end
-                extra = min(int(enc_nl or 0), 8)
+                extra = 0
                 while end < len(text) and extra > 0:
                     nxt_end = text.find("\n", end + 1)
                     if nxt_end < 0:
@@ -276,7 +306,7 @@ def _redact_kv(text: str, enc_nl: int = 0) -> str:
         else:
             # 裸值同样可能有编码换行：`token: A%0ASECRETTAIL` 解出来是两行。
             end = line_end
-            extra = min(int(enc_nl or 0), 8)
+            extra = 0
             while end < len(text) and extra > 0:
                 nxt_end = text.find("\n", end + 1)
                 if nxt_end < 0:
@@ -301,52 +331,132 @@ _QP_MARK_RE = re.compile(
     r"key|secret|password)=)(?![\"'])")
 
 
-def _redact_query_continuation(text: str, enc_nl: int = 0) -> str:
-    """`?token=A%0AX=ONE%0AY=MARK` 解码后的**多行**值：整段遮蔽。
+def _mask_raw_encoded_newline_values(text: str) -> str:
+    """在**原始串**上先吃掉「值里含编码换行」的敏感值。
 
-    只遮蔽到行尾会让第二行之后的段落原样外发（codex 第 11 轮 HIGH）。
-    吞多少行由原文里编码换行的**次数**决定——次数即「这个值被切成了几段」，
-    比固定「多吞一行」精确，也不会把后面真正独立的行一起吞掉。
+    为什么要在解码前做：解码后 `%0A` 已经变成真换行，就再也分不清「这一行是值的
+    续段」还是「另一字段的独立行」了。按全局换行数分摊预算会张冠李戴——一条 URL
+    里 `?token=DEMO` 后面紧跟 `status=failed`，而编码换行其实属于后面 `message`，
+    结果把 `status=failed` 一起吞掉（codex 第 12 轮 MEDIUM）。
+    在原串上，编码换行还是字面量 `%0A`，整段值仍落在**同一个真实行**里，于是
+    「值里有编码换行 -> 遮蔽到本行末尾」既不会漏，也不会侵占别的行。
     """
-    if enc_nl <= 0:
+    marks = []
+    for _rx in (_SENSITIVE_KEY_RE, _QP_MARK_RE):
+        marks.extend((m.start(), m.end()) for m in _rx.finditer(text))
+    if not marks:
         return text
+    marks.sort()
     out = []
     pos = 0
-    for m in _QP_MARK_RE.finditer(text):
-        if m.start() < pos:
+    for _st, en in marks:
+        if en < pos:
             continue
-        out.append(text[pos:m.end()])
+        eol = text.find("\n", en)
+        if eol < 0:
+            eol = len(text)
+        cand = text[en:eol]
+        # 值以引号开头时先截到配对闭引号：`token="demo" status=... message=a%0Ab`
+        # 的编码换行属于 message，不能算到 token 头上（codex 第 13 轮）。
+        _q = cand[:1]
+        if _q in ('"', "'"):
+            _close = cand.find(_q, 1)
+            if _close > 0:
+                cand = cand[:_close + 1]
+        try:
+            _has_nl = "\n" in _decode_all(cand)
+        except Exception:
+            _has_nl = False
+        if not _has_nl:
+            continue
+        out.append(text[pos:en])
         out.append("***")
-        ve = text.find("\n", m.end())
-        if ve < 0:
-            pos = len(text)
-            break
-        end = ve
-        extra = min(enc_nl, 8)
-        while end < len(text) and extra > 0:
-            nxt_end = text.find("\n", end + 1)
-            if nxt_end < 0:
-                nxt_end = len(text)
-            end = nxt_end
-            extra -= 1
-        pos = end
+        pos = eol
     out.append(text[pos:])
     return "".join(out)
 
 
-def _redact_once(text: str, enc_nl: int = 0) -> str:
-    text = _redact_query_continuation(text, enc_nl)
+def _redact_once(text: str) -> str:
     text = _hide_url_authority(text)
     for _rx, _rep in _TOKEN_RULES:
         text = _rx.sub(_rep, text)
-    text = _redact_kv(text, enc_nl)
+    text = _redact_kv(text)
     return text
 
 
+_AMBIG_PLACEHOLDER = "[诊断含凭据或编码边界不确定，已整条隐去]"
+
+
+def _has_secret_shape(text: str) -> bool:
+    """这段文本里有没有「可能承载凭据」的结构。
+
+    只做**有没有**的判断，不猜边界——猜边界正是上一轮反复泄漏/反复误吞的根源。
+    """
+    # 键名与 `:`/`=` 之间可能跨行（`{"access_token"\n: "x"}` 是合法 JSON），
+    # 所以同时用「压掉所有空白」的副本再判一次（codex 第 15 轮）。
+    _flat = re.sub(r"\s+", "", text)
+    if _SENSITIVE_KEY_RE.search(text) or _SENSITIVE_KEY_RE.search(_flat):
+        return True
+    for _rx, _rep in _TOKEN_RULES:
+        if _rx.search(text):
+            return True
+    if re.search(r"(?i)(bearer\s|identity\s*file|load\s+key)", text):
+        return True
+    # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
+    # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
+    if "@" in text:
+        return True
+    return False
+
+
 def redact_for_notify(text: Any, limit: int = 800) -> str:
-    """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
+    """外发边界（codex 第 14 轮契约裁决）：**不做启发式精确遮蔽**。
+
+    裁决原文要点：自由文本在外发边界只输出固定占位符；只有格式已知且能完整解析时
+    才保留字段；编码使字段边界不确定时整条隐去。
+
+    为什么放弃精确遮蔽：同一个字符既可能是值的续段、也可能是记录的分隔符；扩大
+    扫描会把独立字段卷进来（codex 第 13/14 轮两次实测），缩小扫描又会放过值的
+    续段（agy 第 11-13 轮持续复现）。这条启发式不可收敛，所以改成 fail-closed：
+    只要出现凭据形态、或编码改变过字段边界，整条隐去，绝不输出半成品。
+    """
     s = str(text if text is not None else "")
     decoded = _decode_all(s)
+    try:
+        _left = urllib.parse.unquote(decoded) != decoded
+    except Exception:
+        _left = True
+    # 编码换行会把一行拆成多行，字段边界因此不可确定 -> 整条隐去。
+    _enc_nl = decoded.count("\n") > s.count("\n")
+    if _left or _enc_nl or _has_secret_shape(s) or _has_secret_shape(decoded):
+        return _AMBIG_PLACEHOLDER
+    # 外发只用**原文**：解码后的文本会把 `%20` 变成空格、把 `%FF` 变成替换符，
+    # 那是对外发内容的静默改写（codex 第 15 轮），而且改写本身就可能改变结构。
+    # 原文里即便带 `%0A` 也只是字面量，不会变成真换行。
+    out = s
+    try:
+        _lim = int(limit)
+    except (TypeError, ValueError):
+        _lim = 800
+    if _lim <= 0:
+        _lim = 0
+    if len(out) > _lim:
+        out = out[:_lim] + "…（已截断，原长 %d 字符）" % len(out)
+    return out
+
+
+def mask_debug(text: Any, limit: int = 800) -> str:
+    """**内部/调试用**的精确遮蔽：尽力抹掉凭据并保留周围文本。
+
+    它不是外发契约（契约见 redact_for_notify）——启发式在对抗输入下必然会在
+    「漏遮」与「误吞」之间摆动，所以只用于人工排查与回归，不用于把文本推给渠道。
+    """
+    s = str(text if text is not None else "")
+    decoded = _decode_all(s)
+    try:
+        _left = urllib.parse.unquote(decoded) != decoded
+    except Exception:
+        _left = False
     # 解到上限仍能继续解码：说明还有一层没解开，半解码结果会把「参数名已编码、
     # 值已明文」的密钥带出去。此时整条隐去，绝不输出半解码结果。
     try:
@@ -355,11 +465,9 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
         _left = False
     if _left:
         return "[诊断疑似含多重编码凭据，已整条隐去]"
-    # 用**次数**而不是布尔：编码换行出现几次，值就被切成了几段。
-    # 判据取「解码后比原文多出来的换行数」，而不是正则找 `%0A`——十六进制数字本身
-    # 被编码成 `%25%30%41` 时，字面正则一条都命中不到（agy 第 11 轮）。
-    _enc_nl = max(0, decoded.count("\n") - s.count("\n"))
-    out = _redact_once(decoded, _enc_nl)
+    # 编码换行在**解码前**就地处理（见 _mask_raw_encoded_newline_values）：
+    # 解码后只能靠全局换行数去猜，会把别的字段的行张冠李戴地吞掉。
+    out = _redact_once(_decode_all(_mask_raw_encoded_newline_values(s)))
     if "%" in out and re.search(
             r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", out):
         return "[诊断疑似含多重编码凭据，已整条隐去]"
@@ -899,7 +1007,7 @@ def remote_display(url: Optional[str]) -> str:
     if "%" in _sp_raw.netloc:
         return "（远端地址已隐藏：URL 含编码字符）"
     dec = raw
-    for _ in range(6):
+    for _ in range(10):
         try:
             _n = urllib.parse.unquote(dec)
         except Exception:
@@ -907,6 +1015,13 @@ def remote_display(url: Optional[str]) -> str:
         if _n == dec:
             break
         dec = _n
+    # 解到上限仍能继续解码：说明还有一层编码没揭开，`@` 可能就藏在里面
+    # （7 重编码的 `%25252525252540`，agy 第 13 轮），整条隐去。
+    try:
+        if "%" in dec or urllib.parse.unquote(dec) != dec:
+            return "（远端地址已隐藏：凭据位置无法安全解析）"
+    except Exception:
+        return "（远端地址已隐藏：凭据位置无法安全解析）"
     try:
         _sp_dec = urllib.parse.urlsplit(dec)
         _host_dec = (_sp_dec.hostname or "").lower()
@@ -917,6 +1032,18 @@ def remote_display(url: Optional[str]) -> str:
         _host_raw = (_sp_raw.hostname or "").lower()
     except Exception:
         _host_raw = ""
+    # `@` 只出现在解码后的 path/query/fragment 里（`https://user/PRIV@host`）：
+    # 这时 hostname 取到的是 `user` 这段凭据，整条隐去。
+    if "@" in dec and "@" not in (_sp_raw.netloc or ""):
+        return "（远端地址已隐藏：凭据位置无法安全解析）"
+    # 多个 `@`：userinfo 的边界无法安全判定（`https://first@DEMO/path@host/repo`
+    # 会把 `DEMO` 当成主机名输出，codex 第 15 轮），整条隐去。
+    if dec.count("@") >= 2:
+        return "（远端地址已隐藏：凭据位置无法安全解析）"
+    # 主机名必须像个主机名：含空格/奇怪字符的片段不是主机，别当主机回吐。
+    _hn = (_sp_raw.hostname or "")
+    if not _hn or not re.match(r"^[A-Za-z0-9._\-]+$", _hn):
+        return "（远端地址已隐藏：凭据位置无法安全解析）"
     # 解码后主机归属变了（换了 host 或解析不出）：说明凭据位置不可信，整条隐去。
     if not _host_raw or _host_dec != _host_raw:
         return "（远端地址已隐藏：凭据位置无法安全解析）"
