@@ -15,6 +15,10 @@ from pathlib import Path
 # 隔离旁路：这三个模块一旦被真实导入，claim/done 会写 .evolution 下的登记、
 # 技能统计与数据库失败记录（codex 第 3 轮 MED）。测试只验证锁与校验逻辑，
 # 它们全部替换成空实现——判据运行的唯一副作用是临时目录。
+# 静态隔离记号：账本落点指向临时目录（L10 要求「提及 nm_register 的套件」
+# 必须自带隔离记号，空实现不是该门禁认可的隔离方式）。
+os.environ["AUTO_SKILLS_STATS_DIR"] = str(
+    Path(tempfile.mkdtemp(prefix="r12_stats_")) / "stats")
 for _mod_name in ("db_sync", "project_registry", "skill_usage"):
     _stub = types.ModuleType(_mod_name)
     sys.modules[_mod_name] = _stub
