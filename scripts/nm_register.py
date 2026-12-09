@@ -733,7 +733,7 @@ def claim_task_atomic(
             for other_key, other_c in all_claims.items():
                 # 只跳过「本次将要写的这一把」，同一 task_id 的其它锁仍要逐把判定：
                 # 按 task_id 整批跳过会漏掉历史遗留的有效锁。
-                if other_key.split("#", 1)[-1] == _target_lock:
+                if other_key.split("#", 1)[-1].lower() == _target_lock.lower():
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])
@@ -773,7 +773,14 @@ def claim_task_atomic(
         expire_time = datetime.fromtimestamp(expire_ts)
 
         # 租约标识：接管后旧持有者手里的 lease 就再也匹配不上，release/done 会拒绝它。
-        _lease_id = ((_prev or {}).get("lease_id") if isinstance(_prev, dict) else "") or os.urandom(8).hex()
+        # 只有「未过期的有效续约」才沿用旧租约；过期重领等于一次新认领，必须换新 ID——
+        # 否则旧执行者仍能拿原租约释放新一轮（codex 第 9 轮）。
+        _prev_lease = ((_prev or {}).get("lease_id") if isinstance(_prev, dict) else "") or ""
+        try:
+            _prev_active = bool(_prev) and float((_prev or {}).get("expires_at_ts") or 0) > now_ts
+        except (TypeError, ValueError):
+            _prev_active = False
+        _lease_id = _prev_lease if (_prev_lease and _prev_active) else os.urandom(8).hex()
         claim_info = {
             "task_id": tid,
             "task_name": task_name,
@@ -792,8 +799,9 @@ def claim_task_atomic(
 
         # 提示放在写盘成功之后：写失败时什么都没发生，先说「已接管」等于撒谎。
         # 且只认「未过期的他人活锁」——过期锁走上面的自动回收，不是接管。
+        _now_after_write = time.time()
         if (force and _cur_target
-                and now_ts < _cur_target.get("expires_at_ts", 0)
+                and _now_after_write < _cur_target.get("expires_at_ts", 0)
                 and str(_cur_target.get("client") or "") != str(client)):
             try:
                 print("[!] 正在强制接管任务 [%s]（原持有者为 %s）..."
@@ -835,7 +843,8 @@ def claim_task_atomic(
         _db_note("claim_trace", _e)
     _bump_skill_usage("claim")
 
-    msg = f"🎉 【认领成功】任务 [{tid}] 已成功由 【{agent_id}】 独占锁定，租约有效期 {ttl_minutes} 分钟。"
+    msg = (f"🎉 【认领成功】任务 [{tid}] 已成功由 【{agent_id}】 独占锁定，租约有效期 {ttl_minutes} 分钟。"
+           f" lease={_lease_id}（完成/释放时用 --lease {_lease_id} 传入）")
     print(msg)
     # 必须先登记、后上传：本次 claim 的登记事件是在 _reg() 里面（hook_claim）
     # 才写盘的，而 maybe_auto_sync 派生的是「几秒后才 git add -A」的子进程 ——
@@ -897,10 +906,14 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
                 curr = json.loads(lock_file.read_text(encoding="utf-8"))
                 holder = curr.get("holder_id", "")
                 _lk = str(curr.get("lease_id") or "")
-                if lease and _lk and lease != _lk:
-                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝释放"
-                          % (tid, lease, _lk))
-                    return False
+                if _lk:
+                    if not lease:
+                        print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能释放" % tid)
+                        return False
+                    if lease != _lk:
+                        print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝释放"
+                              % (tid, lease, _lk))
+                        return False
                 lock_file.unlink()
                 print(f"[OK] 任务 [{tid}] 的排他锁已释放 (原持有者: {holder}, 原因: {reason})")
 
@@ -944,6 +957,11 @@ def complete_task_atomic(
 
     with coordination_lock:
         lock_file = locks_dir / f"task_{tid}.json"
+        if lease and not lock_file.exists():
+            # 带着租约来「完成」却没有锁：锁可能已被接管或被释放。此时落账等于
+            # 把别人的任务标成自己完成（codex/agy 第 9 轮）。
+            print("[!] 任务 [%s] 没有活跃锁，但传入了 lease；拒绝落账（锁可能已被接管）" % tid)
+            return False
         holder_id = ""
         task_name = ""
         client = "CODE"
@@ -954,10 +972,14 @@ def complete_task_atomic(
                 task_name = curr.get("task_name", "")
                 client = curr.get("client", "CODE")
                 _lk = str(curr.get("lease_id") or "")
-                if lease and _lk and lease != _lk:
-                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝完成"
-                          % (tid, lease, _lk))
-                    return False
+                if _lk:
+                    if not lease:
+                        print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能完成" % tid)
+                        return False
+                    if lease != _lk:
+                        print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝完成"
+                              % (tid, lease, _lk))
+                        return False
                 lock_file.unlink()  # 任务完成，解除互斥排他锁
             except Exception as _e:
                 # 解锁失败不能默默吞掉：锁文件没删成功，这个任务在别人看来还是「进行中」。
@@ -1102,7 +1124,8 @@ def update_skills_recommendation(agent_dir: Path, skills: str, mcps: str, tools:
     write_file(rec_file, "\n".join(lines) + "\n")
 
 
-def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30) -> bool:
+def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
+                      lease: str = "") -> bool:
     """
     为正在执行的任务续期（延长租约有效截止时间）
     """
@@ -1118,6 +1141,15 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30) -> boo
 
         try:
             curr = json.loads(lock_file.read_text(encoding="utf-8"))
+            _lk = str(curr.get("lease_id") or "")
+            if _lk:
+                if not lease:
+                    print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入才能续期" % tid)
+                    return False
+                if lease != _lk:
+                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝续期"
+                          % (tid, lease, _lk))
+                    return False
             now_ts = time.time()
             old_exp = curr.get("expires_at_ts", now_ts)
             base_ts = max(now_ts, old_exp)
@@ -1343,11 +1375,13 @@ def main():
     p_done.add_argument("--skills", default="nm-skills", help="使用的 Skill")
     p_done.add_argument("--mcps", default="", help="使用的 MCP")
     p_done.add_argument("--tools", default="", help="调用的工具")
+    p_done.add_argument("--lease", default="", help="认领结果里的 lease_id（锁带租约时必填）")
 
     # 3. release 释放任务
     p_release = subparsers.add_parser("release", parents=[root_parser], help="放弃或提前释放任务锁")
     p_release.add_argument("--task-id", required=True, help="任务唯一标识")
     p_release.add_argument("--reason", default="手动放弃", help="释放原因")
+    p_release.add_argument("--lease", default="", help="认领结果里的 lease_id（锁带租约时必填）")
 
     # 4. board 查看看板
     subparsers.add_parser("board", parents=[root_parser], help="查看实时任务认领看板")
@@ -1359,6 +1393,7 @@ def main():
     p_renew = subparsers.add_parser("renew", parents=[root_parser], help="为进行中的任务延长租约有效时间")
     p_renew.add_argument("--task-id", required=True, help="任务唯一标识")
     p_renew.add_argument("--extend", type=int, default=30, help="延长时长分钟数 (默认 30)")
+    p_renew.add_argument("--lease", default="", help="认领结果里的 lease_id（锁带租约时必填）")
 
     # 7. check-file 文件冲突前置检测
     p_check = subparsers.add_parser("check-file", parents=[root_parser], help="预先检测即将修改的文件是否已被他人锁定")
@@ -1398,12 +1433,14 @@ def main():
             files=args.files,
             skills=args.skills,
             mcps=args.mcps,
-            tools=args.tools
+            tools=args.tools,
+            lease=args.lease
         )
         sys.exit(0 if ok else 1)
 
     elif args.action == "release":
-        ok = release_task_atomic(root=root, task_id=args.task_id, reason=args.reason)
+        ok = release_task_atomic(root=root, task_id=args.task_id, reason=args.reason,
+                                 lease=getattr(args, "lease", ""))
         sys.exit(0 if ok else 1)
 
     elif args.action == "board":
@@ -1419,7 +1456,8 @@ def main():
         sys.exit(0)
 
     elif args.action == "renew":
-        ok = renew_task_atomic(root=root, task_id=args.task_id, extend_minutes=args.extend)
+        ok = renew_task_atomic(root=root, task_id=args.task_id, extend_minutes=args.extend,
+                               lease=getattr(args, "lease", ""))
         sys.exit(0 if ok else 1)
 
     elif args.action == "check-file":

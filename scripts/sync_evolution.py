@@ -52,26 +52,42 @@ from typing import Dict, List, Any, Optional, Tuple
 _REDACT_RULES = (
     # URL userinfo：`user:pass@` / `user@` / `:pass@` 一律抹成 ***。只认「有冒号的
     # 用户名」时，`https://<token>@host`（无冒号）与空用户名两种形态会整条漏出。
-    (re.compile(r"(://)[^/@\s]*@"), r"\1***@"),
+    # 贪婪匹配到最后一个 `@`：`user:sec@ret@host` 这类两段式 userinfo 也要整段抹掉。
+    (re.compile(r"(://)[^/\s]*@"), r"\1***@"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
-    (re.compile(r"(?i)(?<![A-Za-z0-9])(github_pat_[A-Za-z0-9]{4})[A-Za-z0-9_]{4,}"), r"\1***"),
-    (re.compile(r"(?i)(?<![A-Za-z0-9])(glpat-[A-Za-z0-9]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{8,}"), "github_pat_***"),
+    # 整段替换：头四位若含 `_`/`-`，分组写法会整串漏出（grok 第 9 轮）。
+    (re.compile(r"(?i)(?<![A-Za-z0-9])glpat-[A-Za-z0-9_\-]{8,}"), "glpat-***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(xox[abposr]-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{4,}"), r"\1***"),
     # query 里的密钥参数：参数名本身就表明「这是密钥」，值一律抹掉（不管形态）。
-    (re.compile(r"(?i)([?&](?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])((?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
      r"\1***"),
-    (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=]{4})[A-Za-z0-9._\-+/=]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
-    (re.compile(r"(?im)(identity file\s+)\S+"), r"\1***"),
+    # 路径里可能有空格：抹到行尾。三种形态都要覆盖：`Identity file x`（git 报错）、
+    # `IdentityFile ~/.ssh/x`（ssh_config）、`Load key "x": ...`（ssh 报错）。
+    (re.compile(r"(?im)(identity\s*file[=\s]+).*$"), r"\1***"),
+    (re.compile(r"(?im)(load\s+key\s+)[^\r\n]+"), r"\1***"),
 )
 
 
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
-    for _rx, _rep in _REDACT_RULES:
-        s = _rx.sub(_rep, s)
+    # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
+    # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。
+    import urllib.parse as _up
+    for _ in range(3):
+        for _rx, _rep in _REDACT_RULES:
+            s = _rx.sub(_rep, s)
+        try:
+            _dec = _up.unquote(s)
+        except Exception:
+            break
+        if _dec == s:
+            break
+        s = _dec
     try:
         _lim = int(limit)
     except (TypeError, ValueError):
@@ -252,7 +268,12 @@ def pull_private_evolution() -> bool:
     每次都要求人工先 stash，等于不可自动化）。
     """
     ensure_private_git_repo()
-    remote_url = get_private_remote_url()
+    remote_url, remote_state = _probe_private_remote()
+    if remote_state == "error":
+        # 读不出来 ≠ 没配：混为一谈会让人去「重新绑定远端」，而真正的问题是仓库/config。
+        print("[!] 无法读取私有远端配置（git config 失败），本轮不拉取", file=sys.stderr, flush=True)
+        journal_record("repo.pull", ok=False, reason="remote-config-error")
+        return False
     if not remote_url:
         print("[!] 尚未配置私有远端，无从拉取。先执行: --set-remote <url>")
         journal_record("repo.pull", ok=False, reason="no-remote")
@@ -593,7 +614,9 @@ def remote_display(url: Optional[str]) -> str:
             return "%s://%s" % (_sp.scheme or "https", _sp.hostname)
     except Exception:
         pass
-    return redact_for_notify(url, 120)
+    # scp 形态（git@host:owner/repo.git）无法解析出主机时也不能原样回吐：
+    # 路径里可能有令牌，回退成固定占位。
+    return "（远端地址已隐藏）"
 
 
 def build_sync_notification(*, message: str, commit_sha: str, remote_url: Optional[str],
@@ -837,13 +860,15 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 否则「今天没同步」与「同步了但没东西可传」在事后看起来一模一样。
     journal_record(
         "repo.push",
-        ok=bool(push_success or not remote_url),
+        ok=bool(push_success or (not remote_url and remote_state != "error")),
         commit=commit_sha or None,
         files=len(staged),
         pushed=push_success,
         remote=(remote_url or None),
         message=message,
-        error=((push_err or push_out) or None) if (remote_url and not push_success) else None,
+        # 账本会进私有库并被同步，所以与通知同口径处理：远端只留主机、错误先脱敏。
+        error=(redact_for_notify((push_err or push_out), 300)
+               if ((remote_url or remote_state == "error") and not push_success) else None),
     )
 
     # 项目登记：把「推到了哪个 GitHub 库、哪个 commit」回填给本轮动过的项目。
@@ -855,7 +880,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         try:
             import project_registry
             receipt = project_registry.flush_push(
-                repo=remote_url, branch="main", commit=commit_sha, until=staged_at)
+                repo=(remote_display(remote_url) or None), branch="main", commit=commit_sha, until=staged_at)
             if receipt.get("pushed_projects"):
                 print(f"[OK] 项目登记：{receipt['pushed_projects']} 个项目的推送回执已记录")
         except Exception as _e:
@@ -1214,7 +1239,18 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
         if str(os.environ.get("AUTO_SKILLS_SYNC_DISABLE") or "").strip().lower() in (
                 "1", "true", "yes", "on", "y"):
             return False
-        if not get_private_remote_url():
+        _bg_url, _bg_state = _probe_private_remote()
+        if _bg_state == "error":
+            # 读不出远端 ≠ 没配远端：静默 return 会让调用方以为「没有需要上传的内容」。
+            # 这里不能 print（调用方 stdout 是 JSON 契约），只能写进子进程同款日志。
+            try:
+                with open(EVOLUTION_DIR / "sync_auto.log", "a", encoding="utf-8") as _lg:
+                    _lg.write("[!] 无法读取私有远端配置，本轮未派生上传（%s）\n"
+                             % datetime.now().isoformat(timespec="seconds"))
+            except Exception:
+                pass
+            return False
+        if not _bg_url:
             return False
         # 父进程不抢锁、也不把任何 token 交给子进程（见 docstring 第 3 条）：
         # 抢不到锁**不再**等于「本轮不上云」——子进程自己等锁，它是 detached 的，
