@@ -101,8 +101,14 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
         if parts:
             stat_line = "改动：" + " / ".join(parts)
 
-    # 提交说明会进 Server酱（第三方）并留在微信历史里，外发前必须先脱敏
-    summary = _outbound(commit_msg, 800)
+    # 提交说明是**自由文本**，会经微信通知外发。按外发契约（codex 第 14 轮裁决）
+    # 不猜边界：交给 redact_for_notify 判定，不可判就整条隐去，绝不部分遮蔽。
+    try:
+        from sync_evolution import redact_for_notify as _rf
+        _safe_commit = _rf(commit_msg, 300)
+    except Exception:
+        _safe_commit = "[提交说明含不确定内容，已隐去]"
+    summary = _safe_commit.strip()
     if stat_line:
         summary += "\n" + stat_line
     _title_line = (commit_msg.strip().splitlines() or [""])[0]
@@ -112,7 +118,8 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
 
     print("[*] 正在发送 Server酱 微信通知...")
     notify_task_complete(
-        task_name=f"Git推送完成 - {safe_title}",
+        # 标题只取首行（main 的 #6 口径）：多行说明进标题会把整段塞进推送横幅。
+        task_name=f"Git推送完成 - {_safe_commit.strip().splitlines()[0] if _safe_commit.strip() else ''}",
         project_name=project_name,
         summary=summary,
         deliverables=deliverables,
