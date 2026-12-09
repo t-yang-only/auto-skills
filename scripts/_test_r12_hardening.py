@@ -285,11 +285,22 @@ def main():
                "https://user:SECRET%0Aline1%0Aline2@example.com/repo"):
         _o = se.redact_for_notify(_s, 400)
         ck("kv 形续行仍吞 @ %s" % _s[8:20], "SECRET" not in _o, repr(_o))
-    # 看板首列显示 task_id 而不是复合键
-    _bd = nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
-    _bd = _bd if isinstance(_bd, str) else ""
+    # 看板首列显示 task_id 而不是复合键（`TID1#task_TID1.json`）。
+    # 断言必须读回写出的文件：refresh_board_markdown 只写文件、没有返回值——
+    # 第 12 轮改成取返回值后，这条在 main 上恒为假（假红），且引用了后方才创建的
+    # task_badneighbor fixture。这里恢复成「造锁 → 刷新 → 读文件」。
+    _board = nm.get_agent_paths(root)[0] / "任务认领表.md"
+    _good = locks / "task_TID1.json"
+    _good.write_text(json.dumps({
+        "task_id": "TID1", "task_name": "示例任务", "holder_id": "holder-a",
+        "claimed_at": "2026-01-01 00:00:00", "expires_at": "2100-01-01 00:00:00",
+        "expires_at_ts": 4102444800, "files": ["a.py"]}), encoding="utf-8")
+    nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
+    _bd = _board.read_text(encoding="utf-8", errors="replace")
+    _head = _bd.split("无法确认")[0]
     ck("看板首列不显示复合键",
-       "BADN" in _bd and "#task_badneighbor" not in _bd, repr(_bd[:0]))
+       "| TID1 |" in _head and "task_TID1.json" not in _head, repr(_head[-160:]))
+    _good.unlink()
 
     # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
     _bad = locks / "task_badneighbor.json"
