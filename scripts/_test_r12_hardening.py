@@ -218,6 +218,17 @@ def main():
     for _s in ("token: %2522DEMO\nNORMAL=ok", "token: %252522DEMO\nNORMAL=ok"):
         _o = se.redact_for_notify(_s, 300)
         ck("多重编码不吞正常行 %s" % _s[:14], "DEMO" not in _o and "NORMAL=ok" in _o, repr(_o))
+    # 解码换行把 URL 切成两行、以及值续行（codex 第 9 轮）
+    for _s in ("https://u:p%2540MARK%250ATAIL%40host/p\nKEEP=ok",
+               "https://u:p%250AMARK%2540host/p\nKEEP=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("解码换行 URL %s" % _s[8:22], "MARK" not in _o and "TAIL" not in _o and "KEEP=ok" in _o, repr(_o))
+    _o = se.redact_for_notify("token: %2522first%250AFRAGMENT=DEMO_VALUE\nKEEP=ok", 300)
+    ck("编码换行值续行", "FRAGMENT" not in _o and "KEEP=ok" in _o, repr(_o))
+    _o = se.redact_for_notify('token: "first\nNEXT="ok"\nEND=ok', 300)
+    ck("下一条赋值不当闭引号", "first" not in _o and 'NEXT="ok"' in _o and "END=ok" in _o, repr(_o))
+    _o = se.redact_for_notify("token:\nKEEP=ok\nNEXT=ok", 300)
+    ck("空值不吞下一行", "KEEP=ok" in _o and "NEXT=ok" in _o, repr(_o))
     ck("remote_display 隐藏编码 @",
        "SYNTH" not in se.remote_display('https://SYNTH_REMOTE_TOKEN%40host'))
 
