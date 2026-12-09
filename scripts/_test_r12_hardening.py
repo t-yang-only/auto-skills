@@ -262,6 +262,14 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 24 轮：JSON \uXXXX 转义藏住分隔符
+    import base64 as _b64u
+    _hu = _b64u.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+    _esc = '{"session":"%s\\u002e%s\\u002e%s"}' % (_hu, "e30", "c2ln")
+    ck("\u002e 分隔的 JWT 也隐去",
+       se.redact_for_notify(_esc, 300) == se._AMBIG_PLACEHOLDER,
+       repr(se.redact_for_notify(_esc, 300)))
+
     # codex 第 23 轮：JWE（第二段为空）也要判为凭据
     import base64 as _b64w
     _hj = _b64w.urlsafe_b64encode(
