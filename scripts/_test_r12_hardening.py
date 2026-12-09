@@ -204,6 +204,19 @@ def main():
         ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
     ck("已闭合引号保留尾随文本",
        "tail" in se.redact_for_notify('token: "closed" tail', 300))
+    # 解码引号不提前闭合：值里带 `%22` 且后面还有内容时，尾巴不能留成明文。
+    # （main 实测：`{"token":"A%22 TAIL"}` 曾输出 `{"token":*** TAIL"}`，泄漏 TAIL）
+    for _s, _mark in (
+            ('{"token":"A%22 TAIL"}', "TAIL"),
+            ('{"token":"A%22%20TAIL"}', "TAIL"),
+            ('{"password":"p%22 XYZ"}', "XYZ")):
+        _o = se.redact_for_notify(_s, 300)
+        ck("解码引号不提前闭合 %s" % _s[:18], _mark not in _o, repr(_o))
+    # 反向控制组：真闭合的值后面紧跟的普通文本必须保留（防「修成吞太多」）
+    for _s, _keep in (('token: "A" 后面是普通说明', "普通说明"),
+                      ('token: "a b" tail', "tail")):
+        _o = se.redact_for_notify(_s, 300)
+        ck("闭合后文本保留 %s" % _s[:18], _keep in _o, repr(_o))
     ck("等号写法保留尾随文本",
        "tail" in se.redact_for_notify('token="closed" tail', 300))
     # 混排编码 @（%40 与 %2540 都在）解码后含空格：整条 URL 尾巴必须吞掉
