@@ -67,6 +67,81 @@ def ensure_gitignore_guard() -> bool:
     return True
 
 
+def _git_run(args, cwd):
+    """执行一条 git 命令并给出人可读的失败原因；不抛异常。
+
+    返回 (ok, detail)。detail 只取 stderr 的最后一行，避免把整段输出塞进 JSON。
+    """
+    try:
+        res = subprocess.run(
+            ["git"] + list(args),
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+    except Exception as e:  # git 不存在 / 超时 / 权限
+        return False, "git %s 无法执行: %s" % (args[0], e)
+    if res.returncode == 0:
+        return True, ""
+    lines = (res.stderr or res.stdout or "").strip().splitlines()
+    tail = lines[-1].strip() if lines else ""
+    return False, "git %s 失败 (rc=%d)%s" % (
+        args[0], res.returncode, ("：" + tail[:200]) if tail else ""
+    )
+
+
+def _ensure_private_git(private_remote):
+    """首次初始化私有仓库：init → add → commit → remote，逐步校验。
+
+    任一步失败即返回 ok=False（已创建的文件保留，重跑 --init 会走校验路径补齐）。
+    """
+    ok, why = _git_run(["init", "-b", "main"], EVOLUTION_DIR)
+    if not ok:
+        return False, "Git 初始化未完成：" + why
+
+    ok, why = _git_run(["add", "-A"], EVOLUTION_DIR)
+    if not ok:
+        return False, "Git 初始化未完成（暂存失败）：" + why
+
+    commit_ok, commit_why = _git_run(
+        ["commit", "-m", "chore: init private evolution vault"], EVOLUTION_DIR
+    )
+    # 空目录或已提交过时 commit 会非零，但仓库是否可用要看有没有首个提交
+    head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
+    if not head_ok:
+        return False, "Git 初始化未完成（没有首个提交）：" + (commit_why or "commit 未产生提交")
+
+    msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
+    if not commit_ok:
+        msg = "已创建独立私有 Git 仓库（沿用已有提交）"
+
+    if private_remote:
+        ok, why = _git_run(["remote", "add", "origin", private_remote], EVOLUTION_DIR)
+        if not ok:
+            return False, msg + "，但远端未挂载：" + why
+        msg += "，已挂载远端私有仓库: " + private_remote
+    return True, msg
+
+
+def _verify_private_git(private_remote):
+    """重试路径：已有 .git 不等于仓库可用，要核对首个提交与显式远端。"""
+    head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
+    if not head_ok:
+        return False, "检测到 .git 但没有首个提交，私有库尚未就绪（重新执行 --init 补齐）"
+
+    msg = "已存在独立 Git 仓库"
+    if private_remote:
+        ok, why = _git_run(["remote", "get-url", "origin"], EVOLUTION_DIR)
+        if not ok:
+            return False, msg + "，但未挂载远端 origin（可用 --remote 重新执行 --init）：" + why
+        msg += "，远端 origin 可用"
+    return True, msg
+
+
 def init_evolution_structure(
     obsidian_path: Optional[str] = None,
     private_remote: Optional[str] = None,
@@ -155,28 +230,18 @@ obsidian:
         obsidian_cfg.write_text(json.dumps(obs_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 4. 初始化独立私有 git 仓库
+    # 口径：init / add / commit / remote 都是必要步骤，任一失败即「未完成」；
+    # 已创建的文件一律保留，重跑 --init 会先核对有效仓库与首个提交再补齐。
     is_git = (EVOLUTION_DIR / ".git").exists()
-    git_msg = "已存在独立 Git 仓库"
-    if not is_git:
-        try:
-            res = subprocess.run(["git", "init", "-b", "main"], cwd=str(EVOLUTION_DIR), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            if res.returncode == 0:
-                # 首次提交
-                subprocess.run(["git", "add", "-A"], cwd=str(EVOLUTION_DIR))
-                subprocess.run(["git", "commit", "-m", "chore: init private evolution vault"], cwd=str(EVOLUTION_DIR))
-                git_msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
-
-                if private_remote:
-                    subprocess.run(["git", "remote", "add", "origin", private_remote], cwd=str(EVOLUTION_DIR))
-                    git_msg += f"，已挂载远端私有仓库: {private_remote}"
-            else:
-                git_msg = f"Git 初始化异常: {res.stderr.strip()}"
-        except Exception as e:
-            git_msg = f"无法初始化 Git: {e}"
+    if is_git:
+        git_ok, git_msg = _verify_private_git(private_remote)
+    else:
+        git_ok, git_msg = _ensure_private_git(private_remote)
 
     status = {
         "evolution_dir": str(EVOLUTION_DIR),
-        "status": "ready",
+        "status": "ready" if git_ok else "incomplete",
+        "git_ok": git_ok,
         "git_status": git_msg,
         "obsidian_vault": str(target_obsidian) if target_obsidian else "未检测到，可后续手动指定",
         "subdirs": [d.name for d in subdirs]
@@ -243,6 +308,11 @@ def main():
             access_token=args.access_token
         )
         print(json.dumps(st, ensure_ascii=False, indent=2))
+        if not st.get("git_ok", True):
+            print("\n[FAIL] 私有进化目录已创建，但 Git 初始化未完成，不能算成功。", file=sys.stderr)
+            print("       已创建的文件全部保留；排查后重新执行 "
+                  "`python scripts/init_evolution_vault.py --init` 即可补齐。", file=sys.stderr)
+            sys.exit(1)
         print("\n✅ 私有进化仓库规划与初始化完成！")
         print("💡 提示：你的个性化经验与 Obsidian 知识库将沉淀在 .evolution/ 独立轨道中；上游公开库拉取更新时绝不覆盖！")
         sys.exit(0)
