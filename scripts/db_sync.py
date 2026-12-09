@@ -65,6 +65,30 @@ STREAM_TABLES = {
 }
 
 
+# ------------------------------------------------------------------------------
+# CLI 结果层。同一个 int / bool 返回值表达不了「合法零项 / 按配置停用 / 真的失败」
+# 这三种状态，而内部旁路调用方只能拿到返回值（且绝不允许抛异常拖慢主流程）。
+# 所以在不改任何内部签名的前提下，另外给 CLI 记一份显式结果。
+# 2026-12 按评审意见补：此前 --sync-skills 失败、--cleanup-traces 连接失败、
+# --import-refs 抛异常都只会打印 [OK] 并返回 0。
+# ------------------------------------------------------------------------------
+_LAST_OP: Dict[str, Dict[str, Any]] = {}
+OP_DONE = "done"
+OP_NOOP = "noop"
+OP_DISABLED = "disabled"
+OP_THROTTLED = "throttled"
+OP_FAILED = "failed"
+
+
+def _set_op_result(op: str, state: str, detail: str = "") -> None:
+    _LAST_OP[op] = {"state": state, "detail": detail}
+
+
+def op_result(op: str) -> Dict[str, Any]:
+    """上一次操作的结果；没有记录就报 unknown，绝不默认成成功。"""
+    return _LAST_OP.get(op, {"state": "unknown", "detail": ""})
+
+
 # 测试隔离闸门：测试脚本设这个环境变量指向一个临时 SQLite 文件后，本进程
 # 及其子进程的全部落库都改写到该文件，绝不触碰生产库。
 ISOLATE_ENV = "AUTO_SKILLS_DB_ISOLATE"
@@ -868,6 +892,7 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
     节流状态写在 .evolution/db_cleanup.json（每次调用都是新进程，内存态无效）。
     """
     if not is_db_enabled():
+        _set_op_result("cleanup", OP_DISABLED, "database.enabled=false")
         return 0
 
     _now = time.time()
@@ -877,6 +902,7 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
             if _st.exists():
                 _last = float(json.loads(_st.read_text(encoding="utf-8")).get("last_run", 0))
                 if _now - _last < 3600:
+                    _set_op_result("cleanup", OP_THROTTLED, "距上次清理不足 3600 秒")
                     return 0
         except Exception:
             pass  # 状态文件坏了就照常清理，不影响主流程
@@ -908,8 +934,11 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
             # 运行出现，表现为随机红）。
             print(f"[*] 【30天滚动清理】已成功清理 {affected} 条超过 {days} 天的历史工具调用轨迹。",
                   file=sys.stderr)
+        _set_op_result("cleanup", OP_DONE if affected else OP_NOOP,
+                       "affected=%d" % affected)
         return affected
     except Exception as e:
+        _set_op_result("cleanup", OP_FAILED, "%s: %s" % (type(e).__name__, e))
         return 0
 
 
@@ -980,6 +1009,7 @@ def _skill_content_version(skill_md: Path) -> str:
 def sync_skills_registry_to_db() -> int:
     """将公共与私有技能台账同步至数据库"""
     if not is_stream_enabled("skill_registry"):
+        _set_op_result("sync_skills", OP_DISABLED, "skill_registry 流未启用")
         return 0
     try:
         conn = get_db_connection()
@@ -1029,8 +1059,10 @@ def sync_skills_registry_to_db() -> int:
 
 
         conn.close()
+        _set_op_result("sync_skills", OP_DONE if count else OP_NOOP, "count=%d" % count)
         return count
     except Exception as e:
+        _set_op_result("sync_skills", OP_FAILED, "%s: %s" % (type(e).__name__, e))
         print(f"[!] 同步技能台账至数据库失败: {e}", file=sys.stderr)
         _spool_on_failure("skill_registry", "sync_skills_registry_to_db", (), {}, e)
         return 0
@@ -1045,10 +1077,15 @@ def _import_refs_raw(ref_file_path: str) -> int:
         # 捕获后，既往 db_sync_errors.log 刷一行，又往 pending.jsonl 塞一条**永远
         # 补不出去**的记录——库是「按配置关闭」而不是「暂时连不上」，重放只会把
         # attempts 累加，满 max_attempts 后进死信。
+        _set_op_result("import_refs", OP_DISABLED, "academic_references 流未启用")
         return 0
     p = Path(ref_file_path).resolve()
     if not p.exists():
+        # 输入文件不存在是**真实失败**，不是「这次没有可导入的条目」：
+        # 后者是合法零项、退出码 0，前者必须让 CLI 非零退出，否则调用方
+        # 会以为参考文献已经入库。
         print(f"[ERROR] 参考文献文件未找到: {p}")
+        _set_op_result("import_refs", OP_FAILED, "文件未找到: %s" % p)
         return 0
 
     import importlib.util
@@ -1113,7 +1150,13 @@ def _import_refs_raw(ref_file_path: str) -> int:
             inserted += 1
 
     conn.close()
-    print(f"[OK] 成功将 {inserted} 篇权威参考文献入库存入 `academic_references`！")
+    if inserted:
+        print(f"[OK] 成功将 {inserted} 篇权威参考文献入库存入 `academic_references`！")
+    else:
+        # 合法零项：文件里没有可入库的条目 ≠ 失败，但也不能报成「已入库 N 篇」
+        print("[SKIP] 参考文献文件里没有可入库的条目（合法零项，未写入任何行）。")
+    _set_op_result("import_refs", OP_DONE if inserted else OP_NOOP,
+                   "inserted=%d" % inserted)
     return inserted
 
 
@@ -1123,13 +1166,25 @@ def import_academic_references_file(ref_file_path: str) -> int:
     try:
         return _import_refs_raw(ref_file_path)
     except Exception as e:
+        _set_op_result("import_refs", OP_FAILED, "%s: %s" % (type(e).__name__, e))
         _spool_on_failure("academic_references", "_import_refs_raw",
                           (str(ref_file_path),), {}, e)
         return 0
 
 
-def print_db_status():
-    """查看数据库连接与各表行数概览"""
+def print_db_status() -> bool:
+    """查看数据库连接与各表行数概览。
+
+    返回 True 表示「看清楚了」：连上了、各启用表的读数都拿到了；按配置停用
+    也算 True（那是**有意的状态**，不是故障）。只有「启用了却查不动」才回
+    False —— --status --strict 用它决定退出码。默认展示（无参数）不看返回值。
+    """
+    if not is_db_enabled():
+        # 停用不是故障：照常去连再报「连接失败」，以后每次自检都像又坏了，
+        # 反而会把真正的连接问题盖掉。
+        print("[SKIP] 落库已按配置停用（database.enabled=false），未连接数据库。")
+        print("       如需查看真实库状态：把 .evolution/config.yaml 的 database.enabled 改回 true 再执行。")
+        return True
     try:
         conn = get_db_connection()
         cur = conn.cursor()
@@ -1137,13 +1192,21 @@ def print_db_status():
         v, db, u = cur.fetchone()
 
         tables = ["nm_tasks", "nm_work_logs", "tool_execution_traces", "skill_registry", "router_audit_logs", "academic_references"]
+        table_stream = {t: s for s, t in STREAM_TABLES.items()}
         counts = {}
+        failures = []
         for t in tables:
             try:
                 cur.execute(f"SELECT COUNT(*) FROM `{t}`")
                 counts[t] = cur.fetchone()[0]
-            except Exception:
-                counts[t] = "表未创建"
+            except Exception as e:
+                stream = table_stream.get(t, "")
+                if stream and not is_stream_enabled(stream):
+                    # 该落库流按配置关掉了，表不存在是预期结果，不算查询失败
+                    counts[t] = "（该落库流未启用）"
+                else:
+                    counts[t] = "查询失败"
+                    failures.append("%s: %s: %s" % (t, type(e).__name__, e))
 
         conn.close()
         print("\n" + "=" * 70)
@@ -1158,8 +1221,14 @@ def print_db_status():
         for t, cnt in counts.items():
             print(f"  • {t:<24}: {cnt} 条记录")
         print("=" * 70 + "\n")
+        if failures:
+            for item in failures:
+                print(f"[FAIL] 表读数失败 {item}", file=sys.stderr)
+            return False
+        return True
     except Exception as e:
         print(f"[ERROR] 数据库连接失败: {e}")
+        return False
 
 
 # ==============================================================================
@@ -1732,7 +1801,7 @@ def get_db_connection(timeout: int = 8):
     return conn
 
 
-def print_db_doctor() -> None:
+def print_db_doctor() -> bool:
     """落库健康自检：开关 / 连通性 / 熔断 / 暂存积压。"""
     print("=" * 70)
     print("  auto-skills 落库健康自检")
@@ -1768,7 +1837,7 @@ def print_db_doctor() -> None:
         # 「连接失败」，以后每次自检都像又坏了，反而会把真正的连接问题盖掉。
         print("  实时连通性         : 已停用（database.enabled=false，按配置跳过连接）")
         print("=" * 70)
-        return
+        return True
     try:
         # 刻意绕过连接池（_get_db_connection_raw）：
         # 复用池里的旧连接会让「实时连通性」变成一句假话——
@@ -1780,9 +1849,12 @@ def print_db_doctor() -> None:
             ver = cur.fetchone()[0]
         conn.close()
         print(f"  实时连通性         : OK（服务端 {ver}）")
+        conn_ok = True
     except Exception as e:
         print(f"  实时连通性         : 失败 —— {type(e).__name__}: {e}")
+        conn_ok = False
     print("=" * 70)
+    return bool(conn_ok)
 
 
 def main():
@@ -1797,6 +1869,8 @@ def main():
     parser.add_argument("--test", action="store_true", help="测试数据库连接与版本信息（只读）")
     parser.add_argument("--init-db", action="store_true", help="[写] 初始化创建全部数据表结构")
     parser.add_argument("--status", action="store_true", help="查看数据库记录概况（只读）")
+    parser.add_argument("--strict", action="store_true",
+                        help="配合 --status：落库已启用但查询失败时返回非零（供健康门禁使用）")
     parser.add_argument("--sync-skills", action="store_true", help="[写] 将当前技能台账同步至数据库")
     parser.add_argument("--import-refs", help="[写] 导入参考文献定义文件至数据库 (如 compile_references_100.py)")
 
@@ -1808,7 +1882,9 @@ def main():
     args = parser.parse_args()
 
     if args.doctor:
-        print_db_doctor()
+        if not print_db_doctor():
+            print("[FAIL] 落库已启用，但实时连通性检查失败（见上）。", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     if args.flush_spool:
@@ -1821,16 +1897,38 @@ def main():
             print("       如需补传：先把 .evolution/config.yaml 的 database.enabled 临时改回 true，再执行本命令。")
             sys.exit(0)
         ok, bad = spool_replay(limit=100000)
-        print(f"[OK] 补传完成：成功 {ok} 条，仍待补 {spool_count()} 条，放弃 {_count_lines(_dead_file())} 条。")
-        sys.exit(0 if bad == 0 else 1)
+        remaining = spool_count()
+        dead = _count_lines(_dead_file())
+        if bad:
+            # 有坏条时不能打「完成」：这句话此前配着退出码 1 一起出现，
+            # 而读日志的人只看得到「补传完成」。
+            print(f"[FAIL] 补传未完成：成功 {ok} 条，本次失败/转入死信 {bad} 条，"
+                  f"仍待补 {remaining} 条，放弃 {dead} 条。", file=sys.stderr)
+            print("       失败原因见上；超过重试上限的记录会进 dead.jsonl。",
+                  file=sys.stderr)
+            sys.exit(1)
+        print(f"[OK] 补传完成：成功 {ok} 条，仍待补 {remaining} 条，放弃 {dead} 条。")
+        sys.exit(0)
 
     if args.cleanup_traces is not None:
         affected = cleanup_expired_traces(days=args.cleanup_traces)
+        r = op_result("cleanup")
+        if r["state"] == OP_DISABLED:
+            print("[SKIP] 落库已按配置停用（database.enabled=false），未连接数据库、未删除任何行。")
+            sys.exit(0)
+        if r["state"] == OP_THROTTLED:
+            print(f"[SKIP] 滚动清理按小时节流，本次未运行（{r['detail']}）；未删除任何行。")
+            sys.exit(0)
+        if r["state"] == OP_FAILED:
+            print(f"[FAIL] 滚动清理失败，本次未删除任何行：{r['detail']}", file=sys.stderr)
+            sys.exit(1)
         print(f"[OK] 滚动清理完成，删除了 {affected} 条过期轨迹。")
         sys.exit(0)
 
     if args.test:
-        print_db_status()
+        if not print_db_status():
+            print("[FAIL] 数据库连接或查询失败（--test 需要一次真实读数）。", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     if args.init_db:
@@ -1839,6 +1937,17 @@ def main():
 
     if args.sync_skills:
         cnt = sync_skills_registry_to_db()
+        r = op_result("sync_skills")
+        if r["state"] == OP_DISABLED:
+            print("[SKIP] skill_registry 落库已停用"
+                  "（database.enabled=false 或 streams.skill_registry=false），未同步。")
+            sys.exit(0)
+        if r["state"] == OP_FAILED:
+            print(f"[FAIL] 技能台账同步失败，未写入任何行：{r['detail']}", file=sys.stderr)
+            sys.exit(1)
+        if cnt == 0:
+            print("[SKIP] 台账里没有可同步的技能条目（合法零项）。")
+            sys.exit(0)
         print(f"[OK] 已将 {cnt} 个技能元数据同步至数据库！")
         sys.exit(0)
 
@@ -1848,10 +1957,17 @@ def main():
                   "（database.enabled=false 或 streams.academic_references=false），未导入。")
             sys.exit(0)
         import_academic_references_file(args.import_refs)
+        if op_result("import_refs")["state"] == OP_FAILED:
+            print(f"[FAIL] 参考文献入库失败：{op_result('import_refs')['detail']}"
+                  f"（记录已暂存，恢复后可用 --flush-spool 补传）", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     if args.status or len(sys.argv) == 1:
-        print_db_status()
+        ok = print_db_status()
+        if args.strict and not ok:
+            print("[FAIL] --strict：落库已启用但状态查询失败。", file=sys.stderr)
+            sys.exit(1)
 
 
 if __name__ == "__main__":
