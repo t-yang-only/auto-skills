@@ -63,6 +63,11 @@ _REDACT_RULES = (
     # query 里的密钥参数：参数名本身就表明「这是密钥」，值一律抹掉（不管形态）。
     (re.compile(r"(?i)(?<![A-Za-z0-9_])((?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
      r"\1***"),
+    # 结构化凭据：`{"password":"x"}`、`token: x`、`Authorization: Bearer x`。
+    # 这类值没有 URL/令牌前缀，只有「键名 + 引号/冒号」这一形状可认。
+    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*["']?)([^"'\s,;}]+)"""),
+     r"\1***"),
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
     # 路径里可能有空格：抹到行尾。三种形态都要覆盖：`Identity file x`（git 报错）、

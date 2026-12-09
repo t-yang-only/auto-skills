@@ -111,6 +111,16 @@ def main():
     except Exception as e:  # noqa: BLE001
         ck("renew 拒绝 NaN", False, "异常 %s" % e)
 
+    # 7) 新建租约：超大 TTL 必须在写盘前被拒，不得抛 OverflowError/OSError
+    for ttl in (10 ** 30, 600_000_000, 0, -5):
+        try:
+            r = nm.claim_task_atomic(root, "ttl", "C1", task_id="TTL_BAD",
+                                     files="", ttl_minutes=ttl)
+            ck("拒绝非法 TTL %r" % (ttl,),
+               r.get("success") is not True and r.get("status") == "INVALID_TTL", r)
+        except Exception as e:  # noqa: BLE001
+            ck("拒绝非法 TTL %r" % (ttl,), False, "异常 %r" % e)
+
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
 

@@ -220,24 +220,37 @@ class FileMutex:
         self._restore_error = None
 
     # ---- 锁文件读写 ----
-    def _read_holder(self) -> Optional[Dict[str, Any]]:
-        """读出锁的持有者信息；读不到/格式不认识返回 None。"""
+    def _lock_payload(self) -> bytes:
+        return json.dumps({
+            "pid": os.getpid(), "token": self.token, "time": time.time(),
+            "host": os.environ.get("COMPUTERNAME", ""),
+        }).encode("utf-8")
+
+    @staticmethod
+    def _parse_holder_raw(raw: bytes) -> Optional[Dict[str, Any]]:
+        """从同一份原始字节解析持有者：判定与后续比较共用这一个快照。"""
         try:
-            raw = self.lock_path.read_text(encoding="utf-8")
+            text = raw.decode("utf-8")
         except Exception:
             return None
         try:
-            data = json.loads(raw)
+            data = json.loads(text)
             if isinstance(data, dict):
                 return data
         except Exception:
             pass
-        # 兼容旧格式 `pid:123;time:1700000000.0`
-        m = re.match(r"pid:(\d+);time:([\d.]+)", raw.strip())
+        m = re.match(r"pid:(\d+);time:([\d.]+)", text.strip())
         if m:
             return {"pid": int(m.group(1)), "time": float(m.group(2)),
                     "legacy": True}
         return None
+
+    def _read_holder(self) -> Optional[Dict[str, Any]]:
+        """读出锁的持有者信息；读不到/格式不认识返回 None。"""
+        try:
+            return self._parse_holder_raw(self.lock_path.read_bytes())
+        except Exception:
+            return None
 
     def _lock_age(self) -> Optional[float]:
         try:
@@ -302,36 +315,23 @@ class FileMutex:
                     raise TimeoutError(self._timeout_detail())
                 time.sleep(self.poll_interval)
                 continue
-            reclaimed = False
             try:
                 try:
                     fd = os.open(str(self.lock_path),
                                  os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     try:
-                        os.write(fd, json.dumps({
-                            "pid": os.getpid(), "token": self.token,
-                            "time": time.time(),
-                            "host": os.environ.get("COMPUTERNAME", ""),
-                        }).encode("utf-8"))
+                        os.write(fd, self._lock_payload())
                     finally:
                         os.close(fd)
                     self.acquired = True
                     return self
                 except FileExistsError:
-                    reclaimed = self._try_reclaim_locked()
+                    # 回收是「原子替换成自己的锁」，成功即已持有，不再回到
+                    # 主循环（旧实现 continue 会立刻再撞上自己刚写的锁）。
+                    if self._try_reclaim_locked():
+                        return self
             finally:
                 self._release_guard(guard)
-            if self._restore_error is not None:
-                # 回收时把别人的锁移走了却放不回去：此时 lock_path 为空，
-                # 继续循环等于「凭空获得」一把锁。必须停手，把 tmp 保留下来。
-                _tmp, _why = self._restore_error
-                raise TimeoutError(
-                    "⚠️ 回收僵锁失败：移出的锁无法放回（%s）。\n"
-                    "    已保留副本: %s\n"
-                    "    💡 请人工确认后把它移回 %s，再重试。"
-                    % (_why, _tmp, self.lock_path))
-            if reclaimed:
-                continue
             if time.time() - start > self.timeout:
                 raise TimeoutError(self._timeout_detail())
             time.sleep(self.poll_interval)
@@ -356,17 +356,18 @@ class FileMutex:
           · 持有者确定活着   → **绝不抢**；若锁已极老则报错让人处置
           · 无法判定         → 沿用按年龄回收（兜底老格式与异常锁）
         """
-        holder = self._read_holder()
+        try:
+            # 只读一次：holder、年龄与后续「是不是同一份」都以这一个快照为准。
+            raw = self.lock_path.read_bytes()
+        except Exception:
+            return False
+        holder = self._parse_holder_raw(raw)
         age = self._lock_age()
 
         if holder and holder.get("pid") is not None:
             alive = _pid_alive(holder["pid"])
             if alive is False:
-                try:
-                    self._observed_raw = self.lock_path.read_bytes()
-                except Exception:
-                    return False
-                return self._reclaim_verified(holder.get("token"))
+                return self._reclaim_replace(raw, holder.get("token"))
 
             if alive is True:
                 if age is not None and age > self.HARD_LIMIT:
@@ -381,63 +382,50 @@ class FileMutex:
                 return False     # 活着 → 不抢，继续 poll
 
         if age is not None and age > self.MIN_STEAL_AGE:
-            try:
-                self._observed_raw = self.lock_path.read_bytes()
-            except Exception:
-                return False
-            return self._reclaim_verified(holder.get("token") if holder else None)
+            return self._reclaim_replace(raw, holder.get("token") if holder else None)
         return False
 
-    def _reclaim_verified(self, expected_token) -> bool:
-        """守卫已持有：原子移出 → 核对 token → 删除或原子放回。
+    def _reclaim_replace(self, observed_raw: bytes, expected_token) -> bool:
+        """守卫已持有：把刚检查过的那一把**原子替换**成本进程的锁。
 
-        移走期间 lock_path 为空窗，但所有抢锁方都必须先拿守卫，因此不会有人
-        在这个窗口里 `O_CREAT|O_EXCL` 抢入（codex/agy 第 11 轮 BLOCKER）。
-        放回用 `os.link`：目标已存在即失败，绝不覆盖第三方新锁。
+        设计取舍（回应 codex 第 2 轮 BLOCKER）：不再「移出 → 核对 → 放回」。
+        移出会在磁盘上留下一段「锁路径为空」的窗口，一旦放回失败（不支持硬链接、
+        磁盘错误、被杀）就把别人的互斥保护弄丢，且下一个进程能凭空抢入。
+        改为 `os.replace` 原子覆盖：锁路径始终指向一把完整的锁，要么是旧的、
+        要么是我们自己的，失败时旧锁原样保留。
+
+        同一性证明：raw 是守卫内读到的唯一快照；覆盖前再读一次要求逐字节相同，
+        因此「判定 pid 已死之后锁被换掉」的情况会直接放弃，不会误删新锁。
+        无 token 时不再用 `None == None`，同样靠字节相同来证明是同一把。
         """
-        tmp = self.lock_path.with_name(
-            self.lock_path.name + ".reclaim-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
-        try:
-            os.replace(str(self.lock_path), str(tmp))
-        except FileNotFoundError:
-            return False                      # 别人先动了：回主循环重试获取
-        except Exception:
-            return False
-        raw = b""
         got = None
         try:
-            raw = tmp.read_bytes()
-            data = json.loads(raw.decode("utf-8"))
+            data = json.loads(observed_raw.decode("utf-8"))
             if isinstance(data, dict):
                 got = data.get("token")
         except Exception:
             got = None
-        ok = (got == expected_token)
-        if ok and expected_token is None:
-            # 无 token 时不能用两个缺失值证明同一性：必须与「决策时读过的那一份」
-            # 逐字节相同（老格式 pid:42;time:1 与刚建的空文件都不是同一份）。
-            ok = bool(self._observed_raw is not None and raw == self._observed_raw)
-        if ok:
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
-            return True
-        # 放回只允许 os.link：目标已存在即失败，绝不覆盖第三方（含未装本版
-        # 伴生锁的旧进程）新建的锁。不支持硬链接时 fail-closed：
-        # 保留 tmp、记下失败，由调用方中止获取（绝不 unlink 掉唯一副本）。
-        try:
-            os.link(str(tmp), str(self.lock_path))
-        except FileExistsError:
-            pass
-        except OSError as _le:
-            self._restore_error = (str(tmp), str(_le))
+        if expected_token is not None and got != expected_token:
             return False
         try:
-            tmp.unlink()
+            if self.lock_path.read_bytes() != observed_raw:
+                return False                  # 内容变了：不是我们判定过的那一把
         except Exception:
-            pass
-        return False
+            return False
+        tmp = self.lock_path.with_name(
+            self.lock_path.name + ".new-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
+        try:
+            with open(str(tmp), "wb") as fh:
+                fh.write(self._lock_payload())
+            os.replace(str(tmp), str(self.lock_path))
+        except Exception:
+            try:
+                os.unlink(str(tmp))
+            except Exception:
+                pass
+            return False
+        self.acquired = True
+        return True
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.acquired:
@@ -919,8 +907,19 @@ def claim_task_atomic(
                         })
 
         # 成功获得认领权：分配严格单调 Agent ID
+        try:
+            _ttl_min = int(ttl_minutes)
+        except (TypeError, ValueError):
+            _ttl_min = -1
+        if not (1 <= _ttl_min <= 7 * 24 * 60):
+            return _reg({
+                "success": False,
+                "task_id": tid,
+                "status": "INVALID_TTL",
+                "message": "❌ ttl_minutes 必须是 1..10080 的整数，收到 %r" % (ttl_minutes,),
+            })
         agent_id = allocate_id_atomic(client, agent_dir, locks_dir)
-        expire_ts = now_ts + (ttl_minutes * 60)
+        expire_ts = now_ts + (_ttl_min * 60)
 
         # 同一 client 重入是「续约」，不是新建占用：沿用原持有者编号（否则台账里
         # 同一个人变成两个 Agent），保留没被重新声明的文件清单（否则一次不带
@@ -935,7 +934,22 @@ def claim_task_atomic(
             if not file_list and isinstance(_prev.get("files"), list):
                 file_list = [x for x in _prev["files"] if isinstance(x, str)]
 
-        expire_time = datetime.fromtimestamp(expire_ts)
+        if not _valid_ts(expire_ts):
+            return _reg({
+                "success": False,
+                "task_id": tid,
+                "status": "INVALID_TTL",
+                "message": "❌ 计算出的到期时间超出可表示范围：%r" % (expire_ts,),
+            })
+        try:
+            expire_time = datetime.fromtimestamp(expire_ts)
+        except (OverflowError, OSError, ValueError) as _te:
+            return _reg({
+                "success": False,
+                "task_id": tid,
+                "status": "INVALID_TTL",
+                "message": "❌ 到期时间无法转换：%r (%s)" % (expire_ts, _te),
+            })
 
         # 租约标识：接管后旧持有者手里的 lease 就再也匹配不上，release/done 会拒绝它。
         # 只有「未过期的有效续约」才沿用旧租约；过期重领等于一次新认领，必须换新 ID——
@@ -1336,10 +1350,24 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
             if now_ts >= float(_cur_exp):
                 print("[!] 任务 [%s] 的租约已过期，不能续期；请重新认领" % tid)
                 return False
+            try:
+                _ext = int(extend_minutes)
+            except (TypeError, ValueError):
+                _ext = -1
+            if not (1 <= _ext <= 7 * 24 * 60):
+                print("[!] extend_minutes 必须是 1..10080 的整数，收到 %r" % (extend_minutes,))
+                return False
             old_exp = _cur_exp
             base_ts = max(now_ts, old_exp)
-            new_ts = base_ts + (extend_minutes * 60)
-            new_exp_str = (datetime.now() + timedelta(minutes=int((new_ts - now_ts)/60))).strftime("%Y-%m-%d %H:%M:%S")
+            new_ts = base_ts + (_ext * 60)
+            if not _valid_ts(new_ts):
+                print("[!] 续期后的到期时间超出可表示范围，拒绝写盘：%r" % (new_ts,))
+                return False
+            try:
+                new_exp_str = (datetime.now() + timedelta(minutes=int((new_ts - now_ts) / 60))).strftime("%Y-%m-%d %H:%M:%S")
+            except (OverflowError, OSError, ValueError) as _te:
+                print("[!] 续期时间无法转换，拒绝写盘：%s" % _te)
+                return False
 
             curr["expires_at_ts"] = new_ts
             curr["expires_at"] = new_exp_str
