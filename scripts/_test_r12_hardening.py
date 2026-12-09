@@ -504,6 +504,62 @@ def main():
         ck("非对象锁看板不报空闲", False, repr(_e))
 
 
+    # 12) 外发路径：提交说明进第三方推送前必须脱敏（PR #5）
+    #     只在「通知文本」这一层脱敏不够——真正外发的是 git_push_notify 的
+    #     task_name / summary，它原来把 commit_msg 原样交给了 Server酱。
+    import importlib
+    gpn = importlib.import_module("git_push_notify")
+    _seen = {}
+    _orig_run, _orig_notify = gpn.run_cmd, gpn.notify_task_complete
+    _orig_redact = gpn._redact_for_notify
+
+    def _fake_run(cmd):
+        j = " ".join(cmd)
+        if j.startswith("git status"):
+            return 0, "M x.py", ""
+        if j.startswith("git rev-parse"):
+            return 0, "abc1234", ""
+        if j.startswith("git branch"):
+            return 0, "main", ""
+        if j.startswith("git diff"):
+            return 0, " 1 file changed, 2 insertions(+), 1 deletion(-)", ""
+        return 0, "", ""
+
+    try:
+        gpn.run_cmd = _fake_run
+        gpn.notify_task_complete = lambda **kw: _seen.update(kw)
+
+        _leak = 'fix: {"token":"A%22 TAIL"}'
+        gpn.git_commit_push_and_notify(_leak, sendkey="SCTOKEN")
+        ck("外发正文已脱敏", "TAIL" not in _seen.get("summary", ""), _seen.get("summary"))
+        ck("外发标题已脱敏", "TAIL" not in _seen.get("task_name", ""), _seen.get("task_name"))
+        ck("外发保留改动概要", "改动：" in _seen.get("summary", ""), _seen.get("summary"))
+
+        _seen.clear()
+        _plain = "feat: 完成核心功能重构与模块优化"
+        gpn.git_commit_push_and_notify(_plain, sendkey="SCTOKEN")
+        ck("正常提交说明原样外发",
+           _plain in _seen.get("summary", "") and _plain in _seen.get("task_name", ""),
+           _seen.get("summary"))
+
+        _seen.clear()
+        gpn._redact_for_notify = None
+        gpn.git_commit_push_and_notify(_leak, sendkey="SCTOKEN")
+        ck("脱敏不可用时不外发明文", "TAIL" not in _seen.get("summary", ""), _seen.get("summary"))
+        ck("脱敏不可用时标题也不外发", "TAIL" not in _seen.get("task_name", ""), _seen.get("task_name"))
+        gpn._redact_for_notify = _orig_redact  # 复原：后面的多行用例要跑在正常脱敏下
+
+        _seen.clear()
+        gpn.git_commit_push_and_notify("feat: 首行标题\n\n详细说明第二段", sendkey="SCTOKEN")
+        ck("多行说明标题只取首行",
+           "首行标题" in _seen.get("task_name", "") and "详细说明" not in _seen.get("task_name", ""),
+           _seen.get("task_name"))
+        ck("多行说明正文保留详情", "详细说明" in _seen.get("summary", ""), _seen.get("summary"))
+    finally:
+        gpn.run_cmd = _orig_run
+        gpn.notify_task_complete = _orig_notify
+        gpn._redact_for_notify = _orig_redact
+
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
 

@@ -31,6 +31,19 @@ except ImportError:
     sys.path.insert(0, os.path.dirname(__file__))
     from notify_push import notify_task_complete, resolve_sendkey
 
+try:  # 外发脱敏：提交说明会进第三方推送服务，必须先走与通知同一条脱敏链路
+    from sync_evolution import redact_for_notify as _redact_for_notify
+except Exception:  # noqa: BLE001 — 拿不到脱敏就不外发正文，见 _outbound()
+    _redact_for_notify = None
+
+
+def _outbound(text: str, limit: int = 800) -> str:
+    """外发前的唯一收口：脱敏拿不到就不带正文（宁缺不漏）。"""
+    if _redact_for_notify is None:
+        print("[WARN] 脱敏模块不可用，通知正文已隐去，避免明文外发。")
+        return "[提交说明未脱敏，已隐去]"
+    return _redact_for_notify(text, limit)
+
 
 def run_cmd(cmd: list) -> tuple[int, str, str]:
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -98,6 +111,8 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
     summary = _safe_commit.strip()
     if stat_line:
         summary += "\n" + stat_line
+    _title_line = (commit_msg.strip().splitlines() or [""])[0]
+    safe_title = _outbound(_title_line, 120)
     # 交付物不再自动塞「100% 通过」这类**未经当次验证**的话术
     deliverables = [f"已推送至 {branch_str} ({hash_str})"]
 
