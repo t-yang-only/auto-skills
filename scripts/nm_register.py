@@ -1484,12 +1484,16 @@ def cmd_whoami(root: Path):
     now_ts = time.time()
 
     active_locks = []
-    _unconfirmed = 0
+    # 宽容读取会吞掉 JSON 解析错误与字段异常：再用严格读取清点「无法确认」，
+    # 否则 whoami 会把「有坏锁」说成「所有文件均可安全认领」。
+    try:
+        _, _probs = read_task_claims_strict(locks_dir)
+    except Exception:
+        _probs = ["锁目录无法严格读取"]
+    _unconfirmed = len(_probs)
     for tid, c in claims.items():
         _exp = c.get("expires_at_ts")
-        if not _valid_ts(_exp):
-            _unconfirmed += 1
-        elif now_ts < float(_exp):
+        if _valid_ts(_exp) and now_ts < float(_exp):
             active_locks.append(c)
 
     print("\n" + "=" * 70)
@@ -1550,7 +1554,13 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
             # 邻锁字段坏了不能让整张看板 500：标记出来，其余行照常渲染。
             is_active = False
             status = "⚠️ 锁字段异常"
-        files_str = "、".join(c.get("files") or []) or "全局/未限定"
+        _files = c.get("files")
+        if _files is None:
+            files_str = "全局/未限定"
+        elif isinstance(_files, list) and all(isinstance(x, str) for x in _files):
+            files_str = "、".join(_files) or "全局/未限定"
+        else:
+            files_str = "⚠️ 文件字段异常"
         cells = [
             tid,
             c.get("task_name", ""),

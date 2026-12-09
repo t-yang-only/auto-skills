@@ -37,6 +37,7 @@ import json
 import time
 import uuid
 import argparse
+import urllib.parse
 import io
 import contextlib
 import subprocess
@@ -129,6 +130,9 @@ def _mask_unclosed_quotes(text: str) -> str:
                 closed = True
                 break
             i += 1
+        if closed and "\n" in text[m.end():i]:
+            # 闭合引号在后续行：值跨行，逐行规则只遮首行 → 按未闭合处理。
+            closed = False
         if not closed:
             return text[:m.start()] + m.group(1) + "***"
     return text
@@ -137,6 +141,17 @@ def _mask_unclosed_quotes(text: str) -> str:
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
+    # 阶段 1：先解开百分号编码并探测未闭合引号——`token: %22first\nX` 若先跑逐行
+    # 规则，`%22` 会被当成普通字符抹掉，第二行的值就再也看不见了（codex PR#2）。
+    for _ in range(3):
+        s = _mask_unclosed_quotes(s)
+        try:
+            _pre = urllib.parse.unquote(s)
+        except Exception:
+            break
+        if _pre == s:
+            break
+        s = _pre
     s = _mask_unclosed_quotes(s)
 
     # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
