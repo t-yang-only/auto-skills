@@ -131,8 +131,17 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def escape_cell(value: str) -> str:
-    return (value or "").replace("|", "\\|").replace("\n", " ").strip()
+def escape_cell(value) -> str:
+    """任何字段都能安全进 markdown 表格：非字符串（list/dict/bool）先 str 化。
+
+    看板曾因 `task_name` 是 list 直接 `AttributeError: 'list' object has no
+    attribute 'replace'` 整次刷新中止（codex 第 9 轮 HIGH）。
+    """
+    try:
+        text = "" if value is None else str(value)
+    except Exception:
+        text = ""
+    return text.replace("|", "\\|").replace("\n", " ").strip()
 
 
 def _pid_alive(pid: int):
@@ -452,7 +461,19 @@ class FileMutex:
             _unlink_quiet(tmp_old)
             return False
         except Exception:
-            # 放不回去时把旧锁留在 tmp_old 上，内容不丢，交人工可见。
+            # 链接失败会把锁路径留成空的：先把刚移走的旧锁放回去（不覆盖；
+            # 放不回也只留在 tmp_old 上，内容不丢），再放弃本次回收。
+            try:
+                # 用 os.replace 而不是 os.link：链接本身可能就是失败原因；
+                # 先确认锁路径是空的，绝不覆盖第三方刚写入的锁。
+                if not os.path.lexists(str(self.lock_path)):
+                    os.replace(str(tmp_old), str(self.lock_path))
+                else:
+                    _unlink_quiet(tmp_old)
+            except Exception:
+                pass
+            else:
+                _unlink_quiet(tmp_old)
             _unlink_quiet(tmp_new)
             return False
         _unlink_quiet(tmp_new)
@@ -1545,12 +1566,16 @@ def cmd_whoami(root: Path):
             print(f"    文件: {lk.get('files', [])}")
             print(f"    租约剩余: 约 {rem} 分钟 (截止: {lk.get('expires_at')})")
         if _unconfirmed:
-            print("- 锁状态       : ⚠️ 另有 %d 个锁的时间戳无法确认" % _unconfirmed)
+            print("- 锁状态       : ⚠️ 另有 %d 个锁无法确认（占用状态未知）" % _unconfirmed)
     elif _unconfirmed:
-        print("- 锁状态       : ⚠️ 有 %d 个锁的时间戳无法确认，"
+        print("- 锁状态       : ⚠️ 有 %d 个锁无法确认，"
               "不能声称「所有文件均可安全认领」" % _unconfirmed)
     else:
         print("- 锁状态       : ⚪ 暂无正在独占执行的任务，所有文件均可安全认领！")
+    if _probs:
+        print("[无法确认的锁]:")
+        for _p in _probs:
+            print("    · %s" % _p)
     print("=" * 70 + "\n")
 
 
@@ -1612,6 +1637,12 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     content = f"# 任务认领与互斥看板\n\n> 实时反映各 Agent 正在独占执行的任务。同一任务在同一时刻只允许一个 Agent 认领。\n\n{BOARD_HEADER}\n{BOARD_SEP}\n"
     if rows:
         content += "\n".join(rows) + "\n"
+        if _board_problems:
+            content += ("| - | ⚠️ 另有 %d 个任务锁无法确认（占用状态未知） | - | - | - | ⚠️ 占用未知 | - |\n"
+                        % len(_board_problems))
+            content += "\n> ⚠️ 以下锁无法确认，请人工检查：\n"
+            for _p in _board_problems:
+                content += "> - %s\n" % escape_cell(_p)
     elif _board_problems:
         # 有锁但一条都读不成对象：绝不能报「所有任务锁已释放」。
         content += ("| - | ⚠️ 有 %d 个任务锁无法确认（占用状态未知） | - | - | - | ⚠️ 占用未知 | - |\n"

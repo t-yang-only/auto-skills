@@ -58,7 +58,7 @@ _SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 _SENSITIVE_KEYS = (r"(?:password|passwd|secret|token|authorization|api[_-]?key|"
                    r"access_token|private_token|client_secret)")
 _SENSITIVE_KEY_RE = re.compile(
-    r'(?i)(?<![A-Za-z0-9_])(\\*[\"\']?' + _SENSITIVE_KEYS + r'\\*[\"\']?\s*[:=]\s*)')
+    r'(?i)(?<![A-Za-z0-9_])(\\*[\"\']?' + _SENSITIVE_KEYS + r'\\*[\"\']?[ \t]*[:=][ \t]*)')
 
 # 令牌形态规则：与编码无关，解码后照样命中。
 _TOKEN_RULES = (
@@ -102,13 +102,30 @@ def _url_token_end(text: str, start: int) -> int:
     return i
 
 
-def _hide_url_authority(text: str) -> str:
-    """含 `@` 的 URL 整条吞成 `scheme://***`。
+def _looks_like_kv_line(line: str) -> bool:
+    """这一行像不像「正常的一行键值/说明」，用于终止未闭合引号的续行吞噬。"""
+    s = line.strip()
+    if not s:
+        return True
+    return bool(re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*[:=]", s))
 
-    在完全解码后的文本上做。判定用**整条 URL 记号**而不是 authority 段：解码会把
-    `%2F` 还原成 `/`，于是 `user:secret/USERINFO@host` 的 `@` 落在「路径」里，
-    按段切就会把 USERINFO 当路径留下来（codex 第 8 轮实测）。整条含 `@` 一律隐去，
-    既不泄漏也不依赖「@ 一定在 authority 里」这个已经不成立的假设。
+
+def _starts_new_key(line: str) -> bool:
+    """这一行是不是以「另一个赋值」开头——是则不能拿它的引号当上一行的闭引号。
+
+    只认敏感键不够：`token: "first\nNEXT="ok"` 里 NEXT 不是敏感键，但它的引号同样
+    不能当前一行的闭引号（codex 第 9 轮 HIGH 实测）。
+    """
+    s = line.strip()
+    return bool(_SENSITIVE_KEY_RE.match(s) or re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*=", s))
+
+
+def _hide_url_authority(text: str) -> str:
+    """含 `@` 的 URL 整段吞成 `scheme://***`（含解码出来的换行续行）。
+
+    判定用**整行**：解码会把 `%0A` 还原成换行、把 `%2F` 还原成 `/`，于是凭据可能被
+    切到下一行或落到「路径」里。整行含 `@` 就吞到行尾；若下一行也含 `@` 且不像
+    `key=value`，一并吞掉（那是同一个 URL 被解码换行切开的续行）。
     """
     out = []
     i = 0
@@ -118,37 +135,48 @@ def _hide_url_authority(text: str) -> str:
             out.append(text[i:])
             break
         out.append(text[i:m.end()])
-        end = _url_token_end(text, m.end())
-        # 解码会把 `%20` 还原成空格，而空格正好是 URL 记号的截止符——所以判定要看
-        # **整行**剩余部分：只要含 `@`，就把这一行的 URL 尾巴整段吞掉。
-        # 这样 `u:p%40LEAK%20TAIL%2540host/p` 不会只遮前半截（codex 第 8 轮实测）。
         line_end = text.find("\n", m.end())
         if line_end < 0:
             line_end = len(text)
-        if "@" in text[m.end():line_end]:
+        seg = text[m.end():line_end]
+        if "@" in seg:
+            j = line_end
+            while j < len(text):
+                nxt_end = text.find("\n", j + 1)
+                if nxt_end < 0:
+                    nxt_end = len(text)
+                nxt = text[j + 1:nxt_end]
+                if "@" in nxt and not _looks_like_kv_line(nxt):
+                    j = nxt_end
+                    continue
+                break
             out.append("***")
-            i = line_end
+            i = j
             continue
-        out.append(text[m.end():end])
-        i = end
+        # 本行没有 `@`，但下一行有且不像赋值行：那是 `%0A` 把 URL 切成两行
+        # （`https://u:p` + `MARK@host/p`），两行都要吞掉（codex 第 9 轮 HIGH）。
+        nxt_end = text.find("\n", line_end + 1)
+        if nxt_end < 0:
+            nxt_end = len(text)
+        nxt = text[line_end + 1:nxt_end] if line_end < len(text) else ""
+        if nxt and "@" in nxt and not _looks_like_kv_line(nxt):
+            out.append("***")
+            i = nxt_end
+            continue
+        out.append(seg)
+        i = line_end
     return "".join(out)
 
 
-def _looks_like_kv_line(line: str) -> bool:
-    """这一行像不像「正常的一行键值/说明」，用于终止未闭合引号的续行吞噬。"""
-    s = line.strip()
-    if not s:
-        return True
-    return bool(re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*[:=]", s))
+def _redact_kv(text: str, encoded_newline: bool = False) -> str:
+    """敏感键的值：闭合引号吃到闭引号、未闭合吃到行尾（含续行）、裸值吃到行尾。
 
-
-def _redact_kv(text: str) -> str:
-    """敏感键的值：闭合引号吃到闭引号、未闭合吃到行尾（含裸续行）、裸值吃到行尾。
-
-    引号允许被反斜杠转义（`{\\"password\\": ...}` 这类 JSON-in-log）。
-    未闭合时不止吃到行尾：紧随其后的「不像键值行」的裸行也一起遮（真实泄漏常常
-    续到下一行），一旦遇到 `key=value` 形状或空行就停——这样既堵住
-    `token: "first\\nSECRET123`，又保留了 `token: %2522DEMO\\nNORMAL=ok` 的 NORMAL。
+    三条来自 codex 第 9 轮的硬约束：
+      * 键名后的空白不许跨行（`token:\nKEEP=ok` 不能把 KEEP 当值吞掉）；
+      * 跨行闭引号只允许出现在「不是新键开头」的行上
+        （`token: "first\nNEXT="ok"` 里 NEXT 的引号不算闭引号）；
+      * 反斜杠转义的闭引号（`{\"token\":\"x\"}`）必须认；
+      * 若原文含编码换行（%0A），未闭合值额外吞掉一行 kv——那一行本来就是值的一段。
     """
     out = []
     pos = 0
@@ -161,6 +189,9 @@ def _redact_kv(text: str) -> str:
         while i < len(text) and text[i] in " \t\\":
             i += 1
         quote = text[i] if i < len(text) and text[i] in ('"', "'") else ""
+        # 转义形态（`\"token\":\"x\"`）的闭引号也是转义的；普通形态里 `\"`
+        # 是值内部的转义引号，不能当闭引号（`token: "a\"b DEMO"` 必须吃完整值）。
+        escaped_open = quote and "\\" in text[m.end():i]
         line_end = text.find("\n", i)
         if line_end < 0:
             line_end = len(text)
@@ -169,29 +200,45 @@ def _redact_kv(text: str) -> str:
             closed = -1
             while j < len(text):
                 ch = text[j]
+                if ch == "\\" and text[j + 1:j + 2] == quote:
+                    if escaped_open:
+                        closed = j + 1    # 转义形态：转义闭引号才是闭合
+                        break
+                    j += 2                # 普通形态：这是值内部的转义引号
+                    continue
                 if ch == "\\":
                     j += 2
                     continue
                 if ch == quote:
                     closed = j
                     break
-                # 跨行的引号值允许，但遇到空行就认定为未闭合，避免吞掉整篇文档
-                if ch == "\n" and text[j + 1:j + 2] in ("\n", "\r"):
-                    break
+                if ch == "\n":
+                    # 换行后若紧跟「另一个键」，说明本值未闭合，交回未闭合分支
+                    nxt_end = text.find("\n", j + 1)
+                    if nxt_end < 0:
+                        nxt_end = len(text)
+                    if _starts_new_key(text[j + 1:nxt_end]):
+                        break
                 j += 1
             if closed >= 0:
                 out.append("***")
                 pos = closed + 1
             else:
                 end = line_end
-                # 续行：一直吞到「像键值行」或空行为止
+                extra = 1 if encoded_newline else 0
+                while end < len(text) and extra > 0:
+                    nxt_end = text.find("\n", end + 1)
+                    if nxt_end < 0:
+                        nxt_end = len(text)
+                    end = nxt_end
+                    extra -= 1
                 while end < len(text):
-                    nxt = text.find("\n", end + 1)
-                    if nxt < 0:
-                        nxt = len(text)
-                    if _looks_like_kv_line(text[end + 1:nxt]):
+                    nxt_end = text.find("\n", end + 1)
+                    if nxt_end < 0:
+                        nxt_end = len(text)
+                    if _looks_like_kv_line(text[end + 1:nxt_end]):
                         break
-                    end = nxt
+                    end = nxt_end
                 out.append("***")
                 pos = end
         else:
@@ -201,11 +248,11 @@ def _redact_kv(text: str) -> str:
     return "".join(out)
 
 
-def _redact_once(text: str) -> str:
+def _redact_once(text: str, encoded_newline: bool = False) -> str:
     text = _hide_url_authority(text)
     for _rx, _rep in _TOKEN_RULES:
         text = _rx.sub(_rep, text)
-    text = _redact_kv(text)
+    text = _redact_kv(text, encoded_newline)
     return text
 
 
@@ -221,7 +268,8 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
         _left = False
     if _left:
         return "[诊断疑似含多重编码凭据，已整条隐去]"
-    out = _redact_once(decoded)
+    _enc_nl = bool(re.search(r"%(?:25)*0[aA]", s))
+    out = _redact_once(decoded, _enc_nl)
     if "%" in out and re.search(
             r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", out):
         return "[诊断疑似含多重编码凭据，已整条隐去]"
@@ -766,6 +814,10 @@ def remote_display(url: Optional[str]) -> str:
             return "（远端地址已隐藏：URL 含编码字符）"
         # 带 userinfo 时只保留主机名——把整条隐去会让「同步失败到哪台机器」丢失，
         # 而主机名本身不含凭据（codex 第 8 轮要求的只是「别把令牌当 hostname」）。
+        # `@` 不在 netloc（被解码进 path/query）时，`hostname` 会取到凭据片段本身
+        # （`https://user/PRIV@host` → hostname=user），这类形状整条隐去（codex 第 9 轮）。
+        if "@" in dec and "@" not in (_sp.netloc or ""):
+            return "（远端地址已隐藏：凭据位置无法安全解析）"
         if _sp.hostname:
             return "%s://%s" % (_sp.scheme or "https", _sp.hostname)
     # scp 形态（git@host:owner/repo.git）无法解析出主机时也不能原样回吐：
