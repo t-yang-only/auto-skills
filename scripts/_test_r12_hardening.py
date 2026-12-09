@@ -262,6 +262,18 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 25 轮：转义键名 + 键后真实换行 + 冒号（合法 JSON）
+    import base64 as _b64v
+    _hv = _b64v.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")
+    _cases = [
+        '{"pass\\u0077ord"\n: "SECRET_X"}',
+        '{"pass\\u0077ord"\n: "%s.%s.%s"}' % (_hv, "e30", "c2ln"),
+    ]
+    for _s in _cases:
+        ck("转义键名 + 换行冒号也隐去 %s" % _s[:16],
+           se.redact_for_notify(_s, 300) == se._AMBIG_PLACEHOLDER,
+           repr(se.redact_for_notify(_s, 300)))
+
     # codex 第 24 轮：JSON \uXXXX 转义藏住分隔符
     import base64 as _b64u
     _hu = _b64u.urlsafe_b64encode(b'{"alg":"HS256"}').decode().rstrip("=")

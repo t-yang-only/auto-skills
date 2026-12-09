@@ -426,22 +426,19 @@ def _looks_like_jwt(text: str) -> bool:
     return False
 
 
-def _has_secret_shape(text: str) -> bool:
-    """这段文本里有没有「可能承载凭据」的结构。
-
-    只做**有没有**的判断，不猜边界——猜边界正是上一轮反复泄漏/反复误吞的根源。
-    """
-    # 键名与 `:`/`=` 之间可能跨行（`{"access_token"\n: "x"}` 是合法 JSON），
-    # 所以同时用「压掉所有空白」的副本再判一次（codex 第 15 轮）。
-    _flat = re.sub(r"\s+", "", text)
-    if _SENSITIVE_KEY_RE.search(text) or _SENSITIVE_KEY_RE.search(_flat):
+def _shape_hit(text: str) -> bool:
+    r"""单次扫描：这段（已归一化的）文本里有没有凭据结构。"""
+    if _SENSITIVE_KEY_RE.search(text):
         return True
-    # 换行可能把键名从中间拼开（`pass\nword=demo`）：压空后是 `failedpassword=`，
-    # 左边界断言会挡住它。判据只看「键名紧挨分隔符」，不再要求左边界
-    # （`monkey=1` 也会被算进来，fail-closed 下宁可多隐一条，codex 第 16 轮）。
+    _flat = re.sub(r"\s+", "", text)
+    if _SENSITIVE_KEY_RE.search(_flat):
+        return True
+    # 换行/引号可能把键名与分隔符拆开（`"pass\nword"\n: "x"`）：压空后是
+    # `"password":`，左边界与引号都会挡住常规判据，所以这里只认「键名 + 可选引号
+    # + 分隔符」（codex 第 16/25 轮）。
     _KEYNAMES = (r"(?:password|passwd|secret|token|authorization|api[_\-]?key|"
                  r"access_token|private_token|client_secret|key)")
-    if re.search(r"(?i)" + _KEYNAMES + r"\s*[:=]", _flat):
+    if re.search(r"(?i)" + _KEYNAMES + r"[\"']?\s*[:=]", _flat):
         return True
     for _rx, _rep in _TOKEN_RULES:
         if _rx.search(text):
@@ -454,23 +451,29 @@ def _has_secret_shape(text: str) -> bool:
         return True
     if re.search(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])", text):
         return True
-    # JWT：三段点分的 base64url，且**把头段解出来看是不是 JSON**。
-    # 不能锚 `eyJ` 前缀——头部 JSON 里只要有空白（`{ "alg": ...`）编码就不是 `eyJ`
-    # 开头，整条 JWT 会被放过去（codex 第 20 轮）；载荷段也可能很短（`{}` -> `e30`）。
     if _looks_like_jwt(text):
         return True
-    # JSON 转义（`\u002e` 是 `.`、`\u0040` 是 `@`）会把分隔符藏成六个字符，
-    # 点分扫描与 `@` 判定都看不见（codex 第 24 轮）。先反解再判一遍。
-    if "\\u" in text:
-        _uni = re.sub(r"\\u([0-9a-fA-F]{4})",
-                      lambda m: chr(int(m.group(1), 16)), text)
-        if _uni != text and ("@" in _uni or _looks_like_jwt(_uni)
-                             or _SENSITIVE_KEY_RE.search(_uni)):
-            return True
     # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
     # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
     if "@" in text:
         return True
+    return False
+
+
+def _has_secret_shape(text: str) -> bool:
+    r"""原文与「反解 JSON \uXXXX 转义后」的文本各跑一遍完整判据。
+
+    只对反解文本查一部分规则是不够的：`{"password"\n: "x"}`（键的闭引号与冒号
+    之间有真实换行）本身就是合法 JSON，而转义又会让原文里的键名不完整
+    （codex 第 25 轮）。两边都走同一套判据才不会各漏一半。
+    """
+    if _shape_hit(text):
+        return True
+    if "\\u" in text:
+        _uni = re.sub(r"\\u([0-9a-fA-F]{4})",
+                      lambda m: chr(int(m.group(1), 16)), text)
+        if _uni != text and _shape_hit(_uni):
+            return True
     return False
 
 
