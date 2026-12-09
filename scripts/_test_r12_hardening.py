@@ -194,7 +194,10 @@ def main():
             ('Authorization: "first\rSEC_CR"', "SEC_CR"),
             ('token: %25252522first\nSEC_4X', "SEC_4X"),
             ('https://user:secret%2FUSERINFO@example.invalid/p', "USERINFO"),
-            ('https://user:secret%2FMARK@host token: "x\nSEC_COMBO', "MARK")):
+            ('https://user:secret%2FMARK@host token: "x\nSEC_COMBO', "MARK"),
+            ('https://u:p?x=1&key=prefix%26QUERY_TAIL token: %22x\nSEC_Q', "QUERY_TAIL"),
+            ('https://user:sec%2FMARK%40host token: "x\nSEC_U', "MARK"),
+            ('token: \\"first\nSEC_ESC', "SEC_ESC")):
         ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
 
     # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删

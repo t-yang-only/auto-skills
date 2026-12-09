@@ -54,7 +54,7 @@ _REDACT_RULES = (
     # URL userinfo：`user:pass@` / `user@` / `:pass@` 一律抹成 ***。只认「有冒号的
     # 用户名」时，`https://<token>@host`（无冒号）与空用户名两种形态会整条漏出。
     # 贪婪匹配到最后一个 `@`：`user:sec@ret@host` 这类两段式 userinfo 也要整段抹掉。
-    (re.compile(r"(://)[^/\s]*@"), r"\1***@"),
+    (re.compile(r"(://)[^/\s]*?(?:@|%40)"), r"\1***@"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
     (re.compile(r"(?i)(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{8,}"), "github_pat_***"),
     # 整段替换：头四位若含 `_`/`-`，分组写法会整串漏出（grok 第 9 轮）。
@@ -110,28 +110,49 @@ _SENSITIVE_KEY_RE = re.compile(
 
 
 def _mask_unclosed_quotes(text: str) -> str:
-    """敏感键后开了引号但全文找不到未转义闭合 → 从键处截断到末尾。
+    """敏感键后开了引号但找不到未转义闭合 → 从键处截断到末尾。
 
-    必须遍历所有敏感字段（codex PR#2 复核：只看第一个会漏），并按转义语义
-    跳过 `\"`（按原始引号计数会把转义引号当成闭合）。
+    在**原始编码**文本上判定：先解码再判定会让 `%2F`→`/`、`%26`→`&` 提前改变
+    值边界，反而把后半截留成明文（codex PR#2 多轮实测）。因此这里把
+    `%22`/`%27` 以及 `%2522...` 这类多重编码都当作引号线索。
     """
     for m in list(_SENSITIVE_KEY_RE.finditer(text)):
-        q = text[m.end():m.end() + 1]
-        if q not in ('"', "'"):
+        rest = text[m.end():]
+        skip = len(rest) - len(rest.lstrip("\\"))
+        off = m.end() + skip
+        tok, width = None, 0
+        if text[off:off + 1] in ('"', "'"):
+            tok, width = text[off], 1
+        elif text[off:off + 1] == "%":
+            head = text[off:off + 24]
+            probe = head
+            for _ in range(5):
+                if probe[:1] in ('"', "'"):
+                    tok, width = probe[:1], None
+                    break
+                try:
+                    _d = urllib.parse.unquote(probe)
+                except Exception:
+                    break
+                if _d == probe:
+                    break
+                probe = _d
+        if tok is None:
             continue
-        i = m.end() + 1
+        if width is None:
+            # 多重编码：无法可靠换算原文长度，保守地截到末尾。
+            return text[:m.start()] + m.group(1) + "***"
+        i = off + width
         closed = False
         while i < len(text):
-            ch = text[i]
-            if ch == "\\":
+            if text[i] == "\\":
                 i += 2
                 continue
-            if ch == q:
+            if text[i] == tok:
                 closed = True
                 break
             i += 1
-        if closed and ("\n" in text[m.end():i] or "\r" in text[m.end():i]):
-            # 闭合引号在后续行：值跨行，逐行规则只遮首行 → 按未闭合处理。
+        if closed and ("\n" in text[off:i] or "\r" in text[off:i]):
             closed = False
         if not closed:
             return text[:m.start()] + m.group(1) + "***"
@@ -141,33 +162,9 @@ def _mask_unclosed_quotes(text: str) -> str:
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
-    # 阶段 1：在「副本」上解码并探测未闭合引号（最多 5 轮，覆盖四重编码）。
-    # 命中才把副本作为工作文本——否则保持原文先跑规则，避免 `%2F` 解码成 `/`
-    # 让 userinfo 规则只遮半截（codex PR#2 回归）。探测本身不破坏线索：
-    # 规则会把开引号一起抹掉，所以必须在规则之前做。
-    _probe, _hit = s, False
-    _ui_rx, _ui_rep = _REDACT_RULES[0]
-    for _ in range(5):
-        # 探测副本若最终被采用，前面的 URL 也必须已遮好：`%2F` 解码成 `/`
-        # 后 userinfo 规则会停在那里（codex PR#2 组合用例）。
-        _probe = _ui_rx.sub(_ui_rep, _probe)
-        _m = _mask_unclosed_quotes(_probe)
-        if _m != _probe:
-            _hit, _probe = True, _m
-            break
-        try:
-            _pre = urllib.parse.unquote(_probe)
-        except Exception:
-            break
-        if _pre == _probe:
-            break
-        _probe = _pre
-    if _hit:
-        s = _probe
-    else:
-        # 未命中：先按「未解码」形态遮一遍（userinfo 的 %2F 必须在这里处理）。
-        for _rx, _rep in _REDACT_RULES:
-            s = _rx.sub(_rep, s)
+    # 阶段 1：在原始（未解码）文本上探测未闭合引号并截断。
+    # 不在解码后的副本上做：那会让 %2F/%26 提前变成 / 与 &，把值边界切错。
+    s = _mask_unclosed_quotes(s)
 
     # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
     # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。
