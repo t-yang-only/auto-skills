@@ -1136,7 +1136,11 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
                             lines[i] = l.replace("进行中", f"已释放({escape_cell(reason)[:10]})")
                 write_file(reg_file, "\n".join(lines) + "\n")
 
-                refresh_board_markdown(agent_dir, locks_dir)
+                try:
+                    refresh_board_markdown(agent_dir, locks_dir)
+                except Exception as _be:
+                    # 锁已经删掉了：看板刷新失败只影响展示，不能把释放改判成失败。
+                    print("[!] 看板刷新失败（锁已释放）：%s" % _be, file=sys.stderr)
                 return _reg_release(True)
             except Exception as e:
                 print(f"[ERROR] 释放任务锁失败: {e}")
@@ -1410,7 +1414,10 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
             curr["expires_at"] = new_exp_str
             lock_file.write_text(json.dumps(curr, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            refresh_board_markdown(agent_dir, locks_dir)
+            try:
+                refresh_board_markdown(agent_dir, locks_dir)
+            except Exception as _be:
+                print("[!] 看板刷新失败（续期已写入）：%s" % _be, file=sys.stderr)
             print(f"[OK] 任务 [{tid}] 租约已成功续期 {extend_minutes} 分钟！新截止时间: {new_exp_str}")
             return True
         except Exception as e:
@@ -1477,9 +1484,12 @@ def cmd_whoami(root: Path):
     now_ts = time.time()
 
     active_locks = []
+    _unconfirmed = 0
     for tid, c in claims.items():
         _exp = c.get("expires_at_ts")
-        if _valid_ts(_exp) and now_ts < float(_exp):
+        if not _valid_ts(_exp):
+            _unconfirmed += 1
+        elif now_ts < float(_exp):
             active_locks.append(c)
 
     print("\n" + "=" * 70)
@@ -1496,6 +1506,11 @@ def cmd_whoami(root: Path):
             print(f"    描述: {lk.get('task_name')}")
             print(f"    文件: {lk.get('files', [])}")
             print(f"    租约剩余: 约 {rem} 分钟 (截止: {lk.get('expires_at')})")
+        if _unconfirmed:
+            print("- 锁状态       : ⚠️ 另有 %d 个锁的时间戳无法确认" % _unconfirmed)
+    elif _unconfirmed:
+        print("- 锁状态       : ⚠️ 有 %d 个锁的时间戳无法确认，"
+              "不能声称「所有文件均可安全认领」" % _unconfirmed)
     else:
         print("- 锁状态       : ⚪ 暂无正在独占执行的任务，所有文件均可安全认领！")
     print("=" * 70 + "\n")
@@ -1535,7 +1550,7 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
             # 邻锁字段坏了不能让整张看板 500：标记出来，其余行照常渲染。
             is_active = False
             status = "⚠️ 锁字段异常"
-        files_str = "、".join(c.get("files", [])) or "全局/未限定"
+        files_str = "、".join(c.get("files") or []) or "全局/未限定"
         cells = [
             tid,
             c.get("task_name", ""),

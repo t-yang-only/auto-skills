@@ -186,7 +186,9 @@ def main():
             ('{"Authorization": "Basic dXNlcjpwYXNz"}', "dXNlcjpwYXNz"),
             ("{'Authorization': 'Basic dXNlcjpwYXNz'}", "dXNlcjpwYXNz"),
             ('{"Authorization": "Bearer abc123"}', "abc123"),
-            ('token: "first\nSECRET123', "SECRET123")):
+            ('token: "first\nSECRET123', "SECRET123"),
+            ('a:1 token: "unclosed\nSECRET999', "SECRET999"),
+            ('%74%6f%6b%65%6e%3a%20%22x%0aSECRET5', "SECRET5")):
         ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
 
     # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
@@ -209,6 +211,14 @@ def main():
     except Exception as _e:  # noqa: BLE001
         ck("gc 超大时间戳不崩", False, repr(_e))
     ck("gc 未误删新锁", _bad.exists())
+    _null = locks / "task_nullfiles.json"
+    _null.write_text(json.dumps({"task_id": "NULLF", "expires_at_ts": time.time() + 600,
+                                 "files": None}), encoding="utf-8")
+    try:
+        nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
+        ck("files:null 不打断看板", True)
+    except Exception as _e:  # noqa: BLE001
+        ck("files:null 不打断看板", False, repr(_e))
 
 
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
