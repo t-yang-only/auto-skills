@@ -403,6 +403,41 @@ class FileMutex:
             return self._reclaim_replace(raw, holder.get("token") if holder else None)
         return False
 
+    @staticmethod
+    def _restore_exclusive(src_path, dst_path) -> bool:
+        """把 src_path 的内容放回 dst_path，且**绝不覆盖**已存在的 dst。
+
+        先用 `os.link`（原子、目标存在即失败）；不支持硬链接（权限/文件系统）时退到
+        `O_CREAT|O_EXCL` 再写字节——同样是「存在即失败」，不会盖掉第三方刚写入的锁。
+        """
+        try:
+            os.link(str(src_path), str(dst_path))
+            return True
+        except FileExistsError:
+            return False
+        except Exception:
+            pass
+        try:
+            data = Path(src_path).read_bytes()
+        except Exception:
+            return False
+        try:
+            fd = os.open(str(dst_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        except Exception:
+            return False
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            return True
+        except Exception:
+            try:
+                os.unlink(str(dst_path))
+            except Exception:
+                pass
+            return False
+
     def _reclaim_replace(self, observed_raw: bytes, expected_token) -> bool:
         """守卫已持有：把刚检查过的那把锁换成本进程的锁，**绝不覆盖新锁**。
 
@@ -447,10 +482,8 @@ class FileMutex:
         except Exception:
             same = False
         if not same:
-            try:
-                os.link(str(tmp_old), str(self.lock_path))
-            except Exception:
-                pass
+            # tmp_old 里已是第三方的新锁：独占放回去（不覆盖任何东西）。
+            self._restore_exclusive(tmp_old, self.lock_path)
             _unlink_quiet(tmp_new)
             return False
         try:
@@ -463,16 +496,9 @@ class FileMutex:
         except Exception:
             # 链接失败会把锁路径留成空的：先把刚移走的旧锁放回去（不覆盖；
             # 放不回也只留在 tmp_old 上，内容不丢），再放弃本次回收。
-            try:
-                # 用 os.replace 而不是 os.link：链接本身可能就是失败原因；
-                # 先确认锁路径是空的，绝不覆盖第三方刚写入的锁。
-                if not os.path.lexists(str(self.lock_path)):
-                    os.replace(str(tmp_old), str(self.lock_path))
-                else:
-                    _unlink_quiet(tmp_old)
-            except Exception:
-                pass
-            else:
+            # 链接本身可能就是失败原因：改用「独占创建」把旧锁放回去，
+            # 目标已存在（第三方抢入）就放弃，绝不覆盖。
+            if self._restore_exclusive(tmp_old, self.lock_path):
                 _unlink_quiet(tmp_old)
             _unlink_quiet(tmp_new)
             return False
