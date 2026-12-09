@@ -459,6 +459,14 @@ def _has_secret_shape(text: str) -> bool:
     # 开头，整条 JWT 会被放过去（codex 第 20 轮）；载荷段也可能很短（`{}` -> `e30`）。
     if _looks_like_jwt(text):
         return True
+    # JSON 转义（`\u002e` 是 `.`、`\u0040` 是 `@`）会把分隔符藏成六个字符，
+    # 点分扫描与 `@` 判定都看不见（codex 第 24 轮）。先反解再判一遍。
+    if "\\u" in text:
+        _uni = re.sub(r"\\u([0-9a-fA-F]{4})",
+                      lambda m: chr(int(m.group(1), 16)), text)
+        if _uni != text and ("@" in _uni or _looks_like_jwt(_uni)
+                             or _SENSITIVE_KEY_RE.search(_uni)):
+            return True
     # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
     # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
     if "@" in text:
