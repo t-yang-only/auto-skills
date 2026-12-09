@@ -130,7 +130,7 @@ def _mask_unclosed_quotes(text: str) -> str:
                 closed = True
                 break
             i += 1
-        if closed and "\n" in text[m.end():i]:
+        if closed and ("\n" in text[m.end():i] or "\r" in text[m.end():i]):
             # 闭合引号在后续行：值跨行，逐行规则只遮首行 → 按未闭合处理。
             closed = False
         if not closed:
@@ -141,18 +141,29 @@ def _mask_unclosed_quotes(text: str) -> str:
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
-    # 阶段 1：先解开百分号编码并探测未闭合引号——`token: %22first\nX` 若先跑逐行
-    # 规则，`%22` 会被当成普通字符抹掉，第二行的值就再也看不见了（codex PR#2）。
-    for _ in range(3):
-        s = _mask_unclosed_quotes(s)
+    # 阶段 1：在「副本」上解码并探测未闭合引号（最多 5 轮，覆盖四重编码）。
+    # 命中才把副本作为工作文本——否则保持原文先跑规则，避免 `%2F` 解码成 `/`
+    # 让 userinfo 规则只遮半截（codex PR#2 回归）。探测本身不破坏线索：
+    # 规则会把开引号一起抹掉，所以必须在规则之前做。
+    _probe, _hit = s, False
+    for _ in range(5):
+        _m = _mask_unclosed_quotes(_probe)
+        if _m != _probe:
+            _hit, _probe = True, _m
+            break
         try:
-            _pre = urllib.parse.unquote(s)
+            _pre = urllib.parse.unquote(_probe)
         except Exception:
             break
-        if _pre == s:
+        if _pre == _probe:
             break
-        s = _pre
-    s = _mask_unclosed_quotes(s)
+        _probe = _pre
+    if _hit:
+        s = _probe
+    else:
+        # 未命中：先按「未解码」形态遮一遍（userinfo 的 %2F 必须在这里处理）。
+        for _rx, _rep in _REDACT_RULES:
+            s = _rx.sub(_rep, s)
 
     # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
     # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。

@@ -1487,11 +1487,13 @@ def cmd_whoami(root: Path):
     # 宽容读取会吞掉 JSON 解析错误与字段异常：再用严格读取清点「无法确认」，
     # 否则 whoami 会把「有坏锁」说成「所有文件均可安全认领」。
     try:
-        _, _probs = read_task_claims_strict(locks_dir)
+        _strict_claims, _probs = read_task_claims_strict(locks_dir)
     except Exception:
-        _probs = ["锁目录无法严格读取"]
+        _strict_claims, _probs = None, ["锁目录无法严格读取"]
     _unconfirmed = len(_probs)
-    for tid, c in claims.items():
+    # 展示用严格读取的结果：宽容读取会按 task_id 覆盖同名的活跃锁，也会漏掉
+    # 两次扫描之间新写入的锁；严格读取按锁文件区分，两者都能看见。
+    for tid, c in (_strict_claims if _strict_claims is not None else claims).items():
         _exp = c.get("expires_at_ts")
         if _valid_ts(_exp) and now_ts < float(_exp):
             active_locks.append(c)

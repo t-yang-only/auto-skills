@@ -190,7 +190,10 @@ def main():
             ('a:1 token: "unclosed\nSECRET999', "SECRET999"),
             ('%74%6f%6b%65%6e%3a%20%22x%0aSECRET5', "SECRET5"),
             ('token: %22first\nSEC_ENC', "SEC_ENC"),
-            ('Authorization: "first\nSEC_AUTH"', "SEC_AUTH")):
+            ('Authorization: "first\nSEC_AUTH"', "SEC_AUTH"),
+            ('Authorization: "first\rSEC_CR"', "SEC_CR"),
+            ('token: %25252522first\nSEC_4X', "SEC_4X"),
+            ('https://user:secret%2FUSERINFO@example.invalid/p', "USERINFO")):
         ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
 
     # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
