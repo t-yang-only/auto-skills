@@ -89,6 +89,10 @@ _REDACT_RULES = (
     (re.compile(r"(?i)(\\*[\"']?(?:password|passwd|secret|token|api[_-]?key|"
                 r"access_token|private_token|client_secret)\\*[\"']?\s*[:=]\s*)[^\r\n]*"),
      r"\1***"),
+    # Authorization 键（可带引号/反斜杠转义）：Basic/Bearer/短令牌一律整行遮蔽。
+    # 旧规则要求 `Authorization: Bearer <>=8 字符>`，JSON 形态与短令牌都会漏。
+    (re.compile(r'(?i)(\\*["\']?authorization\\*["\']?\s*[:=]\s*)[^\r\n]*'),
+     r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
@@ -102,6 +106,21 @@ _REDACT_RULES = (
 def redact_for_notify(text: Any, limit: int = 800) -> str:
     """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
     s = str(text if text is not None else "")
+
+    # 未闭合引号：敏感键后开了引号、但本行没有闭合 → 从键处截断到文本末尾。
+    # 单行规则只遮到 \n，第二行会原样留下（agy 第 12 轮 MED）。
+    try:
+        _u = re.search(
+            r'(?i)(\\*["\']?(?:password|passwd|secret|token|authorization|api[_-]?key|'
+            r'access_token|private_token|client_secret)\\*["\']?\s*[:=]\s*)(["\'])', s)
+        if _u:
+            _q = _u.group(2)
+            _end = s.find("\n", _u.end())
+            _seg = s[_u.end(): _end if _end != -1 else len(s)]
+            if _seg.count(_q) % 2 == 0:
+                s = s[: _u.start()] + _u.group(1) + "***"
+    except Exception:
+        pass
     # 反复「脱敏 → 百分号解码」：`access%5Ftoken=...`、多重编码的 Bearer 在解码前
     # 匹配不到规则，解码后密钥仍是明文。三轮足以覆盖常见多重编码。
     import urllib.parse as _up
@@ -290,10 +309,10 @@ def set_private_remote_url(url: str) -> bool:
         code, _, err = run_git_cmd(["remote", "add", "origin", url], EVOLUTION_DIR)
 
     if code == 0:
-        print(f"[OK] 成功设置个人私有远端 Git 仓库: {url}")
+        print(f"[OK] 成功设置个人私有远端 Git 仓库: {remote_display(url)}")
         return True
     else:
-        print(f"[ERROR] 设置私有远端失败: {err}")
+        print(f"[ERROR] 设置私有远端失败: {redact_for_notify(err, 300)}")
         return False
 
 
@@ -952,7 +971,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # 标题与正文都来自纯函数 build_sync_notification：两个分支都脱敏（远端
             # URL 可能内嵌凭据、git 错误可能回显令牌），失败分支不说「已同步」。
             title, desp = build_sync_notification(
-                message=redact_for_notify(message, 200), commit_sha=commit_sha, remote_url=remote_url,
+                message=message, commit_sha=commit_sha, remote_url=remote_url,
                 sync_ok=_sync_ok, push_err=push_err or "", push_out=push_out or "")
             _rep = broadcast_message(title=title, desp=desp, tags="私有同步|进化")
             # 渠道级失败只记在返回值里、且明细打在 stdout —— 而 --auto 模式下 stdout
@@ -1342,7 +1361,7 @@ def print_status():
     print("=" * 70)
     print(f"- 本地私有目录 : {EVOLUTION_DIR}")
     print(f"- 当前分支版本 : main ({head or '初始'})")
-    print(f"- 私有远端仓库 : {remote or '<未配置私有远端 (仅本地跟踪)>'}")
+    print(f"- 私有远端仓库 : {remote_display(remote) or '<未配置私有远端 (仅本地跟踪)>'}")
     print(f"- 自定义技能数 : {len(custom_skills)} 个 ({', '.join(custom_skills) or '暂无'})")
     print(f"- 待暂存/改动  : {len(st.splitlines()) if st.strip() else 0} 处改动")
     print("=" * 70)

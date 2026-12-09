@@ -182,6 +182,34 @@ def main():
     _multi = "{" + _bs + '"password' + _bs + '":' + _bs + '"first DEMOONLY' + _bs + '"' + "}"
     ck("整段遮蔽 三反斜杠转义",
        "DEMOONLY" not in se.redact_for_notify(_multi, 300))
+    for _s, _mark in (
+            ('{"Authorization": "Basic dXNlcjpwYXNz"}', "dXNlcjpwYXNz"),
+            ("{'Authorization': 'Basic dXNlcjpwYXNz'}", "dXNlcjpwYXNz"),
+            ('{"Authorization": "Bearer abc123"}', "abc123"),
+            ('token: "first\nSECRET123', "SECRET123")):
+        ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
+
+    # 10) 邻锁坏字段（字符串/超大/布尔）不得让 board/whoami/check/gc 崩或误删
+    _bad = locks / "task_badneighbor.json"
+    _bad.write_text(json.dumps({"task_id": "BADN", "expires_at_ts": "oops",
+                                "files": []}), encoding="utf-8")
+    for _fn, _label in ((lambda: nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks), "board"),
+                        (lambda: nm.cmd_whoami(root), "whoami"),
+                        (lambda: nm.check_file_conflicts_atomic(root, "x.py"), "check")):
+        try:
+            _fn()
+            ck("邻锁坏字段不崩 %s" % _label, True)
+        except Exception as _e:  # noqa: BLE001
+            ck("邻锁坏字段不崩 %s" % _label, False, repr(_e))
+    _bad.write_text(json.dumps({"task_id": "BADN", "expires_at_ts": 10 ** 500,
+                                "files": []}), encoding="utf-8")
+    try:
+        nm.clean_stale_locks(root)
+        ck("gc 超大时间戳不崩", True)
+    except Exception as _e:  # noqa: BLE001
+        ck("gc 超大时间戳不崩", False, repr(_e))
+    ck("gc 未误删新锁", _bad.exists())
+
 
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
