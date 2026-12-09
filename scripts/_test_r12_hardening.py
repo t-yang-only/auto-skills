@@ -262,6 +262,12 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 19 轮：短载荷 JWT（payload = {} -> e30）
+    for _s in ("eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
+               "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.X"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("短载荷 JWT 整条隐去 %s" % _s[:12], _o == se._AMBIG_PLACEHOLDER, repr(_o))
+
     # codex 第 18 轮：密钥材料形态（PEM / AWS / JWT）
     _pem = ("-----BEGIN PRIVATE KEY-----\n"
             "MC4CAQAwBQYDK2VwBCIEIBc2VjcmV0S2V5TWF0ZXJpYWxEZW1vT25seQ==\n"
