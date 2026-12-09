@@ -750,22 +750,39 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         # 这条边界比多一个无限补轮更划算。
         _flush_receipts_commit(commit_sha)
 
-    # 消息通知
+    # 消息通知：只有「真的推上去了」或「本来就没配远端」才说「已同步」。
+    # 原来无条件写「同步完成」，push 失败时照发——使用者看到「已同步」就不会再去
+    # 检查云端，而那条记录根本不存在（与 rc 口径自相矛盾）。
+    _sync_ok = bool(push_success or not remote_url)
     if notify and has_changes:
         try:
             from notify_push import broadcast_message
-            title = f"【私有进化同步】auto-skills 个人私有知识与技能已同步"
-            desp = (
-                f"## 🧬 个人私有进化仓库同步完成\n\n"
-                f"- **提交说明**：{message}\n"
-                f"- **Commit**：`{commit_sha}`\n"
-                f"- **私有远端**：`{remote_url or '仅本地私有仓库 (未配远端)'}`\n"
-                f"- **时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                f"*由 auto-skills 私有进化中枢自动化推送*"
-            )
+            if _sync_ok:
+                title = "【私有进化同步】auto-skills 个人私有知识与技能已同步"
+                desp = (
+                    f"## 🧬 个人私有进化仓库同步完成\n\n"
+                    f"- **提交说明**：{message}\n"
+                    f"- **Commit**：`{commit_sha}`\n"
+                    f"- **私有远端**：`{remote_url or '仅本地私有仓库 (未配远端)'}`\n"
+                    f"- **时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                    f"*由 auto-skills 私有进化中枢自动化推送*"
+                )
+            else:
+                title = "【私有进化同步失败】内容未推送"
+                desp = (
+                    f"## ⚠️ 私有进化仓库同步失败\n\n"
+                    f"- **提交说明**：{message}\n"
+                    f"- **Commit**：`{commit_sha}`\n"
+                    f"- **私有远端**：`{remote_url}`\n"
+                    f"- **推送错误**：{(push_err or push_out or '未知')[:300]}\n"
+                    f"- **时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+                    f"*内容仅在本机，请修复远端认证后重跑*"
+                )
             broadcast_message(title=title, desp=desp, tags="私有同步|进化")
-        except Exception:
-            pass
+        except Exception as _ne:
+            # 通知失败不得影响同步结论，但不能静默：否则「没收到通知」会被当成「没同步」。
+            print("[!] 同步通知发送失败（同步结论不受影响）：%s: %s"
+                  % (type(_ne).__name__, _ne), file=sys.stderr, flush=True)
 
     # 有配远端但 push 失败时必须返回 False：旧实现无条件 return True，
     # 于是 `sync_evolution.py -m ...` 在推送失败时仍以 rc=0 退出，
