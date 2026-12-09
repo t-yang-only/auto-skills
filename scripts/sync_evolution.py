@@ -124,12 +124,114 @@ def _starts_new_key(line: str) -> bool:
     return bool(_SENSITIVE_KEY_RE.match(s) or re.match(r"^[A-Za-z_][\w.\-]{0,39}\s*[:=]", s))
 
 
-def _hide_url_authority(text: str) -> str:
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 只认**句末**标点：`，`/`、` 这类顿号在 URL 路径里可被随意塞入，# 当作散文证据等于给「路径里带中文的 @」开口子（codex 第 16 轮 20 条）。
+_CJK_PUNCT_RE = re.compile(r"[\u3002\uff01\uff1f\u2026]")
+# 一个「@ 记号」：两侧都是 URL/邮箱里会出现的 ASCII 字符。中文字与中文标点一律不并入，
+# 这样「有问题联系 ops@c.com，处理」里的邮箱不会被中文拖进同一个记号。
+_AT_TOKEN_RE = re.compile(r"[A-Za-z0-9._%+\-/:=?&@#~]+@[A-Za-z0-9._%+\-/:=?&@#~]+")
+# 邮箱形状：local@domain.tld。userinfo/路径里才有的字符（`/` `:` `=` `?`）都不算。
+_EMAIL_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$")
+
+
+def _is_email_token(tok: str) -> bool:
+    return bool(_EMAIL_TOKEN_RE.match(tok.rstrip(".,;:!?")))
+
+
+def _credential_at_in(line: str, strict: bool = False) -> bool:
+    """这一行里有没有「非邮箱形状」的 `@` 记号（= 凭据，而不是散文里的邮箱）。
+
+    `strict` 时按旧口径：只要有 `@` 记号就算凭据。用于「原文里有编码空白/换行」的
+    场合——那时的空格是解码造出来的，凭据里的空格与散文里的空格已经不可区分
+    （`https://密%20X@a.co` 解码成 `https://密 X@a.co`，与 `https://a/b 与 ops@x.com`
+    同形），只能退回整段吞。
+    """
+    if strict:
+        # 旧口径：只要有 `@` 就算凭据续行（`密@主机` 这类非 ASCII 记号也算）
+        return "@" in line
+    return any(not _is_email_token(t) for t in _AT_TOKEN_RE.findall(line))
+
+
+def _email_in_prose(seg: str, prefix: str = "") -> bool:
+    """本行那个 `@` 是否只是散文里的邮箱（于是这个 URL 没有 userinfo）。
+
+    六道闸缺一不可，方向都是「宁可少发正文，不可漏凭据」：
+      * scheme 之前要有汉字 —— 散文里的 URL 长在句子里；凭据行前面什么都没有。
+        这一条让「把中文塞进 URL 路径」的构造结构上就过不去（codex 第 16 轮）；
+      * 本行只能有**一个** `@` 记号 —— 出现第二个说明其中一个是 `admin/P@ssw0rd`
+        这类口令记号，此时仍整段吞（R1）；
+      * 这个记号必须是**邮箱形状** —— `admin/P@ssw0rd`、`ALPHA@internal/repo` 都不算；
+      * 空白之前的第一段要像 URL body（含 `.` 或 `/`）—— `https://密 X@a.co` 的
+        第一段是凭据本身，不是 URL；
+      * 空白之前不含冒号 —— `u:p with space@host` 的冒号是口令段，
+        `用户 admin:secret。联系 ops@c.com` 的冒号是散文里的口令；
+      * 空白之后要有**句末**标点（`。！？…`）—— 证明这是句子里的散文。顿号与汉字
+        都好伪造（`a.co/密 汉字X@a.co`），句号要真出现在凭据中间就罕见得多。
+
+    已知边界：邮箱出现在句子中间、前面只有顿号时（`见 https://a/b 这份说明，联系
+    ops@x.com 处理。`），本函数判不出，仍整段吞 —— 方向是过度遮蔽，不是泄漏。
+    """
+    if not _CJK_RE.search(prefix):
+        return False
+    toks = _AT_TOKEN_RE.findall(seg)
+    if len(toks) != 1 or not _is_email_token(toks[0]):
+        return False
+    head = seg.split("@", 1)[0]
+    parts = head.split(None, 1)
+    if len(parts) < 2:
+        return False
+    first, rest = parts[0], parts[1]
+    if not ("." in first or "/" in first):
+        # `https://密 X@a.co`：空白之前只有一段凭据，不是「URL + 散文」
+        return False
+    if ":" in head:
+        return False
+    # 空白之后必须出现**句末**标点：那才证明这是句子里的散文，而不是塞进
+    # URL 路径的「中文 + 邮箱」。汉字与顿号都好伪造（`a.co/密 汉字X@a.co`），
+    # 句号要真出现在凭据中间就罕见得多。
+    return bool(_CJK_PUNCT_RE.search(rest))
+
+
+def _credential_line_end(text: str, start: int, strict: bool = False) -> int:
+    """从 `start`（本行行尾）往后找**凭据形状**的续行，返回要吞到的位置；-1 表示没有。
+
+    解码会把 `%0A` 还原成换行，凭据可能被切成多段（`u:ALPHA%0ABETA@host`，codex
+    第 11 轮），所以要看续行。但只看「非邮箱形状的 @」：散文下一行的邮箱
+    （`有问题联系 ops@c.com`）不是同一个 URL 被切开，吞了就把中文通知切成半句（R3）。
+    最多看 6 行，遇到新 scheme 或形似 kv 的行就停；含 `@` 的行优先按凭据处理——
+    `SECRET%0Ax=1@example.com/repo` 形似 kv，但它的 `@` 证明这一段就是那个 URL。
+    """
+    scan, hops, hit = start, 0, -1
+    while scan < len(text) and hops < 6:
+        nxt_end = text.find("\n", scan + 1)
+        if nxt_end < 0:
+            nxt_end = len(text)
+        nxt = text[scan + 1:nxt_end] if scan + 1 <= len(text) else ""
+        if not nxt:
+            break
+        if _credential_at_in(nxt, strict):
+            hit = nxt_end
+            hops += 1
+            scan = nxt_end
+            continue
+        if _SCHEME_RE.search(nxt) or _looks_like_kv_line(nxt):
+            break
+        hops += 1
+        scan = nxt_end
+    return hit
+
+
+def _hide_url_authority(text: str, strict: bool = False) -> str:
     """含 `@` 的 URL 整段吞成 `scheme://***`（含解码出来的换行续行）。
 
-    判定用**整行**：解码会把 `%0A` 还原成换行、把 `%2F` 还原成 `/`，于是凭据可能被
-    切到下一行或落到「路径」里。整行含 `@` 就吞到行尾；若下一行也含 `@` 且不像
-    `key=value`，一并吞掉（那是同一个 URL 被解码换行切开的续行）。
+    整行含 `@` 就吞到行尾，后面跟着的凭据形状续行一并吞掉。例外是「`@` 只是散文
+    里的邮箱」（见 `_email_in_prose`）：那时这个 URL 没有 userinfo，正文照发 ——
+    否则 `见 https://a/b 有问题联系 ops@corp.com 处理` 只剩半句。例外只作用于本行
+    正文：同行有第二个 `@` 记号、或后面跟着凭据形状的续行时，仍按凭据处理（R1/R2）。
+
+    `strict` 关掉这个例外：调用方发现「原文里有编码出来的空白/换行」时必须传 True，
+    否则解码后的空格会被误当成散文的分界（codex 第 13 轮：`https://密%20X@a.co`）。
     """
     out = []
     i = 0
@@ -143,46 +245,19 @@ def _hide_url_authority(text: str) -> str:
         if line_end < 0:
             line_end = len(text)
         seg = text[m.end():line_end]
-        if "@" in seg:
-            j = line_end
-            while j < len(text):
-                nxt_end = text.find("\n", j + 1)
-                if nxt_end < 0:
-                    nxt_end = len(text)
-                nxt = text[j + 1:nxt_end]
-                if "@" in nxt and not _looks_like_kv_line(nxt):
-                    j = nxt_end
-                    continue
-                break
-            out.append("***")
-            i = j
+        hit = _credential_line_end(text, line_end, strict)
+        if not strict and "@" in seg and _email_in_prose(seg, text[i:m.start()]):
+            # 散文里的邮箱：本行正文照发，但后面的凭据续行仍要吞（R2）。
+            out.append(seg)
+            if hit >= 0:
+                out.append("***")
+                i = hit
+            else:
+                i = line_end
             continue
-        # 本行没有 `@`，但后面某行有且不像赋值行：那是 `%0A` 把 URL 切开，
-        # 凭据可能被切成**多段**（`u:ALPHA%0ABETA%0AGAMMA@host`，codex 第 11 轮），
-        # 只看下一行会让第二段之后留在通知里。向下最多看 6 行，遇到新 scheme 或
-        # 像 kv 的行就停（避免把正常内容一起吞掉）。
-        scan = line_end
-        hit_end = -1
-        hops = 0
-        while scan < len(text) and hops < 6:
-            nxt_end = text.find("\n", scan + 1)
-            if nxt_end < 0:
-                nxt_end = len(text)
-            nxt = text[scan + 1:nxt_end] if scan + 1 <= len(text) else ""
-            if not nxt:
-                break
-            # 含 `@` 的行优先按「凭据续行」处理：`SECRET%0Ax=1@example.com/repo`
-            # 形似 kv，但它的 `@` 证明这一段就是那个 URL（agy 第 11 轮）。
-            if "@" in nxt:
-                hit_end = nxt_end
-                break
-            if _SCHEME_RE.search(nxt) or _looks_like_kv_line(nxt):
-                break
-            hops += 1
-            scan = nxt_end
-        if hit_end >= 0:
+        if "@" in seg or hit >= 0:
             out.append("***")
-            i = hit_end
+            i = hit if hit >= 0 else line_end
             continue
         out.append(seg)
         i = line_end
@@ -339,9 +414,9 @@ def _redact_query_continuation(text: str, enc_nl: int = 0) -> str:
     return "".join(out)
 
 
-def _redact_once(text: str, enc_nl: int = 0) -> str:
+def _redact_once(text: str, enc_nl: int = 0, strict_authority: bool = False) -> str:
     text = _redact_query_continuation(text, enc_nl)
-    text = _hide_url_authority(text)
+    text = _hide_url_authority(text, strict_authority)
     for _rx, _rep in _TOKEN_RULES:
         text = _rx.sub(_rep, text)
     text = _redact_kv(text, enc_nl)
@@ -364,7 +439,11 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     # 判据取「解码后比原文多出来的换行数」，而不是正则找 `%0A`——十六进制数字本身
     # 被编码成 `%25%30%41` 时，字面正则一条都命中不到（agy 第 11 轮）。
     _enc_nl = max(0, decoded.count("\n") - s.count("\n"))
-    out = _redact_once(decoded, _enc_nl)
+    # 解码还会造出空白：`%20` / `%09` 变成空格与制表符。此时凭据里的空格与散文里的
+    # 空格在解码后的文本上不可区分，权威段必须退回「有 @ 就整段吞」（codex 第 13 轮）。
+    _enc_ws = (sum(1 for _c in decoded if _c.isspace())
+               > sum(1 for _c in s if _c.isspace()) or _enc_nl > 0)
+    out = _redact_once(decoded, _enc_nl, _enc_ws)
     if "%" in out and re.search(
             r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", out):
         return "[诊断疑似含多重编码凭据，已整条隐去]"

@@ -298,6 +298,72 @@ def main():
                "https://user:SECRET%0Aline1%0Aline2@example.com/repo"):
         _o = se.redact_for_notify(_s, 400)
         ck("kv 形续行仍吞 @ %s" % _s[8:20], "SECRET" not in _o, repr(_o))
+    # URL 后面跟邮箱：中文散文里的 @ 不是这个 URL 的 userinfo。旧行为把
+    # ` 这份文档。有问题联系 ops@example.com 处理。` 整段吞掉，通知只剩半句，
+    # 而这条 URL 本身并没有凭据 —— 判据就是「正文必须还在」。
+    for _s, _keep in (
+            ("请参考 https://example.com/doc 这份文档。有问题联系 ops@example.com 处理。",
+             "处理。"),
+            ("同事 ops@example.com 说过了，请参考 https://example.com/doc 这份文档。",
+             "这份文档。")):
+        _o = se.redact_for_notify(_s, 400)
+        ck("散文里的邮箱不吞正文 %s" % _s[:10], _keep in _o, repr(_o))
+    _plain = "请参考 https://example.com/doc 这份文档。有问题联系 ops@example.com 处理。"
+    ck("换成散文判定的 URL 原样外发", se.redact_for_notify(_plain, 400) == _plain,
+       repr(se.redact_for_notify(_plain, 400)))
+    _two = "见 https://a.example/b 这份文档。\n有问题联系 ops@c.com"
+    ck("两行中文第二行只有邮箱时原样保留", se.redact_for_notify(_two, 400) == _two,
+       repr(se.redact_for_notify(_two, 400)))
+    # 保守一侧：判不出「@ 属于邮箱」时仍旧整段吞（宁可少发正文，不可漏凭据）。
+    for _s, _mark in (
+            ("see https://example.com/doc then mail ops@example.com please", "then"),
+            ("https://u:p with space@host/p 成功", "成功"),
+            ("https://TOKEN@host/p 后面还有字", "后面"),
+            ("访问 https://user:SECRET%40host.example/p 请查收", "SECRET"),
+            ("访问 https://u:密码 123@host/doc 请查收", "密码"),
+            ("请先看 https://example.com/doc 这份说明，登录口令 admin/P@ssw0rd，联系 ops@corp.com",
+             "ssw0rd"),
+            ("见 https://a/b 用户 admin:secret 联系 ops@c.com", "secret"),
+            # 空格之后只有一个汉字/一个 ASCII 词：判不出口语散文，退回遮蔽
+            ("见 https://example.com/doc 与 ops@example.com", "与 ops@example.com"),
+            # 空白之前那段不像 URL（没有 . 也没有 /）：凭据本身带空格
+            ("https://密 X 这份文档 联系 ops@c.com", "密 X"),
+            ("https://a.co/密 X@a.co", "密 X"),
+            # 下面四条各自只受一道闸保护：把句号塞进凭据区，其余闸都放过，就看那一道
+            ("请先看 https://example.com/doc 这份说明。登录口令 admin/P@ssw0rd，联系 ops@corp.com",
+             "ssw0rd"),
+            ("见 https://a/b 用户 admin:secret。联系 ops@c.com", "secret"),
+            ("见 https://密 X。文档 联系 ops@c.com", "密 X"),
+            ("http://a.co/密 。汉X@a.co", "密 。汉"),
+            ("见 https://a.example/b 这份文档。\nALPHA-BETA@internal/repo", "internal")):
+        _o = se.redact_for_notify(_s, 400)
+        ck("保守档仍遮 %s" % _s[:12], _mark not in _o, repr(_o))
+    # 把中文/顿号/句号塞进 URL 路径再跟邮箱（codex 第 16 轮 1800 条交叉里的 20 条）：
+    # 结构上过不去——凭据行前面没有句子上下文。
+    for _proto in ("http", "HTTP", "ssh", "file", "git"):
+        for _suf in ("a.co/密 ，汉X@a.co", "a.co/密 汉字X@a.co",
+                     "a.co?q=密 ，汉X@a.co", "a.co?q=密 汉字X@a.co"):
+            _s = "%s://%s" % (_proto, _suf)
+            _o = se.redact_for_notify(_s, 400)
+            ck("凭据行前面的中文不算散文 %s" % _s[:14], "***" in _o, repr(_o))
+    # 解码会造出空白/换行：此时「凭据里的空格」与「散文里的空格」不可区分，
+    # 一律退回整段吞（codex 第 13 轮构造的形状，每条在 main 上都是 https://***）。
+    for _s, _mark in (
+            ("https://密%20X@a.co", "密"),
+            ("https://密%09X@a.co", "密"),
+            ("https://u:X%0AY@a.co", "u:X"),
+            ("https://a.co/密%20X@a.co", "密"),
+            ("https://密%20X@a.co%0A密@主机", "密@"),
+            ("https://密%20X@a.co，密@主机", "密@"),
+            ("HTTP://密%20X@a.co", "密"),
+            ("ssh://密%20X@a.co", "密"),
+            ("file://密%20X@a.co", "密"),
+            ("见 https://example.com/log 联系 dev@corp.com%0AALPHA-BETA@internal/repo", "internal"),
+            ("https://密 X@a.co", "密 X"),
+            ("https://密%E3%80%80X@a.co", "密"),
+            ("https://密%C2%A0X@a.co", "密")):
+        _o = se.redact_for_notify(_s, 400)
+        ck("编码空白/换行后退回整段吞 %s" % _s[:14], _mark not in _o, repr(_o))
     # 看板首列显示 task_id 而不是复合键（`TID1#task_TID1.json`）。
     # 断言必须读回写出的文件：refresh_board_markdown 只写文件、没有返回值——
     # 第 12 轮改成取返回值后，这条在 main 上恒为假（假红），且引用了后方才创建的
