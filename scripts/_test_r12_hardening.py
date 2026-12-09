@@ -225,10 +225,25 @@ def main():
         ck("解码换行 URL %s" % _s[8:22], "MARK" not in _o and "TAIL" not in _o and "KEEP=ok" in _o, repr(_o))
     _o = se.redact_for_notify("token: %2522first%250AFRAGMENT=DEMO_VALUE\nKEEP=ok", 300)
     ck("编码换行值续行", "FRAGMENT" not in _o and "KEEP=ok" in _o, repr(_o))
+
+    # 裸值（不带引号）同样会被编码换行切开：解码后第二行不是 kv 行，必须一起遮蔽；
+    # 但下一条真赋值（KEEP=ok）必须留下 —— 两个方向都断言，否则「吞多了」看不出。
+    for _s in ("token: A%0ASECRETTAIL", "token: A%250ASECRETTAIL"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("裸值编码换行 %s" % _s[7:22], "SECRETTAIL" not in _o, repr(_o))
+    _o = se.redact_for_notify("token: A%250ASECRETTAIL\nKEEP=ok", 300)
+    ck("裸值编码换行不吞下一条赋值",
+       "SECRETTAIL" not in _o and "KEEP=ok" in _o, repr(_o))
     _o = se.redact_for_notify('token: "first\nNEXT="ok"\nEND=ok', 300)
     ck("下一条赋值不当闭引号", "first" not in _o and 'NEXT="ok"' in _o and "END=ok" in _o, repr(_o))
     _o = se.redact_for_notify("token:\nKEEP=ok\nNEXT=ok", 300)
     ck("空值不吞下一行", "KEEP=ok" in _o and "NEXT=ok" in _o, repr(_o))
+    # 裸值（无引号）的编码换行续行：%0A 之后的尾巴不能落成活文本（codex 第 10 轮 #6）
+    for _s in ("token: DEMOBARE%0ABARETAIL\nKEEP=ok",
+               "token: DEMOBARE%250ABARETAIL\nKEEP=ok"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("裸值编码换行续行 %s" % _s[:18],
+           "BARETAIL" not in _o and "KEEP=ok" in _o, repr(_o))
     ck("remote_display 隐藏编码 @",
        "SYNTH" not in se.remote_display('https://SYNTH_REMOTE_TOKEN%40host'))
 

@@ -242,8 +242,24 @@ def _redact_kv(text: str, encoded_newline: bool = False) -> str:
                 out.append("***")
                 pos = end
         else:
+            # 裸值同样可能有编码换行：`token: A%0ASECRETTAIL` 解出来是两行。
+            end = line_end
+            extra = 1 if encoded_newline else 0
+            while end < len(text) and extra > 0:
+                nxt_end = text.find("\n", end + 1)
+                if nxt_end < 0:
+                    nxt_end = len(text)
+                end = nxt_end
+                extra -= 1
+            while end < len(text):
+                nxt_end = text.find("\n", end + 1)
+                if nxt_end < 0:
+                    nxt_end = len(text)
+                if _looks_like_kv_line(text[end + 1:nxt_end]):
+                    break
+                end = nxt_end
             out.append("***")
-            pos = line_end
+            pos = end
     out.append(text[pos:])
     return "".join(out)
 
