@@ -131,8 +131,19 @@ def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def escape_cell(value: str) -> str:
-    return (value or "").replace("|", "\\|").replace("\n", " ").strip()
+def escape_cell(value) -> str:
+    """任何字段都能安全进 markdown 表格：非字符串（list/dict/bool）先 str 化。
+
+    看板曾因 `task_name` 是 list 直接 `AttributeError: 'list' object has no
+    attribute 'replace'` 整次刷新中止（codex 第 9 轮 HIGH）。
+    """
+    try:
+        text = "" if value is None else str(value)
+    except Exception:
+        text = ""
+    # `\r` 必须一起换掉：markdown 表格按行解析，单元格里留一个回车就把整行拆断，
+    # 后面的列会掉到下一行（codex 第 11 轮）。
+    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
 
 
 def _pid_alive(pid: int):
@@ -188,6 +199,14 @@ def _pid_alive(pid: int):
         return True          # 存在但没权限发信号 → 活着
     except Exception:
         return None
+
+
+def _unlink_quiet(path) -> None:
+    """删除文件且绝不抛异常：回收路径上的清理失败不该改变主流程结论。"""
+    try:
+        os.unlink(str(path))
+    except Exception:
+        pass
 
 
 class FileMutex:
@@ -386,18 +405,51 @@ class FileMutex:
             return self._reclaim_replace(raw, holder.get("token") if holder else None)
         return False
 
+    @staticmethod
+    def _restore_exclusive(src_path, dst_path) -> bool:
+        """把 src_path 的内容放回 dst_path，且**绝不覆盖**已存在的 dst。
+
+        先用 `os.link`（原子、目标存在即失败）；不支持硬链接（权限/文件系统）时退到
+        `O_CREAT|O_EXCL` 再写字节——同样是「存在即失败」，不会盖掉第三方刚写入的锁。
+        """
+        try:
+            os.link(str(src_path), str(dst_path))
+            return True
+        except FileExistsError:
+            return False
+        except Exception:
+            pass
+        try:
+            data = Path(src_path).read_bytes()
+        except Exception:
+            return False
+        try:
+            fd = os.open(str(dst_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            return False
+        except Exception:
+            return False
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            return True
+        except Exception:
+            try:
+                os.unlink(str(dst_path))
+            except Exception:
+                pass
+            return False
+
     def _reclaim_replace(self, observed_raw: bytes, expected_token) -> bool:
-        """守卫已持有：把刚检查过的那一把**原子替换**成本进程的锁。
+        """守卫已持有：把刚检查过的那把锁换成本进程的锁，**绝不覆盖新锁**。
 
-        设计取舍（回应 codex 第 2 轮 BLOCKER）：不再「移出 → 核对 → 放回」。
-        移出会在磁盘上留下一段「锁路径为空」的窗口，一旦放回失败（不支持硬链接、
-        磁盘错误、被杀）就把别人的互斥保护弄丢，且下一个进程能凭空抢入。
-        改为 `os.replace` 原子覆盖：锁路径始终指向一把完整的锁，要么是旧的、
-        要么是我们自己的，失败时旧锁原样保留。
-
-        同一性证明：raw 是守卫内读到的唯一快照；覆盖前再读一次要求逐字节相同，
-        因此「判定 pid 已死之后锁被换掉」的情况会直接放弃，不会误删新锁。
-        无 token 时不再用 `None == None`，同样靠字节相同来证明是同一把。
+        设计（codex 第 8 轮实测后重写）：`os.replace` 在「最后比对通过」到
+        「执行替换」之间仍有一个窗口，第三方写入会被静默覆盖。改成两步：
+          1. `os.replace(lock, old)` 把刚核对过的那把移走（原子，不留半截文件）；
+          2. `os.link(tmp_new, lock)` 放上自己的锁——**路径已存在即失败**，
+             第三方在这个窗口里抢入时我们必然失败并让位，不会覆盖它。
+        移走后先核对 old 的字节是否仍是 observed_raw；不是就把对方的新锁放回去
+        （`os.link`，同样不覆盖），宁可放弃回收也不销毁别人的锁。
         """
         got = None
         try:
@@ -413,18 +465,47 @@ class FileMutex:
                 return False                  # 内容变了：不是我们判定过的那一把
         except Exception:
             return False
-        tmp = self.lock_path.with_name(
-            self.lock_path.name + ".new-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
+        tag = "%d-%d" % (os.getpid(), random.randint(0, 1 << 30))
+        tmp_new = self.lock_path.with_name(self.lock_path.name + ".new-" + tag)
+        tmp_old = self.lock_path.with_name(self.lock_path.name + ".old-" + tag)
         try:
-            with open(str(tmp), "wb") as fh:
+            with open(str(tmp_new), "wb") as fh:
                 fh.write(self._lock_payload())
-            os.replace(str(tmp), str(self.lock_path))
         except Exception:
-            try:
-                os.unlink(str(tmp))
-            except Exception:
-                pass
             return False
+        try:
+            os.replace(str(self.lock_path), str(tmp_old))
+        except Exception:
+            _unlink_quiet(tmp_new)
+            return False
+        # 移走的到底是不是我们核对过的那把？不是就放回去，不销毁别人的锁。
+        try:
+            same = Path(tmp_old).read_bytes() == observed_raw
+        except Exception:
+            same = False
+        if not same:
+            # tmp_old 里已是第三方的新锁：独占放回去（不覆盖任何东西）。
+            self._restore_exclusive(tmp_old, self.lock_path)
+            _unlink_quiet(tmp_new)
+            return False
+        try:
+            os.link(str(tmp_new), str(self.lock_path))
+        except FileExistsError:
+            # 第三方在窗口里抢到了锁：让位，绝不覆盖（也不删他的锁）。
+            _unlink_quiet(tmp_new)
+            _unlink_quiet(tmp_old)
+            return False
+        except Exception:
+            # 链接失败会把锁路径留成空的：先把刚移走的旧锁放回去（不覆盖；
+            # 放不回也只留在 tmp_old 上，内容不丢），再放弃本次回收。
+            # 链接本身可能就是失败原因：改用「独占创建」把旧锁放回去，
+            # 目标已存在（第三方抢入）就放弃，绝不覆盖。
+            if self._restore_exclusive(tmp_old, self.lock_path):
+                _unlink_quiet(tmp_old)
+            _unlink_quiet(tmp_new)
+            return False
+        _unlink_quiet(tmp_new)
+        _unlink_quiet(tmp_old)
         self.acquired = True
         return True
 
@@ -1111,6 +1192,9 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
         if lock_file.exists():
             try:
                 curr = json.loads(lock_file.read_text(encoding="utf-8"))
+                if not isinstance(curr, dict):
+                    print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝释放" % tid)
+                    return False
                 holder = curr.get("holder_id", "")
                 _lk = str(curr.get("lease_id") or "")
                 if _lk:
@@ -1133,7 +1217,11 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
                             lines[i] = l.replace("进行中", f"已释放({escape_cell(reason)[:10]})")
                 write_file(reg_file, "\n".join(lines) + "\n")
 
-                refresh_board_markdown(agent_dir, locks_dir)
+                try:
+                    refresh_board_markdown(agent_dir, locks_dir)
+                except Exception as _be:
+                    # 锁已经删掉了：看板刷新失败只影响展示，不能把释放改判成失败。
+                    print("[!] 看板刷新失败（锁已释放）：%s" % _be, file=sys.stderr)
                 return _reg_release(True)
             except Exception as e:
                 print(f"[ERROR] 释放任务锁失败: {e}")
@@ -1361,6 +1449,9 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
 
         try:
             curr = json.loads(lock_file.read_text(encoding="utf-8"))
+            if not isinstance(curr, dict):
+                print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝续期" % tid)
+                return False
             _lk = str(curr.get("lease_id") or "")
             if _lk:
                 if not lease:
@@ -1404,7 +1495,10 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
             curr["expires_at"] = new_exp_str
             lock_file.write_text(json.dumps(curr, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            refresh_board_markdown(agent_dir, locks_dir)
+            try:
+                refresh_board_markdown(agent_dir, locks_dir)
+            except Exception as _be:
+                print("[!] 看板刷新失败（续期已写入）：%s" % _be, file=sys.stderr)
             print(f"[OK] 任务 [{tid}] 租约已成功续期 {extend_minutes} 分钟！新截止时间: {new_exp_str}")
             return True
         except Exception as e:
@@ -1442,7 +1536,8 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
     conflicts = []
 
     for _key, c in claims.items():
-        if now_ts < c.get("expires_at_ts", 0):
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp) and now_ts < float(_exp):
             target_files = c.get("files", [])
             overlap = _norm_paths(file_list, root) & _norm_paths(target_files, root)
             if overlap:
@@ -1470,8 +1565,18 @@ def cmd_whoami(root: Path):
     now_ts = time.time()
 
     active_locks = []
-    for tid, c in claims.items():
-        if now_ts < c.get("expires_at_ts", 0):
+    # 宽容读取会吞掉 JSON 解析错误与字段异常：再用严格读取清点「无法确认」，
+    # 否则 whoami 会把「有坏锁」说成「所有文件均可安全认领」。
+    try:
+        _strict_claims, _probs = read_task_claims_strict(locks_dir)
+    except Exception:
+        _strict_claims, _probs = None, ["锁目录无法严格读取"]
+    _unconfirmed = len(_probs)
+    # 展示用严格读取的结果：宽容读取会按 task_id 覆盖同名的活跃锁，也会漏掉
+    # 两次扫描之间新写入的锁；严格读取按锁文件区分，两者都能看见。
+    for tid, c in (_strict_claims if _strict_claims is not None else claims).items():
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp) and now_ts < float(_exp):
             active_locks.append(c)
 
     print("\n" + "=" * 70)
@@ -1488,8 +1593,17 @@ def cmd_whoami(root: Path):
             print(f"    描述: {lk.get('task_name')}")
             print(f"    文件: {lk.get('files', [])}")
             print(f"    租约剩余: 约 {rem} 分钟 (截止: {lk.get('expires_at')})")
+        if _unconfirmed:
+            print("- 锁状态       : ⚠️ 另有 %d 个锁无法确认（占用状态未知）" % _unconfirmed)
+    elif _unconfirmed:
+        print("- 锁状态       : ⚠️ 有 %d 个锁无法确认，"
+              "不能声称「所有文件均可安全认领」" % _unconfirmed)
     else:
         print("- 锁状态       : ⚪ 暂无正在独占执行的任务，所有文件均可安全认领！")
+    if _probs:
+        print("[无法确认的锁]:")
+        for _p in _probs:
+            print("    · %s" % _p)
     print("=" * 70 + "\n")
 
 
@@ -1514,16 +1628,36 @@ def cmd_log(root: Path, limit: int = 15):
 def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     """根据 live locks 刷新 任务认领表.md"""
     board_file = agent_dir / "任务认领表.md"
-    claims = get_task_claims(locks_dir)
+    # 用严格读取：`task_*.json` 内容不是对象时，`get_task_claims` 会把它整条丢掉，
+    # 于是看板渲染出「当前无进行中任务」，而磁盘上明明有锁挡着认领
+    # （codex 第 8 轮 HIGH 实测）。这里同时拿到问题清单，下面单独提示。
+    claims, _board_problems = read_task_claims_strict(locks_dir)
     now_ts = time.time()
 
     rows = []
     for tid, c in claims.items():
-        is_active = now_ts < c.get("expires_at_ts", 0)
-        status = "🟢 执行中" if is_active else "⌛ 租约已超时"
-        files_str = "、".join(c.get("files", [])) or "全局/未限定"
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp):
+            is_active = now_ts < float(_exp)
+            status = "🟢 执行中" if is_active else "⌛ 租约已超时"
+        else:
+            # 邻锁字段坏了不能让整张看板 500：标记出来，其余行照常渲染。
+            is_active = False
+            status = "⚠️ 锁字段异常"
+        _files = c.get("files")
+        if _files is None:
+            files_str = "全局/未限定"
+        elif isinstance(_files, list) and all(isinstance(x, str) for x in _files):
+            files_str = "、".join(_files) or "全局/未限定"
+        else:
+            files_str = "⚠️ 文件字段异常"
+        # claims 的键是 `TASK#lockfile` 复合键（read_task_claims_strict 拼的），
+        # 直接写进首列会让看板显示 `TASK-001#task_TASK-001.json`（agy 第 11 轮）。
+        _display_id = c.get("task_id")
+        if not _display_id:
+            _display_id = str(tid).split("#", 1)[0] or tid
         cells = [
-            tid,
+            _display_id,
             c.get("task_name", ""),
             c.get("holder_id", ""),
             c.get("claimed_at", ""),
@@ -1536,6 +1670,19 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     content = f"# 任务认领与互斥看板\n\n> 实时反映各 Agent 正在独占执行的任务。同一任务在同一时刻只允许一个 Agent 认领。\n\n{BOARD_HEADER}\n{BOARD_SEP}\n"
     if rows:
         content += "\n".join(rows) + "\n"
+        if _board_problems:
+            content += ("| - | ⚠️ 另有 %d 个任务锁无法确认（占用状态未知） | - | - | - | ⚠️ 占用未知 | - |\n"
+                        % len(_board_problems))
+            content += "\n> ⚠️ 以下锁无法确认，请人工检查：\n"
+            for _p in _board_problems:
+                content += "> - %s\n" % escape_cell(_p)
+    elif _board_problems:
+        # 有锁但一条都读不成对象：绝不能报「所有任务锁已释放」。
+        content += ("| - | ⚠️ 有 %d 个任务锁无法确认（占用状态未知） | - | - | - | ⚠️ 占用未知 | - |\n"
+                    % len(_board_problems))
+        content += "\n> ⚠️ 以下锁无法确认，请人工检查：\n"
+        for _p in _board_problems:
+            content += "> - %s\n" % escape_cell(_p)
     else:
         content += "| - | 当前无进行中任务 (所有任务锁已释放) | - | - | - | ⚪ 空闲 | - |\n"
 
@@ -1553,9 +1700,13 @@ def clean_stale_locks(root: Path) -> int:
         for f in locks_dir.glob("task_*.json"):
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                try:
-                    expires_at = float(data.get("expires_at_ts"))
-                except (TypeError, ValueError):
+                if not isinstance(data, dict):
+                    print("[!] 清理僵尸锁跳过（内容不是对象）：%s" % f, file=sys.stderr)
+                    continue
+                _raw_exp = data.get("expires_at_ts")
+                if _valid_ts(_raw_exp):
+                    expires_at = float(_raw_exp)
+                else:
                     # 字段缺失或不可解析时，**绝不能**当成「早已过期」。
                     # 实测踩过：一个刚创建、只是缺该字段的锁被 gc 立刻删掉，
                     # 还打印「已清理过期僵尸任务锁」—— 而它根本不是僵尸。
