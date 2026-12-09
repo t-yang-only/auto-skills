@@ -1341,9 +1341,13 @@ def _fo_get(key: str, default):
 
 
 def _evolution_dir() -> Path:
-    d = SKILL_ROOT / ".evolution"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    """**只算路径，不建目录**：`--doctor` 是只读自检，读一次状态不该在磁盘上
+    留下 `.evolution/` 或隔离态的 `state/`（agy/codex 第 7 轮：缺库时报只读，
+    实际却先 mkdir，隔离父目录不可写时还会抛 PermissionError 打断自检）。
+    所有写入点（_save_health / _append_jsonl / 清理记录 / 暂存刷写）都各自
+    mkdir(parents=True, exist_ok=True)，不依赖这里的副作用。
+    """
+    return SKILL_ROOT / ".evolution"
 
 
 def _state_dir() -> Path:
@@ -1351,12 +1355,11 @@ def _state_dir() -> Path:
 
     测试隔离时改到隔离文件旁边的 state/：库隔离了但状态仍写进工作区
     .evolution/ 的话，跑一轮回归就会留下暂存行与熔断记录，隔离不彻底。
+    同样只算路径，不建目录（见 _evolution_dir 的说明）。
     """
     iso = _isolation_path()
     if iso is not None:
-        d = iso.parent / "state"
-        d.mkdir(parents=True, exist_ok=True)
-        return d
+        return iso.parent / "state"
     return _evolution_dir()
 
 
@@ -1432,22 +1435,49 @@ def _notify(title: str, body: str) -> None:
         # 只 read() 不看内容等于没送达确认：Server酱 的失败是 HTTP 200 + 业务码非 0，
         # 坏字节/网关错误页同样不会抛异常。必须严格解码、解析并把非 0 码说清楚，
         # 否则「告警推送失败」与「告警已送达」在使用者眼里没有区别。
+        #
+        # 为什么逐个校验每个出现过的确认码、而不是取第一个：`.get(k, 默认值)` 只在
+        # **键不存在**时才回退，`{"code":0,"errno":12}` 里前面的成功码会把后面的失败
+        # 码整个盖掉；`{"code":null,...}` 同理（键在、值为 null）。而 `{}` 这种一个码
+        # 都没有的响应，恰恰是「无法确认送达」——不能当成成功。
         try:
             _text = _raw.decode("utf-8")
         except UnicodeDecodeError as _de:
             raise RuntimeError("响应不是合法 UTF-8：%s" % _de)
+        if _text.startswith("\ufeff"):     # 带 BOM 的 JSON 不是「非法响应」，先去掉
+            _text = _text[1:]
         import json as _json
         try:
             _obj = _json.loads(_text)
         except ValueError:
             raise RuntimeError("响应不是 JSON（前 80 字符）：%r" % _text[:80])
-        _code = _obj.get("code", _obj.get("errno", _obj.get("err_code")))
-        if _code is not None and str(_code).strip() not in ("0", "None", ""):
-            raise RuntimeError("服务端拒绝：code=%s message=%s"
-                               % (_code, _obj.get("message") or _obj.get("errmsg") or ""))
+        if not isinstance(_obj, dict):
+            raise RuntimeError("响应不是 JSON 对象（前 80 字符）：%r" % _text[:80])
+        _codes = [(k, _obj[k]) for k in ("code", "errno", "err_code") if k in _obj]
+        if not _codes:
+            raise RuntimeError("响应缺少确认码，无法确认送达（前 80 字符）：%r" % _text[:80])
+        for _k, _v in _codes:
+            if _v is None or (isinstance(_v, str) and not _v.strip()):
+                continue                    # 空值＝该渠道没填这个码，跳过
+            if isinstance(_v, bool):
+                _ok = False                 # True/False 都不是确认码
+            elif isinstance(_v, (int, float)):
+                _ok = (_v == 0)             # 0.0 也算成功
+            elif isinstance(_v, str):
+                _ok = _v.strip() in ("0", "0.0")
+            else:
+                _ok = False
+            if not _ok:
+                raise RuntimeError("服务端拒绝：%s=%s message=%s"
+                                   % (_k, _v, _obj.get("message") or _obj.get("errmsg") or ""))
     except Exception as e:
-        print("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
-              "%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        # stderr 本身也可能写不进去（被关闭/重定向到坏管道）。诊断输出失败绝不能
+        # 反过来把主流程打断 —— 这是 best-effort 的最后一道边界。
+        try:
+            print("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
+                  "%s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 健康状态

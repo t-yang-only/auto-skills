@@ -31,6 +31,7 @@ sync_evolution.py — 用户个人私有进化仓库自动同步与 Git 推送�
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -42,6 +43,29 @@ import subprocess
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
+
+# 对外通知里的脱敏：远端 URL 可能内嵌凭据（https://user:token@host），git 的错误
+# 输出也可能回显令牌。通知会经第三方渠道（Server酱 / 企业微信）转发并留存，原样
+# 贴出去等于把凭据交给渠道（codex 第 7 轮 High）。顺序有讲究：先抹 URL 里的
+# userinfo，再抹令牌形态，否则 `https://x-access-token:<token>@github.com` 会只被
+# 抹掉一半。
+_REDACT_RULES = (
+    (re.compile(r"(://[^/@\s:]+):[^/@\s]+@"), r"\1:***@"),
+    (re.compile(r"(?i)\b(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
+    (re.compile(r"(?i)\b(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
+    (re.compile(r"(?i)\b(xox[abposr]-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(bearer\s+[A-Za-z0-9._\-]{4})[A-Za-z0-9._\-]{4,}"), r"\1***"),
+)
+
+
+def redact_for_notify(text: Any, limit: int = 800) -> str:
+    """抹掉凭据形态后返回可外发的文本；超长则截断并**明确标注**截断。"""
+    s = str(text if text is not None else "")
+    for _rx, _rep in _REDACT_RULES:
+        s = _rx.sub(_rep, s)
+    if len(s) > limit:
+        s = s[:limit] + "…（已截断，原长 %d 字符）" % len(s)
+    return s
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -523,6 +547,38 @@ def apply_memory_sync_policy() -> bool:
     return enabled
 
 
+def build_sync_notification(*, message: str, commit_sha: str, remote_url: Optional[str],
+                            sync_ok: bool, push_err: str = "",
+                            push_out: str = "") -> Tuple[str, str]:
+    """组装「同步结果」通知的标题与正文（纯函数：不读环境、不发网络）。
+
+    提成纯函数是为了让判据能直接测**真代码**：此前判据只能照抄一份分支逻辑自己算
+    「失败时标题含失败」，测的是副本而不是这里，等于没测（第 8 轮自查发现）。
+    """
+    _remote_show = redact_for_notify(remote_url, 200) if remote_url else ""
+    _stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if sync_ok:
+        return (
+            "【私有进化同步】auto-skills 个人私有知识与技能已同步",
+            (f"## 🧬 个人私有进化仓库同步完成\n\n"
+             f"- **提交说明**：{message}\n"
+             f"- **Commit**：`{commit_sha}`\n"
+             f"- **私有远端**：`{_remote_show or '仅本地私有仓库 (未配远端)'}`\n"
+             f"- **时间**：{_stamp}\n\n"
+             f"*由 auto-skills 私有进化中枢自动化推送*"),
+        )
+    return (
+        "【私有进化同步失败】内容未推送",
+        (f"## ⚠️ 私有进化仓库同步失败\n\n"
+         f"- **提交说明**：{message}\n"
+         f"- **Commit**：`{commit_sha}`\n"
+         f"- **私有远端**：`{_remote_show}`\n"
+         f"- **推送错误**：{redact_for_notify(push_err or push_out or '未知')}\n"
+         f"- **时间**：{_stamp}\n\n"
+         f"*内容仅在本机，请修复远端认证后重跑*"),
+    )
+
+
 def sync_private_evolution(message: str = "chore: sync user private evolution assets", notify: bool = True) -> bool:
     """
     暂存、提交并推送到用户的私有 Git 仓库
@@ -757,32 +813,32 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     if notify and has_changes:
         try:
             from notify_push import broadcast_message
-            if _sync_ok:
-                title = "【私有进化同步】auto-skills 个人私有知识与技能已同步"
-                desp = (
-                    f"## 🧬 个人私有进化仓库同步完成\n\n"
-                    f"- **提交说明**：{message}\n"
-                    f"- **Commit**：`{commit_sha}`\n"
-                    f"- **私有远端**：`{remote_url or '仅本地私有仓库 (未配远端)'}`\n"
-                    f"- **时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                    f"*由 auto-skills 私有进化中枢自动化推送*"
-                )
-            else:
-                title = "【私有进化同步失败】内容未推送"
-                desp = (
-                    f"## ⚠️ 私有进化仓库同步失败\n\n"
-                    f"- **提交说明**：{message}\n"
-                    f"- **Commit**：`{commit_sha}`\n"
-                    f"- **私有远端**：`{remote_url}`\n"
-                    f"- **推送错误**：{(push_err or push_out or '未知')[:300]}\n"
-                    f"- **时间**：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
-                    f"*内容仅在本机，请修复远端认证后重跑*"
-                )
-            broadcast_message(title=title, desp=desp, tags="私有同步|进化")
+            # 标题与正文都来自纯函数 build_sync_notification：两个分支都脱敏（远端
+            # URL 可能内嵌凭据、git 错误可能回显令牌），失败分支不说「已同步」。
+            title, desp = build_sync_notification(
+                message=message, commit_sha=commit_sha, remote_url=remote_url,
+                sync_ok=_sync_ok, push_err=push_err or "", push_out=push_out or "")
+            _rep = broadcast_message(title=title, desp=desp, tags="私有同步|进化")
+            # 渠道级失败只记在返回值里、且明细打在 stdout —— 而 --auto 模式下 stdout
+            # 是给调用方解析的 JSON，等于被丢弃。这里把失败数单独转到 stderr，
+            # 才不会出现「以为通知发出去了、其实一个渠道都没送到」。
+            try:
+                _failed = int((_rep or {}).get("failed_count") or 0) if isinstance(_rep, dict) else 0
+            except Exception:
+                _failed = 0
+            if _failed:
+                try:
+                    print("[!] 同步通知有 %d 个渠道发送失败（同步结论不受影响）"
+                          % _failed, file=sys.stderr, flush=True)
+                except Exception:
+                    pass
         except Exception as _ne:
             # 通知失败不得影响同步结论，但不能静默：否则「没收到通知」会被当成「没同步」。
-            print("[!] 同步通知发送失败（同步结论不受影响）：%s: %s"
-                  % (type(_ne).__name__, _ne), file=sys.stderr, flush=True)
+            try:
+                print("[!] 同步通知发送失败（同步结论不受影响）：%s: %s"
+                      % (type(_ne).__name__, _ne), file=sys.stderr, flush=True)
+            except Exception:
+                pass
 
     # 有配远端但 push 失败时必须返回 False：旧实现无条件 return True，
     # 于是 `sync_evolution.py -m ...` 在推送失败时仍以 rc=0 退出，
