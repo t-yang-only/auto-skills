@@ -76,7 +76,7 @@ auto-skills/
 │   ├── _test_untrusted_text.py # 回归：34 项（命中真实注入样本 / 不误报正常技术文本 / 变异检查）
 │   ├── _test_conn_reuse.py  # 回归：连接复用守卫（复用确发生 / 池不泄漏 / doctor 绕过池 / 变异检查）
 │   ├── _test_mutex_guards.py # 回归：FileMutex 互斥守卫（活着的持有者不被抢 / 释放不误删他人锁 / 变异检查）
-│   ├── _test_r12_hardening.py # 回归：协调锁回收/释放守卫重试·含 # 任务 ID·非法过期时间与 TTL·结构化凭据脱敏（131 项）
+│   ├── _test_r12_hardening.py # 回归：协调锁回收/释放守卫重试·含 # 任务 ID·非法过期时间与 TTL·结构化凭据脱敏（134 项）
 │   ├── _test_concurrent_claim.py # 回归：真实并发互斥（8 进程同时认领：同任务恰好 1 个成功 / 不同任务编号两两不同）
 │   ├── _test_cli_smoke.py   # 回归：nm_register 全部子命令冒烟（不抛裸栈 / 退出码可判别 / check-file 两分支）
 │   ├── _test_isolation.py   # 测试隔离闸门：把落库重定向到临时 SQLite（AUTO_SKILLS_DB_ISOLATE），跑回归不污染生产库

@@ -409,6 +409,14 @@ def _has_secret_shape(text: str) -> bool:
             return True
     if re.search(r"(?i)(bearer\s|identity\s*file|load\s+key)", text):
         return True
+    # 密钥材料本身没有「键名: 值」的形状，靠上面那些规则一条都命中不到，
+    # 但它是最高价值的凭据（codex 第 18 轮：整把 PEM 私钥原样进了通知标题与摘要）。
+    if re.search(r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----", text):
+        return True
+    if re.search(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])", text):
+        return True
+    if re.search(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.", text):
+        return True
     # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
     # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
     if "@" in text:
