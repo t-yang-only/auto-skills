@@ -65,7 +65,13 @@ _REDACT_RULES = (
      r"\1***"),
     # 结构化凭据：`{"password":"x"}`、`token: x`、`Authorization: Bearer x`。
     # 这类值没有 URL/令牌前缀，只有「键名 + 引号/冒号」这一形状可认。
-    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*["']?)([^"'\s,;}]+)"""),
+    # 带引号的整段值必须整体吃掉（含空格与转义引号），只遮第一段会让
+    # `{"password":"first DEMOONLY"}` 留下尾巴（codex 第 3 轮 HIGH）。
+    (re.compile(r'(?i)("(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)"\s*:\s*")(?:[^"\\]|\\.)*(")'),
+     r"\1***\2"),
+    (re.compile(r"(?i)('(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)'\s*:\s*')(?:[^'\\]|\\.)*(')"),
+     r"\1***\2"),
+    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*["']?)([^\r\n,;}"']+)"""),
      r"\1***"),
     (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),

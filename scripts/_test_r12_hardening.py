@@ -9,7 +9,24 @@ import os
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
+
+# 隔离旁路：这三个模块一旦被真实导入，claim/done 会写 .evolution 下的登记、
+# 技能统计与数据库失败记录（codex 第 3 轮 MED）。测试只验证锁与校验逻辑，
+# 它们全部替换成空实现——判据运行的唯一副作用是临时目录。
+for _mod_name in ("db_sync", "project_registry", "skill_usage"):
+    _stub = types.ModuleType(_mod_name)
+    sys.modules[_mod_name] = _stub
+sys.modules["db_sync"].record_task_claim_db = lambda *a, **k: None
+sys.modules["db_sync"].record_task_done_db = lambda *a, **k: None
+sys.modules["db_sync"].record_tool_trace_db = lambda *a, **k: None
+sys.modules["project_registry"].detect_project = lambda *a, **k: None
+sys.modules["project_registry"].hook_claim = lambda *a, **k: None
+sys.modules["project_registry"].hook_release = lambda *a, **k: None
+sys.modules["project_registry"].flush_push = lambda *a, **k: {}
+sys.modules["skill_usage"].maybe_auto_sync = lambda *a, **k: None
+sys.modules["skill_usage"].record_invocation = lambda *a, **k: None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nm_register as nm
