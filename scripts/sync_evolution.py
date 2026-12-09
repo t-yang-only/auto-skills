@@ -50,11 +50,20 @@ from typing import Dict, List, Any, Optional, Tuple
 # userinfo，再抹令牌形态，否则 `https://x-access-token:<token>@github.com` 会只被
 # 抹掉一半。
 _REDACT_RULES = (
-    (re.compile(r"(://[^/@\s:]+):[^/@\s]+@"), r"\1:***@"),
-    (re.compile(r"(?i)\b(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
-    (re.compile(r"(?i)\b(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
-    (re.compile(r"(?i)\b(xox[abposr]-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{4,}"), r"\1***"),
-    (re.compile(r"(?i)(bearer\s+[A-Za-z0-9._\-]{4})[A-Za-z0-9._\-]{4,}"), r"\1***"),
+    # URL userinfo：`user:pass@` / `user@` / `:pass@` 一律抹成 ***。只认「有冒号的
+    # 用户名」时，`https://<token>@host`（无冒号）与空用户名两种形态会整条漏出。
+    (re.compile(r"(://)[^/@\s]*@"), r"\1***@"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(gh[pousr]_[A-Za-z0-9]{4})[A-Za-z0-9]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(github_pat_[A-Za-z0-9]{4})[A-Za-z0-9_]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(glpat-[A-Za-z0-9]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(sk-[A-Za-z0-9_\-]{4})[A-Za-z0-9_\-]{4,}"), r"\1***"),
+    (re.compile(r"(?i)(?<![A-Za-z0-9])(xox[abposr]-[A-Za-z0-9\-]{4})[A-Za-z0-9\-]{4,}"), r"\1***"),
+    # query 里的密钥参数：参数名本身就表明「这是密钥」，值一律抹掉（不管形态）。
+    (re.compile(r"(?i)([?&](?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
+     r"\1***"),
+    (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=]{4})[A-Za-z0-9._\-+/=]{4,}"), r"\1***"),
+    # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
+    (re.compile(r"(?im)(identity file\s+)\S+"), r"\1***"),
 )
 
 
@@ -63,8 +72,14 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     s = str(text if text is not None else "")
     for _rx, _rep in _REDACT_RULES:
         s = _rx.sub(_rep, s)
-    if len(s) > limit:
-        s = s[:limit] + "…（已截断，原长 %d 字符）" % len(s)
+    try:
+        _lim = int(limit)
+    except (TypeError, ValueError):
+        _lim = 800
+    if _lim <= 0:          # 负数切片会从末尾取字符，等于把关键信息留成尾巴
+        _lim = 0
+    if len(s) > _lim:
+        s = s[:_lim] + "…（已截断，原长 %d 字符）" % len(s)
     return s
 
 try:
@@ -182,10 +197,26 @@ def ensure_private_git_repo() -> bool:
 
 
 def get_private_remote_url() -> str:
+    return _probe_private_remote()[0]
+
+
+def _probe_private_remote() -> Tuple[str, str]:
+    """读私有远端配置，并把「未配置」与「读不出来」分开。
+
+    `git config --get` 的退出码：0=有值、1=没有这个键（真的未配置）、其他=读取失败
+    （仓库损坏、权限、config 语法错误）。旧实现把三者都当「未配置」，于是远端明明
+    配着却读不出来时，会返回成功并公告「未配置私有远端，仅本地提交」——使用者
+    以为内容只在本地，而云端那份可能才是权威。
+    """
     if not (EVOLUTION_DIR / ".git").exists():
-        return ""
-    code, out, _ = run_git_cmd(["config", "--get", "remote.origin.url"], EVOLUTION_DIR)
-    return out if code == 0 else ""
+        return "", "absent"
+    code, out, err = run_git_cmd(["config", "--get", "remote.origin.url"], EVOLUTION_DIR)
+    _val = (out or "").strip()
+    if code == 0:
+        return _val, ("configured" if _val else "absent")
+    if code == 1 and not (err or "").strip():
+        return "", "absent"
+    return "", "error"
 
 
 def set_private_remote_url(url: str) -> bool:
@@ -547,6 +578,24 @@ def apply_memory_sync_policy() -> bool:
     return enabled
 
 
+def remote_display(url: Optional[str]) -> str:
+    """通知里只暴露「哪个主机」，不暴露凭据与路径。
+
+    路径与 query 里同样可能内嵌令牌（`https://host/repo?token=...`），而正则脱敏
+    只能覆盖已知形态；只给 scheme+host 是唯一不依赖「枚举所有令牌格式」的做法。
+    """
+    if not url:
+        return ""
+    try:
+        import urllib.parse
+        _sp = urllib.parse.urlsplit(str(url))
+        if _sp.hostname:
+            return "%s://%s" % (_sp.scheme or "https", _sp.hostname)
+    except Exception:
+        pass
+    return redact_for_notify(url, 120)
+
+
 def build_sync_notification(*, message: str, commit_sha: str, remote_url: Optional[str],
                             sync_ok: bool, push_err: str = "",
                             push_out: str = "") -> Tuple[str, str]:
@@ -554,14 +603,18 @@ def build_sync_notification(*, message: str, commit_sha: str, remote_url: Option
 
     提成纯函数是为了让判据能直接测**真代码**：此前判据只能照抄一份分支逻辑自己算
     「失败时标题含失败」，测的是副本而不是这里，等于没测（第 8 轮自查发现）。
+
+    外发正文只放安全字段：提交说明会脱敏（用户 `-m` 里可能带 URL 凭据），
+    远端只给主机（路径/query 的令牌无法靠正则穷举）。
     """
-    _remote_show = redact_for_notify(remote_url, 200) if remote_url else ""
+    _remote_show = remote_display(remote_url)
+    _msg = redact_for_notify(message, 200)
     _stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if sync_ok:
         return (
             "【私有进化同步】auto-skills 个人私有知识与技能已同步",
             (f"## 🧬 个人私有进化仓库同步完成\n\n"
-             f"- **提交说明**：{message}\n"
+             f"- **提交说明**：{_msg}\n"
              f"- **Commit**：`{commit_sha}`\n"
              f"- **私有远端**：`{_remote_show or '仅本地私有仓库 (未配远端)'}`\n"
              f"- **时间**：{_stamp}\n\n"
@@ -570,7 +623,7 @@ def build_sync_notification(*, message: str, commit_sha: str, remote_url: Option
     return (
         "【私有进化同步失败】内容未推送",
         (f"## ⚠️ 私有进化仓库同步失败\n\n"
-         f"- **提交说明**：{message}\n"
+         f"- **提交说明**：{_msg}\n"
          f"- **Commit**：`{commit_sha}`\n"
          f"- **私有远端**：`{_remote_show}`\n"
          f"- **推送错误**：{redact_for_notify(push_err or push_out or '未知')}\n"
@@ -675,8 +728,13 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         commit_sha = c_sha if c_code == 0 else ""
 
     # 推送远端
-    remote_url = get_private_remote_url()
+    remote_url, remote_state = _probe_private_remote()
     push_success = False
+    # 必须先初始化：真正「未配置远端」时，通知要读这两个变量。之前只在
+    # `if remote_url:` 分支里赋值，于是未配远端 + 有变更 + 开通知会直接
+    # UnboundLocalError，通知一条都发不出去（而使用者只看到同步成功）。
+    push_out = ""
+    push_err = ""
     _remote_moved = False
     # 本轮到底有没有「新东西」要上云：并发调用会派生多个 --auto 子进程，后到的那些
     # 通常什么都不用推。区分开它们，才不会每个子进程都写一遍回执（否则 9 次调用
@@ -700,7 +758,13 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         _lr, _lo, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
         if _lr == 0 and (_lo or "").strip():
             _pre_remote = _lo.split()[0]
-    if remote_url:
+    if remote_state == "error":
+        # 「读不出来」绝不能退化成「未配置」：那会返回成功并公告「仅本地提交」，
+        # 而云端可能已有更新的内容，接手方会以为本机才是全部。
+        print("[!] 无法读取私有远端配置（git config 非零且不是「键不存在」）——"
+              "本轮不推送，也不按「未配置远端」处理", file=sys.stderr, flush=True)
+        _set_sync_state("失败：无法读取私有远端配置（未推送、未确认云端状态）")
+    elif remote_url:
         print(f"[*] 正在推送到用户私有 Git 仓库 ({remote_url})...")
         code, push_out, push_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
         if code != 0 and os.environ.get("AUTO_SKILLS_SYNC_NO_REBASE", "") != "1":
@@ -726,7 +790,10 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
                     if c_code == 0 and c_sha:
                         commit_sha = c_sha
             else:
-                push_err = ("%s | pull --rebase 失败 (rc=%s)" % (push_err, _rb))[:300]
+                # 先脱敏再截断：反过来会把 `https://user:pass@host` 的 `@host` 切掉，
+                # 脱敏正则失去锚点，密码就明文进了通知。
+                push_err = redact_for_notify(
+                    "%s | pull --rebase 失败 (rc=%s)" % (push_err, _rb), 300)
         if code == 0:
             push_success = True
             # 以「远端引用真的动了」为准，而不是猜：首次推送/ahead 算错都能被这一步兜住。
@@ -809,7 +876,8 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 消息通知：只有「真的推上去了」或「本来就没配远端」才说「已同步」。
     # 原来无条件写「同步完成」，push 失败时照发——使用者看到「已同步」就不会再去
     # 检查云端，而那条记录根本不存在（与 rc 口径自相矛盾）。
-    _sync_ok = bool(push_success or not remote_url)
+    # 「读不出远端」不等于「没配远端」：那种情况下本轮什么都没推，不能报已同步。
+    _sync_ok = bool(push_success or (not remote_url and remote_state != "error"))
     if notify and has_changes:
         try:
             from notify_push import broadcast_message
@@ -823,13 +891,27 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # 是给调用方解析的 JSON，等于被丢弃。这里把失败数单独转到 stderr，
             # 才不会出现「以为通知发出去了、其实一个渠道都没送到」。
             try:
-                _failed = int((_rep or {}).get("failed_count") or 0) if isinstance(_rep, dict) else 0
+                _rep_d = _rep if isinstance(_rep, dict) else {}
+                _failed = int(_rep_d.get("failed_count") or 0)
+                _active = int(_rep_d.get("total_active_channels") or 0)
+                _skipped = bool(_rep_d.get("skipped"))
             except Exception:
                 _failed = 0
+                _active = 0
+                _skipped = False
             if _failed:
                 try:
                     print("[!] 同步通知有 %d 个渠道发送失败（同步结论不受影响）"
                           % _failed, file=sys.stderr, flush=True)
+                except Exception:
+                    pass
+            elif _active == 0 and not _skipped:
+                # 「通知开着、配置里却没有任何已启用且能匹配上的渠道」→ 0 成功 0 失败，
+                # 看起来像检查通过，实际一条都没发。
+                try:
+                    print("[!] 同步通知没有任何可用渠道（一条都没发出；"
+                          "请检查 notifications.channels 与各渠道 enabled）",
+                          file=sys.stderr, flush=True)
                 except Exception:
                     pass
         except Exception as _ne:
@@ -845,9 +927,11 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
     # 自动化把「没推上去」当成「推好了」（agy 第 55 轮 High #8）。
     if push_success:
         _set_sync_state("已推送")
+    elif remote_state == "error":
+        _set_sync_state("失败：无法读取私有远端配置（未推送、未确认云端状态）")
     elif not remote_url:
         _set_sync_state("完成：未配置私有远端，仅本地提交")
-    return bool(push_success or not remote_url)
+    return bool(push_success or (not remote_url and remote_state != "error"))
 
 
 # 推送回执落在这些前缀下：journal（repo.push 记录）与 registry（推送回执事件/索引）。

@@ -712,7 +712,12 @@ def claim_task_atomic(
             })
         # 目标锁本身也要判：循环里跳过它是为了「不和自己冲突」，但一把属于别人、
         # 尚未过期的活租约若被放过，下面就会直接覆盖掉别人的占用。
-        _cur_target = all_claims.get("%s#task_%s.json" % (tid, tid))
+        _want_lock = ("task_%s.json" % tid).lower()
+        _cur_target = None
+        for _lk, _lc in all_claims.items():
+            if str(_lk).split("#")[-1].lower() == _want_lock:
+                _cur_target = _lc
+                break
         if (_cur_target and not force
                 and now_ts < _cur_target.get("expires_at_ts", 0)
                 and str(_cur_target.get("client") or "") != str(client)):
@@ -723,14 +728,6 @@ def claim_task_atomic(
                 "message": ("❌ 【认领被拒绝】任务 [%s] 当前正被 【%s】 持有（租约未过期）。"
                             % (tid, _cur_target.get("holder_id") or "未知Agent")),
             })
-        # 强制接管提示必须只在「真的在接管别人的锁」时打印。`_prev` 只代表锁属于
-        # 本 client，把提示塞进 `_prev` 分支会把「带 --force 续约自己」误报成接管，
-        # 而真正接管别人（force=True 且锁属于其他 client）反而一声不吭 —— 提示与
-        # 事实正好相反（codex/agy 第 7 轮 High）。判据落在目标锁自己身上：
-        if force and _cur_target and str(_cur_target.get("client") or "") != str(client):
-            print("[!] 正在强制接管任务 [%s]（原持有者为 %s）..."
-                  % (tid, _cur_target.get("holder_id") or "未知Agent"))
-
         if file_list:
             _target_lock = "task_%s.json" % tid
             for other_key, other_c in all_claims.items():
@@ -742,7 +739,8 @@ def claim_task_atomic(
                     other_files = other_c.get("files", [])
                     _mine = _norm_paths(file_list, root)
                     conflict_files = _mine & _norm_paths(other_files, root)
-                    if conflict_files and not force:
+                    # --force 只接管本任务自己的锁，不得穿透其它 Agent 未过期的文件占用
+                    if conflict_files:
                         msg = (
                             f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {list(conflict_files)} "
                             f"正由任务 [{other_c.get('task_id') or other_key}] ({other_c.get('holder_id')}) 编辑中！请稍后再试。"
@@ -774,6 +772,8 @@ def claim_task_atomic(
 
         expire_time = datetime.fromtimestamp(expire_ts)
 
+        # 租约标识：接管后旧持有者手里的 lease 就再也匹配不上，release/done 会拒绝它。
+        _lease_id = ((_prev or {}).get("lease_id") if isinstance(_prev, dict) else "") or os.urandom(8).hex()
         claim_info = {
             "task_id": tid,
             "task_name": task_name,
@@ -782,12 +782,24 @@ def claim_task_atomic(
             "claimed_at": now_str(),
             "expires_at": expire_time.strftime("%Y-%m-%d %H:%M:%S"),
             "expires_at_ts": expire_ts,
+            "lease_id": _lease_id,
             "status": "IN_PROGRESS",
             "files": file_list
         }
 
         # 写入任务锁
         task_lock_file.write_text(json.dumps(claim_info, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 提示放在写盘成功之后：写失败时什么都没发生，先说「已接管」等于撒谎。
+        # 且只认「未过期的他人活锁」——过期锁走上面的自动回收，不是接管。
+        if (force and _cur_target
+                and now_ts < _cur_target.get("expires_at_ts", 0)
+                and str(_cur_target.get("client") or "") != str(client)):
+            try:
+                print("[!] 正在强制接管任务 [%s]（原持有者为 %s）..."
+                      % (tid, _cur_target.get("holder_id") or "未知Agent"))
+            except Exception:
+                pass
 
         # 登记到 工作登记表.md (状态为 进行中)
         reg_file = agent_dir / "工作登记表.md"
@@ -834,6 +846,7 @@ def claim_task_atomic(
         "success": True,
         "agent_id": agent_id,
         "task_id": tid,
+        "lease_id": claim_info.get("lease_id"),
         "status": "IN_PROGRESS",
         "expires_at": claim_info["expires_at"],
         "message": msg
@@ -841,7 +854,8 @@ def claim_task_atomic(
     return result
 
 
-def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃") -> bool:
+def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
+               lease: str = "") -> bool:
     """
     放弃或释放任务锁
     """
@@ -882,6 +896,11 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃") 
             try:
                 curr = json.loads(lock_file.read_text(encoding="utf-8"))
                 holder = curr.get("holder_id", "")
+                _lk = str(curr.get("lease_id") or "")
+                if lease and _lk and lease != _lk:
+                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝释放"
+                          % (tid, lease, _lk))
+                    return False
                 lock_file.unlink()
                 print(f"[OK] 任务 [{tid}] 的排他锁已释放 (原持有者: {holder}, 原因: {reason})")
 
@@ -913,7 +932,8 @@ def complete_task_atomic(
     files: str = "",
     skills: str = "nm-skills",
     mcps: str = "",
-    tools: str = ""
+    tools: str = "",
+    lease: str = ""
 ) -> bool:
     """
     完成任务：更新工作登记表为已完成、追加详细工作日志、更新推荐列表，并安全解除任务锁！
@@ -933,6 +953,11 @@ def complete_task_atomic(
                 holder_id = curr.get("holder_id", "")
                 task_name = curr.get("task_name", "")
                 client = curr.get("client", "CODE")
+                _lk = str(curr.get("lease_id") or "")
+                if lease and _lk and lease != _lk:
+                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝完成"
+                          % (tid, lease, _lk))
+                    return False
                 lock_file.unlink()  # 任务完成，解除互斥排他锁
             except Exception as _e:
                 # 解锁失败不能默默吞掉：锁文件没删成功，这个任务在别人看来还是「进行中」。
