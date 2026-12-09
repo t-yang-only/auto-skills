@@ -723,6 +723,14 @@ def claim_task_atomic(
                 "message": ("❌ 【认领被拒绝】任务 [%s] 当前正被 【%s】 持有（租约未过期）。"
                             % (tid, _cur_target.get("holder_id") or "未知Agent")),
             })
+        # 强制接管提示必须只在「真的在接管别人的锁」时打印。`_prev` 只代表锁属于
+        # 本 client，把提示塞进 `_prev` 分支会把「带 --force 续约自己」误报成接管，
+        # 而真正接管别人（force=True 且锁属于其他 client）反而一声不吭 —— 提示与
+        # 事实正好相反（codex/agy 第 7 轮 High）。判据落在目标锁自己身上：
+        if force and _cur_target and str(_cur_target.get("client") or "") != str(client):
+            print("[!] 正在强制接管任务 [%s]（原持有者为 %s）..."
+                  % (tid, _cur_target.get("holder_id") or "未知Agent"))
+
         if file_list:
             _target_lock = "task_%s.json" % tid
             for other_key, other_c in all_claims.items():
@@ -763,11 +771,6 @@ def claim_task_atomic(
                 pass
             if not file_list and isinstance(_prev.get("files"), list):
                 file_list = [x for x in _prev["files"] if isinstance(x, str)]
-            if force and task_lock_file.exists():
-                # _prev 只会在「锁属于本 client」时被设置；能走到这里且锁文件存在、
-                # _prev 为空，才是真的在接管别人。原实现只要 force 就打印「接管」，
-                # 强制续约自己的锁时也会误报。
-                print("[!] 正在强制接管任务 [%s]（原持有者为其他 client）..." % tid)
 
         expire_time = datetime.fromtimestamp(expire_ts)
 
