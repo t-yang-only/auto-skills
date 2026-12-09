@@ -434,10 +434,12 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     except Exception:
         _left = True
     # 编码换行会把一行拆成多行，字段边界因此不可确定 -> 整条隐去。
-    # 行边界不只是 LF：`%0D` 解出来是回车，同样会把一行拆成两行
-    # （codex 第 16 轮）。按 CR/LF/CRLF 三种形态统一计数。
-    _lb = re.compile(r"\r\n|\r|\n")
-    _enc_nl = len(_lb.findall(decoded)) > len(_lb.findall(s))
+    # 行边界不只是 LF：CR、VT、FF、NEL、LS、PS 都会把一行拆成两行，
+    # 而 `%0D`/`%0B`/`%0C`/`%C2%85`/`%E2%80%A8`/`%E2%80%A9` 都能把它们编进文本
+    # （codex 第 16/17 轮）。数量变了就说明编码改写过行的划分，整条隐去。
+    _LB_CHARS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+    _enc_nl = (sum(1 for _c in decoded if _c in _LB_CHARS)
+               > sum(1 for _c in s if _c in _LB_CHARS))
     if _left or _enc_nl or _has_secret_shape(s) or _has_secret_shape(decoded):
         return _AMBIG_PLACEHOLDER
     # 外发只用**原文**：解码后的文本会把 `%20` 变成空格、把 `%FF` 变成替换符，
