@@ -63,6 +63,33 @@ _REDACT_RULES = (
     # query 里的密钥参数：参数名本身就表明「这是密钥」，值一律抹掉（不管形态）。
     (re.compile(r"(?i)(?<![A-Za-z0-9_])((?:access_token|private_token|token|api_key|apikey|key|secret|password)=)[^&\s#]+"),
      r"\1***"),
+    # 结构化凭据：`{"password":"x"}`、`token: x`、`Authorization: Bearer x`。
+    # 这类值没有 URL/令牌前缀，只有「键名 + 引号/冒号」这一形状可认。
+    # 带引号的整段值必须整体吃掉（含空格与转义引号），只遮第一段会让
+    # `{"password":"first DEMOONLY"}` 留下尾巴（codex 第 3 轮 HIGH）。
+    (re.compile(r'(?i)("(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)"\s*:\s*")(?:[^"\\]|\\.)*(")'),
+     r"\1***\2"),
+    (re.compile(r"(?i)('(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)'\s*:\s*')(?:[^'\\]|\\.)*(')"),
+     r"\1***\2"),
+    # 键后到行尾整段遮蔽：无引号值可能含逗号/分号（`token: first, DEMOONLY`），
+    # 带引号但键名未加引号（`token: "a\"b DEMOONLY"`）时值边界也难可靠推断。
+    # 一律遮到行尾——宁可多遮，也不留半截明文（codex 第 4 轮 HIGH）。
+    # 键名不带引号、值带引号（`token: "a\"b DEMOONLY"`）：整体吃掉引号内的值。
+    (re.compile(r'''(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)"(?:[^"\\]|\\.)*"'''),
+     r'\1"***"'),
+    # 同一形状的单引号值（`token:'first DEMOONLY'`）：双引号规则管不到。
+    (re.compile(r"(?i)((?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)\s*[:=]\s*)'(?:[^'\\]|\\.)*'"),
+     r"\1'***'"),
+    (re.compile(r"""(?i)(["']?(?:password|passwd|secret|token|api[_-]?key|access_token|private_token|client_secret)["']?\s*[:=]\s*)(?!["'])([^\r\n]+)"""),
+     r"\1***"),
+    # 兜底：已识别到敏感键，但值边界不可靠（字面 `\\\"`、未闭合引号、裸值里的引号）
+    # 时一律遮到行尾。前面几条规则先做精确遮蔽，这里只吃掉残余——
+    # 宁可多遮一行诊断，也不把半截明文写进 Git/journal（codex 第 6 轮 HIGH）。
+    # 键名可能带任意数量的字面反斜杠（`{\\\\\"password...}`），两侧都允许 \\\\*[\"']?。
+    (re.compile(r"(?i)(\\*[\"']?(?:password|passwd|secret|token|api[_-]?key|"
+                r"access_token|private_token|client_secret)\\*[\"']?\s*[:=]\s*)[^\r\n]*"),
+     r"\1***"),
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)\S+"), r"\1***"),
     (re.compile(r"(?i)(bearer(?:\s+|%20|\+)[A-Za-z0-9._\-+/=~%]{4})[A-Za-z0-9._\-+/=~%]{4,}"), r"\1***"),
     # git 的 SSH 报错会回显私钥文件路径（泄露路径与用户名，不是私钥本体）。
     # 路径里可能有空格：抹到行尾。三种形态都要覆盖：`Identity file x`（git 报错）、
@@ -91,6 +118,15 @@ def redact_for_notify(text: Any, limit: int = 800) -> str:
     # 解码到上限后必须再抹一遍：最后一轮 unquote 可能刚好把参数名/令牌解成明文。
     for _rx, _rep in _REDACT_RULES:
         s = _rx.sub(_rep, s)
+    # 到上限仍有百分号 + 敏感词：说明多重编码没解完，半解码结果会把「参数名已编码、
+    # 值已明文」的密钥原样带出去。此时整条隐去，绝不输出半解码结果。
+    try:
+        _still_encoded = _up.unquote(s) != s
+    except Exception:
+        _still_encoded = False
+    if _still_encoded or ("%" in s and re.search(
+            r"(?i)(?:token|secret|password|passwd|api[_-]?key|bearer|authorization)", s)):
+        return "[诊断疑似含多重编码凭据，已整条隐去]"
     try:
         _lim = int(limit)
     except (TypeError, ValueError):
@@ -283,7 +319,7 @@ def pull_private_evolution() -> bool:
         return False
 
     before = _head_sha()
-    print(f"[*] 正在从用户私有 Git 仓库拉取 ({remote_url})...")
+    print(f"[*] 正在从用户私有 Git 仓库拉取 ({remote_display(remote_url)})...")
     code, out, err = run_git_cmd(
         ["pull", "--rebase", "--autostash", "origin", "main"], EVOLUTION_DIR)
     after = _head_sha()
@@ -305,7 +341,7 @@ def pull_private_evolution() -> bool:
             if commit_count > 20:
                 print(f"     · …另有 {commit_count - 20} 个文件")
     else:
-        print(f"[ERROR] 拉取失败: {err or out}")
+        print(f"[ERROR] 拉取失败: {redact_for_notify(err or out, 300)}")
 
     journal_record(
         "repo.pull",
@@ -737,10 +773,12 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
 
     commit_sha = ""
     if has_changes:
-        code, commit_out, err = run_git_cmd(["commit", "-m", message], EVOLUTION_DIR)
+        _safe_message = redact_for_notify(message, 200)
+        code, commit_out, err = run_git_cmd(["commit", "-m", _safe_message], EVOLUTION_DIR)
         if code != 0:
-            print(f"[!] git commit 失败: {err}")
-            print(f"[!] commit 失败详情: {err}", file=sys.stderr, flush=True)
+            _cmsg = redact_for_notify(err, 300)
+            print(f"[!] git commit 失败: {_cmsg}")
+            print(f"[!] commit 失败详情: {_cmsg}", file=sys.stderr, flush=True)
             journal_record("repo.push", ok=False, stage="commit",
                        error=redact_for_notify(err, 300))
             _set_sync_state("失败：本地提交未成功")
@@ -748,7 +786,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         # 提取 commit sha
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
         commit_sha = c_sha if c_code == 0 else "HEAD"
-        print(f"[OK] 私有进化内容已提交: {message} ({commit_sha})")
+        print(f"[OK] 私有进化内容已提交: {redact_for_notify(message, 200)} ({commit_sha})")
     else:
         print("[*] 私有进化工作区整洁，无待提交改动。")
         c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
@@ -792,7 +830,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
               "本轮不推送，也不按「未配置远端」处理", file=sys.stderr, flush=True)
         _set_sync_state("失败：无法读取私有远端配置（未推送、未确认云端状态）")
     elif remote_url:
-        print(f"[*] 正在推送到用户私有 Git 仓库 ({remote_url})...")
+        print(f"[*] 正在推送到用户私有 Git 仓库 ({remote_display(remote_url)})...")
         code, push_out, push_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
         if code != 0 and os.environ.get("AUTO_SKILLS_SYNC_NO_REBASE", "") != "1":
             # 另一台机器先推过就是 non-fast-forward。自动抓取 + rebase 后再推一次，
@@ -841,7 +879,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             else:
                 print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
         else:
-            print(f"⚠️ [WARN] 私有远端推送提示: {push_err or push_out}")
+            print(f"⚠️ [WARN] 私有远端推送提示: {redact_for_notify(push_err or push_out, 300)}")
             print("   💡 提示: 请确保已为私有远端配置好 SSH 密钥或凭据认证。")
             # --auto 的 stdout 被扔进 DEVNULL，错误只 print 就被吞了：
             # 必须同时进 stderr（落到 sync_auto.log），否则事后完全查不出为什么没推上去。
@@ -869,8 +907,8 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         commit=commit_sha or None,
         files=len(staged),
         pushed=push_success,
-        remote=(remote_url or None),
-        message=message,
+        remote=(remote_display(remote_url) or None),
+        message=redact_for_notify(message, 200),
         # 账本会进私有库并被同步，所以与通知同口径处理：远端只留主机、错误先脱敏。
         error=(redact_for_notify((push_err or push_out), 300)
                if ((remote_url or remote_state == "error") and not push_success) else None),
@@ -889,7 +927,7 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             if receipt.get("pushed_projects"):
                 print(f"[OK] 项目登记：{receipt['pushed_projects']} 个项目的推送回执已记录")
         except Exception as _e:
-            print(f"[WARN] 项目登记回执写入失败（同步本身已成功）: {_e}")
+            print(f"[WARN] 项目登记回执写入失败（同步本身已成功）: {redact_for_notify(_e, 300)}")
 
         # 回执这段落盘必然让工作区再脏一次（journal 一条 + registry 事件/索引若干）。
         # 不补这一步，就只剩「数据上去了、回执留在本机」，本机与 origin 永远差几行。
@@ -1017,7 +1055,7 @@ def _flush_receipts_commit(base_commit: str = "") -> bool:
             ["commit", "-m", "chore: push receipts for %s" % (base_commit or "HEAD")],
             EVOLUTION_DIR)
         if code != 0:
-            print(f"[WARN] 回执提交失败（数据已上云，回执留待下一轮）: {err[:200]}",
+            print(f"[WARN] 回执提交失败（数据已上云，回执留待下一轮）: {redact_for_notify(err, 300)}",
                   file=sys.stderr, flush=True)
             return False
         code, p_out, p_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
@@ -1026,13 +1064,13 @@ def _flush_receipts_commit(base_commit: str = "") -> bool:
                 code, p_out, p_err = run_git_cmd(
                     ["push", "-u", "origin", "main"], EVOLUTION_DIR)
         if code != 0:
-            print(f"[WARN] 回执推送失败（下一轮会再带上）: {(p_err or p_out)[:200]}",
+            print(f"[WARN] 回执推送失败（下一轮会再带上）: {redact_for_notify(p_err or p_out, 300)}",
                   file=sys.stderr, flush=True)
             return False
         print("[OK] 推送回执已补轮上云（本机与 origin 已齐平）")
         return True
     except Exception as _e:  # noqa: BLE001
-        print(f"[WARN] 回执补轮异常（数据已上云，回执留待下一轮）: {_e}",
+        print(f"[WARN] 回执补轮异常（数据已上云，回执留待下一轮）: {redact_for_notify(_e, 300)}",
               file=sys.stderr, flush=True)
         return False
 
