@@ -196,7 +196,8 @@ def mask_secret(val: str) -> str:
 # 各渠道底层通信适配器 (纯标准库，零外部依赖)
 # ==============================================================================
 
-def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int = 15) -> Tuple[bool, str]:
+def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int = 15,
+                   strict_200: bool = False, no_redirect: bool = False) -> Tuple[bool, str]:
     """标准 HTTP POST JSON 请求"""
     req_headers = {
         "Content-Type": "application/json; charset=utf-8",
@@ -208,11 +209,20 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
     try:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # 只接受明确的 200：206/重定向后的页面都会带 body，不能当送达。
+        if no_redirect:
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, _req, _fp, _code, _msg, _hdrs, _newurl):
+                    return None   # 交给标准库抛 HTTPError，响应由 except 关闭
+            _cm = urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout)
+        else:
+            _cm = urllib.request.urlopen(req, timeout=timeout)
+        with _cm as resp:
             _st = getattr(resp, "status", None)
-            if _st is not None and int(_st) != 200:
-                return False, "HTTP 状态 %s（只接受 200）" % _st
+            if strict_200:
+                if _st is None or int(_st) != 200:
+                    return False, "HTTP 状态 %s（该渠道只接受原请求返回 200）" % _st
+            elif _st is not None and not (200 <= int(_st) < 300):
+                return False, "HTTP 状态 %s（只接受 2xx）" % _st
             # 严格解码：替换式解码会把损坏字节「修补」成合法 JSON，
             # 让协议确认把一次坏响应判成发送成功。
             resp_text = resp.read().decode("utf-8")
@@ -244,9 +254,11 @@ def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
         # `errcode == 0` 这类判定拿到一个「既非失败也非成功」的怪值。
         # Decimal 是必需的：`{"code":1e-400}` 用 float 会下溢成 0.0，
         # 于是「天文数字以外的正值」冒充成功码。
+        # parse_int 保持 int：Server酱/企微/飞书/钉钉/PushPlus 都按 `isinstance(code, int)`
+        # 判定，改成 Decimal 会把它们的正常响应全判成失败（codex 第 10 轮 BLOCKER）。
+        # 只有小数用 Decimal（防 1e-400 下溢成 0.0）。
         r = json.loads(res, parse_constant=_no_constants,
-                       object_pairs_hook=_no_dup,
-                       parse_float=decimal.Decimal, parse_int=decimal.Decimal)
+                       object_pairs_hook=_no_dup, parse_float=decimal.Decimal)
     except Exception:
         return None, "%s返回非 JSON，未能确认是否送达: %s" % (channel, str(res)[:200])
     if not isinstance(r, dict):
@@ -442,16 +454,16 @@ def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "group": "auto-skills",
         "icon": "https://img.icons8.com/fluency/96/rocket.png"
     }
-    ok, res = http_post_json(url, payload)
+    # Bark 需要业务确认：必须是原请求的 200（拒绝重定向），且业务码为 200。
+    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
-    # HTTP 200 只说明请求被接收：Bark 的失败是 200 + 业务码非 0。
     r, why = _parse_confirm(res, "Bark")
     if r is None:
         return False, why
     _code = r.get("code")
     # Bark 官方的成功业务码是 **200**（不是 0）：按 0 判会把每次成功投递记成失败。
-    if isinstance(_code, bool) or not isinstance(_code, decimal.Decimal):
+    if isinstance(_code, bool) or not isinstance(_code, (int, decimal.Decimal)):
         return False, "Bark 响应 code 缺失或类型非法，未能确认是否送达: %s" % res[:200]
     if _code == 200:
         return True, "Bark 推送成功"

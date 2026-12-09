@@ -1448,7 +1448,8 @@ def _notify(title: str, body: str) -> None:
         # 会让「告警没发出」看起来像送达（codex 第 9 轮实测）。
         class _NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, _req, _fp, _code, _msg, _hdrs, _newurl):
-                raise RuntimeError("告警端点返回重定向 %s（拒绝跟随）" % _code)
+                # 返回 None 让标准库抛 HTTPError（它带着响应对象，我们的 except 会关闭）。
+                return None
 
         _opener = urllib.request.build_opener(_NoRedirect)
         try:
