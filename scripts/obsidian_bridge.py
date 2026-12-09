@@ -80,9 +80,12 @@ def auto_detect_obsidian_env(
     # 1. 确定本地路径
     local_vault_path = ""
     if explicit_vault and explicit_vault.strip():
-        p = Path(explicit_vault.strip()).resolve()
-        if p.exists():
-            local_vault_path = str(p)
+        p = Path(explicit_vault.strip())
+        if not p.is_dir():
+            # 显式点名一个不存在的路径时**绝不能**悄悄回退到内置库：调用方会以为
+            # 自己配的是那个目录，实际写进默认 vault，全程只看到「成功」。
+            raise ValueError("显式指定的 Obsidian 知识库路径不存在: %s" % p)
+        local_vault_path = str(p.resolve())
     else:
         for candidate in DEFAULT_CANDIDATE_PATHS:
             if candidate.exists() and candidate.is_dir():

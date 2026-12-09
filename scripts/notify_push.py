@@ -242,10 +242,17 @@ def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通�
         data = urllib.parse.urlencode(payload).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
         with urllib.request.urlopen(req, timeout=15) as resp:
-            res = json.loads(resp.read().decode("utf-8"))
-            if res.get("code") == 0:
-                return True, "推送成功 (Server酱)"
-            return False, f"Server酱返回错误: {res.get('message', res)}"
+            raw = resp.read().decode("utf-8", errors="replace")
+        # 与其它渠道同口径：走严格解析（拒绝裸 NaN/Infinity），并对 code 做类型校验。
+        r, why = _parse_confirm(raw, "Server酱")
+        if r is None:
+            return False, why
+        _code = r.get("code")
+        if isinstance(_code, bool) or not isinstance(_code, int):
+            return False, "Server酱响应 code 缺失或类型非法，未能确认是否送达: %s" % raw[:200]
+        if _code == 0:
+            return True, "推送成功 (Server酱)"
+        return False, f"Server酱返回错误: {r.get('message', r)}"
     except Exception as e:
         return False, str(e)
 
@@ -499,10 +506,14 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
     allow, cfg_channels = resolve_notify_policy()
     _cfg_probe = load_channels_config()
     _probe_channels = _cfg_probe.get("channels", {})
-    if target_channel and target_channel not in _probe_channels:
+    if not allow and target_channel and (
+            target_channel not in _probe_channels or not DISPATCH_MAP.get(target_channel)):
         # 显式点名一个不存在的渠道：即便全局通知是关的，也必须如实记一次失败，
         # 否则调用方读到「成功 0 / 失败 0」——一次都没发却像是检查通过。
+        _t_reason = ("渠道未配置（配置里没有该渠道）" if target_channel not in _probe_channels
+                     else "不支持的渠道类型")
         print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")
+        print("  [-] 【%s】%s，未发送" % (target_channel, _t_reason), file=sys.stderr)
         return {
             "title": title,
             "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -511,8 +522,7 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
             "failed_count": 1,
             "skipped": True,
             "skip_reason": "notifications.enabled=false",
-            "details": {target_channel: {
-                "success": False, "message": "渠道未配置（配置里没有该渠道）"}},
+            "details": {target_channel: {"success": False, "message": _t_reason}},
         }
     if not allow:
         print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")

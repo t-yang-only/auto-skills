@@ -132,35 +132,45 @@ def _finish_private_git(private_remote):
     旧实现只做只读校验，却对着使用者写「重新执行 --init 即可补齐」——而 --init 走的
     正是那条只读分支，于是首次初始化失败后永远补不上（评审实测的死循环）。
     """
-    ok, why = _git_run(["add", "-A"], EVOLUTION_DIR)
-    if not ok:
-        return False, "Git 初始化未完成（暂存失败）：" + why
+    # 只暂存向导自己负责的内容：`git add -A` 会把 secrets/ 里的凭据、以及用户之后
+    # 随手放进 .evolution 的任何文件一起提交进私有库——那不是本向导的写域。
+    _owned = ("README.md", "profile", "custom_skills", "obsidian_sync", "journal")
+    for _rel in _owned:
+        if not (EVOLUTION_DIR / _rel).exists():
+            continue
+        ok, why = _git_run(["add", "--", _rel], EVOLUTION_DIR)
+        if not ok:
+            return False, "Git 初始化未完成（暂存失败）：" + why
 
-    commit_ok, commit_why = _git_run(
-        ["commit", "-m", "chore: init private evolution vault"], EVOLUTION_DIR
-    )
-    # 空目录或已提交过时 commit 会非零，但仓库是否可用要看有没有首个提交
     head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
-    if not head_ok:
-        return False, "Git 初始化未完成（没有首个提交）：" + (commit_why or "commit 未产生提交")
-
-    if commit_ok:
-        msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
+    # `--untracked-files=no`：未跟踪文件（例如用户后来放进 secrets/ 的凭据）不该
+    # 把「向导是否有东西要提交」判成脏——否则每次重跑都会去 commit，然后因
+    # 「nothing to commit」返回非零，把一个健康仓库报成初始化失败。
+    st_ok, st_out = _git_out(["status", "--porcelain", "--untracked-files=no"], EVOLUTION_DIR)
+    dirty = bool((st_out or "").strip()) if st_ok else True
+    commit_ok, commit_why = True, ""
+    if head_ok and st_ok and not dirty:
+        # 已有有效 HEAD 且没有待提交的初始化内容：**不要再调 commit**。
+        # 否则「没有东西可提交」的 rc≠0 会和真正的提交失败混在一起，
+        # 而工作区恰好干净时又会把真实失败读成「沿用已有提交」。
+        msg = "已创建独立私有 Git 仓库（沿用已有提交）"
     else:
-        # commit 非零的原因不止「没有可提交的改动」：还有未配 user.identity、钩子
-        # 拒绝、索引锁、磁盘写满。只有「工作区确实干净」才算沿用已有提交；其余
-        # 一律算初始化未完成——否则新文件还躺在工作区，stdout 已经报了成功。
-        st_ok, st_out = _git_out(["status", "--porcelain"], EVOLUTION_DIR)
-        if st_ok and not (st_out or "").strip():
-            msg = "已创建独立私有 Git 仓库（沿用已有提交）"
-        else:
-            return False, "Git 初始化未完成（提交失败）：" + (
-                commit_why or "commit 非零，且工作区仍有未提交内容")
+        commit_ok, commit_why = _git_run(
+            ["commit", "-m", "chore: init private evolution vault"], EVOLUTION_DIR
+        )
+        head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
+        if not head_ok:
+            return False, "Git 初始化未完成（没有首个提交）：" + (commit_why or "commit 未产生提交")
+        if not commit_ok:
+            return False, "Git 初始化未完成（提交失败）：" + (commit_why or "commit 返回非零")
+        msg = "已成功创建独立私有 Git 仓库并完成初始化提交"
 
     if private_remote:
         # 幂等挂载：重跑 --init 时 origin 可能已存在（URL 相同就沿用、不同就改写）。
         # 直接 `remote add` 会因 "origin already exists" 失败，让补绑远端永远做不成。
-        url_ok, cur_url = _git_run(["remote", "get-url", "origin"], EVOLUTION_DIR)
+        # 必须用 _git_out：_git_run 成功时只返回空字符串，拿它比 URL 会恒不相等，
+        # 于是「URL 相同」也总是走 set-url（多余写操作，并掩盖真实比较）。
+        url_ok, cur_url = _git_out(["remote", "get-url", "origin"], EVOLUTION_DIR)
         if url_ok and (cur_url or "").strip() == private_remote.strip():
             msg += "，远端 origin 已挂载: " + private_remote
         elif url_ok:
@@ -243,6 +253,7 @@ obsidian:
     # 后面 status 里一读它就 UnboundLocalError——`--init` 正常执行时会直接崩掉。
     target_obsidian = None
     obsidian_cfg_ok = True
+    obsidian_error = ""
     try:
         from obsidian_bridge import auto_detect_obsidian_env, save_config as save_obs_config
         obs_cfg = auto_detect_obsidian_env(
@@ -255,8 +266,14 @@ obsidian:
             obsidian_cfg_ok = False
         _vp = (obs_cfg or {}).get("vault_path") or ""
         target_obsidian = Path(_vp) if _vp else None
+    except ValueError as e:
+        # 显式指定的路径非法：报错、**不写配置**——写下去等于把已有好配置覆盖成空。
+        obsidian_cfg_ok = False
+        obsidian_error = str(e)
+        target_obsidian = None
     except Exception as e:
         obsidian_cfg_ok = False
+        obsidian_error = "%s: %s" % (type(e).__name__, e)
         target_obsidian = None
         if obsidian_path:
             target_obsidian = Path(obsidian_path)
@@ -294,6 +311,7 @@ obsidian:
         "git_ok": git_ok,
         "git_status": git_msg,
         "obsidian_config_ok": obsidian_cfg_ok,
+        "obsidian_error": obsidian_error,
         "obsidian_vault": str(target_obsidian) if target_obsidian else "未检测到，可后续手动指定",
         "subdirs": [d.name for d in subdirs]
     }
