@@ -24,10 +24,10 @@ CLI 命令：
     python scripts/nm_register.py board
 
     # 3. 完成任务并释放锁，追加日志
-    python scripts/nm_register.py done --task-id "TASK-001" --changes "完成重构" --files "api.py"
+    python scripts/nm_register.py done --task-id "TASK-001" --changes "完成重构" --files "api.py" --lease "<认领输出里的 lease_id>"
 
     # 4. 释放/放弃任务认领 (遇错回滚)
-    python scripts/nm_register.py release --task-id "TASK-001" --reason "遇到阻断"
+    python scripts/nm_register.py release --task-id "TASK-001" --reason "遇到阻断" --lease "<lease_id>"
 
     # 5. 清理过期超时僵尸锁
     python scripts/nm_register.py gc
@@ -43,6 +43,14 @@ import random
 import re
 import string
 import sys
+try:  # 内核伴生锁：Windows 用 msvcrt.locking，POSIX 用 fcntl.flock
+    import msvcrt as _msvcrt
+except ImportError:  # pragma: no cover - 非 Windows
+    _msvcrt = None
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows
+    _fcntl = None
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -235,27 +243,87 @@ class FileMutex:
         except Exception:
             return None
 
+    # ---- 回收守卫（内核伴生锁）----
+    # 文件锁只保护「抢锁 / 回收」的瞬时窗口，不跨临界区：msvcrt.locking /
+    # fcntl.flock 由内核持有，进程崩溃即释放，不会留下僵锁。
+    def _guard_path(self) -> Path:
+        return self.lock_path.with_name(self.lock_path.name + ".reclaim.guard")
+
+    def _acquire_guard(self):
+        try:
+            self._guard_path().parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(self._guard_path()), os.O_CREAT | os.O_RDWR, 0o600)
+        except Exception:
+            return None
+        try:
+            if _msvcrt is not None:
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+            elif _fcntl is not None:
+                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            else:  # 两个原语都没有：退回无守卫（与旧行为一致，不更差）
+                os.close(fd)
+                return None
+            return fd
+        except OSError:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            return None
+
+    def _release_guard(self, fd) -> None:
+        try:
+            if _msvcrt is not None:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            elif _fcntl is not None:
+                try:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+
     def __enter__(self):
         start = time.time()
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         while True:
-            try:
-                # O_CREAT | O_EXCL 在操作系统内核层保证原子性
-                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, json.dumps({
-                    "pid": os.getpid(), "token": self.token,
-                    "time": time.time(), "host": os.environ.get("COMPUTERNAME", ""),
-                }).encode("utf-8"))
-                os.close(fd)
-                self.acquired = True
-                return self
-            except FileExistsError:
-                if self._try_reclaim():
-                    continue
-
+            guard = self._acquire_guard()
+            if guard is None:
                 if time.time() - start > self.timeout:
                     raise TimeoutError(self._timeout_detail())
                 time.sleep(self.poll_interval)
+                continue
+            reclaimed = False
+            try:
+                try:
+                    fd = os.open(str(self.lock_path),
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        os.write(fd, json.dumps({
+                            "pid": os.getpid(), "token": self.token,
+                            "time": time.time(),
+                            "host": os.environ.get("COMPUTERNAME", ""),
+                        }).encode("utf-8"))
+                    finally:
+                        os.close(fd)
+                    self.acquired = True
+                    return self
+                except FileExistsError:
+                    reclaimed = self._try_reclaim_locked()
+            finally:
+                self._release_guard(guard)
+            if reclaimed:
+                continue
+            if time.time() - start > self.timeout:
+                raise TimeoutError(self._timeout_detail())
+            time.sleep(self.poll_interval)
 
     def _timeout_detail(self) -> str:
         holder = self._read_holder() or {}
@@ -269,8 +337,8 @@ class FileMutex:
             f"若它仍在正常运行，请等待其完成（不要手工抢锁，那会造成两个 Agent 同时改同一份文件）。"
         )
 
-    def _try_reclaim(self) -> bool:
-        """判断并执行僵锁回收。返回 True 表示已回收（调用方应重试获取）。
+    def _try_reclaim_locked(self) -> bool:
+        """判断并执行僵锁回收（调用方已持有内核守卫）。返回 True 表示已回收。
 
         三条判定，按可信度从高到低：
           · 持有者确定已死   → 立即回收（崩溃后能快速自愈）
@@ -280,7 +348,6 @@ class FileMutex:
         holder = self._read_holder()
         age = self._lock_age()
 
-        # 持有者确定已死：立刻回收，不必等年龄门槛
         if holder and holder.get("pid") is not None:
             alive = _pid_alive(holder["pid"])
             if alive is False:
@@ -298,25 +365,16 @@ class FileMutex:
                     )
                 return False     # 活着 → 不抢，继续 poll
 
-        # 无法判定持有者存活（老格式 / 权限不足 / 内容损坏）：按年龄兜底
         if age is not None and age > self.MIN_STEAL_AGE:
             return self._reclaim_verified(holder.get("token") if holder else None)
         return False
 
-    def _unlink_quiet(self) -> bool:
-        try:
-            self.lock_path.unlink()
-            return True
-        except Exception:
-            return False
-
     def _reclaim_verified(self, expected_token) -> bool:
-        """只回收「我们判定过的那一把」：先原子改名移出，再核对 token。
+        """守卫已持有：原子移出 → 核对 token → 删除或原子放回。
 
-        直接 unlink 的问题：判定「已死」到真正删除之间存在窗口，另一个进程可能
-        已经删掉旧锁并写入自己的新锁 —— 那时 unlink 删的是别人的活锁，两个进程
-        都会认为自己持有协调锁（codex 第 10 轮 BLOCKER）。改名是原子的，且改完
-        再核对内容，能保证只删掉自己看过的那一把。
+        移走期间 lock_path 为空窗，但所有抢锁方都必须先拿守卫，因此不会有人
+        在这个窗口里 `O_CREAT|O_EXCL` 抢入（codex/agy 第 11 轮 BLOCKER）。
+        放回用 `os.link`：目标已存在即失败，绝不覆盖第三方新锁。
         """
         tmp = self.lock_path.with_name(
             self.lock_path.name + ".reclaim-%d-%d" % (os.getpid(), random.randint(0, 1 << 30)))
@@ -326,33 +384,62 @@ class FileMutex:
             return False                      # 别人先动了：回主循环重试获取
         except Exception:
             return False
+        raw = b""
         got = None
         try:
-            got = json.loads(tmp.read_text(encoding="utf-8")).get("token")
+            raw = tmp.read_bytes()
+            data = json.loads(raw.decode("utf-8"))
+            if isinstance(data, dict):
+                got = data.get("token")
         except Exception:
             got = None
-        if got == expected_token:
+        ok = (got == expected_token)
+        if ok and expected_token is None:
+            # expected_token=None 表示「老格式 / 内容不可解析」。空文件且仍很新
+            # 只能解释为别人刚 O_CREAT 还没写完——放回，绝不删（None==None 误删）。
+            if not raw.strip():
+                try:
+                    age = time.time() - tmp.stat().st_mtime
+                except Exception:
+                    age = 0.0
+                if age <= self.MIN_STEAL_AGE:
+                    ok = False
+        if ok:
             try:
                 tmp.unlink()
             except Exception:
                 pass
             return True
-        # 移走的是别人的新锁：放回去，绝不删除。
-        if not self.lock_path.exists():
-            try:
-                os.replace(str(tmp), str(self.lock_path))
-            except Exception:
-                pass
-        else:
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+        # 放回：link 在目标已存在时失败（不覆盖），随后删掉 tmp。
+        try:
+            os.link(str(tmp), str(self.lock_path))
+        except FileExistsError:
+            pass
+        except OSError:
+            # 不支持硬链接（跨卷等）：守卫仍持有，存在性检查 + replace 是安全的。
+            if not self.lock_path.exists():
+                try:
+                    os.replace(str(tmp), str(self.lock_path))
+                    return False
+                except Exception:
+                    pass
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
         return False
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self.acquired:
             return
+        guard = self._acquire_guard()
+        try:
+            self._exit_locked()
+        finally:
+            if guard is not None:
+                self._release_guard(guard)
+
+    def _exit_locked(self):
         try:
             holder = self._read_holder()
             if holder is not None and holder.get("token") == self.token:
@@ -603,6 +690,7 @@ def read_task_claims_strict(locks_dir: Path):
         data["files"] = files
         # 同一 task_id 可能留下多个锁文件（历史重复 / 不同持有者）：按「文件」各存一条，
         # 否则后读的会覆盖先读的，把已经确定的冲突悄悄抹掉。
+        data["_lock_file"] = name
         claims["%s#%s" % (tid, name)] = data
 
     return claims, problems
@@ -695,7 +783,8 @@ def claim_task_atomic(
         if task_lock_file.exists():
             try:
                 curr = json.loads(task_lock_file.read_text(encoding="utf-8"))
-                expires_at = curr.get("expires_at_ts", 0)
+                _cur_exp_raw = curr.get("expires_at_ts")
+                expires_at = _cur_exp_raw if _valid_ts(_cur_exp_raw) else 0
                 holder = curr.get("holder_id", "未知Agent")
                 holder_task = curr.get("task_name", "")
 
@@ -747,7 +836,8 @@ def claim_task_atomic(
         # 否则拒绝；显式 --force 接管一律换新租约（codex 第 10 轮 BLOCKER）。
         _lease_in = (lease or "").strip()
         if _prev is not None and not force:
-            _prev_exp = float(_prev.get("expires_at_ts") or 0)
+            _prev_ts = _prev.get("expires_at_ts")
+            _prev_exp = float(_prev_ts) if _valid_ts(_prev_ts) else 0.0
             _prev_lk = str(_prev.get("lease_id") or "")
             if now_ts < _prev_exp and _prev_lk and _lease_in != _prev_lk:
                 return _reg({
@@ -774,7 +864,7 @@ def claim_task_atomic(
         _want_lock = ("task_%s.json" % tid).lower()
         _cur_target = None
         for _lk, _lc in all_claims.items():
-            if str(_lk).split("#")[-1].lower() == _want_lock:
+            if str(_lc.get("_lock_file") or "").lower() == _want_lock:
                 _cur_target = _lc
                 break
         if (_cur_target and not force
@@ -792,7 +882,7 @@ def claim_task_atomic(
             for other_key, other_c in all_claims.items():
                 # 只跳过「本次将要写的这一把」，同一 task_id 的其它锁仍要逐把判定：
                 # 按 task_id 整批跳过会漏掉历史遗留的有效锁。
-                if str(other_key).rsplit("#", 1)[-1].lower() == _target_lock.lower():
+                if str(other_c.get("_lock_file") or "").lower() == _target_lock.lower():
                     continue
                 if now_ts < other_c.get("expires_at_ts", 0):
                     other_files = other_c.get("files", [])
@@ -835,11 +925,11 @@ def claim_task_atomic(
         # 只有「未过期的有效续约」才沿用旧租约；过期重领等于一次新认领，必须换新 ID——
         # 否则旧执行者仍能拿原租约释放新一轮（codex 第 9 轮）。
         _prev_lease = ((_prev or {}).get("lease_id") if isinstance(_prev, dict) else "") or ""
-        try:
-            _prev_active = bool(_prev) and float((_prev or {}).get("expires_at_ts") or 0) > now_ts
-        except (TypeError, ValueError):
-            _prev_active = False
-        _lease_id = (_prev_lease if (_prev_lease and _prev_active and _lease_in == _prev_lease)
+        _prev_exp_ts = (_prev or {}).get("expires_at_ts")
+        _prev_active = bool(_prev) and _valid_ts(_prev_exp_ts) and float(_prev_exp_ts) > now_ts
+        _lease_id = (_prev_lease
+                     if (not force and _prev_lease and _prev_active
+                         and _lease_in == _prev_lease)
                      else os.urandom(8).hex())
         claim_info = {
             "task_id": tid,
@@ -971,8 +1061,7 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
                         print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能释放" % tid)
                         return False
                     if lease != _lk:
-                        print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝释放"
-                              % (tid, lease, _lk))
+                        print("[!] 任务 [%s] 的租约已更换，拒绝释放；请重新认领" % tid)
                         return False
                 lock_file.unlink()
                 print(f"[OK] 任务 [{tid}] 的排他锁已释放 (原持有者: {holder}, 原因: {reason})")
@@ -1025,7 +1114,11 @@ def complete_task_atomic(
         except Exception as _e:
             print("[!] 任务 [%s] 的锁无法解析，拒绝落账：%s" % (tid, _e))
             return False
-        if time.time() >= float(_pre_done.get("expires_at_ts") or 0):
+        _done_exp = _pre_done.get("expires_at_ts") if isinstance(_pre_done, dict) else None
+        if not _valid_ts(_done_exp):
+            print("[!] 任务 [%s] 的锁 expires_at_ts 非法，拒绝落账：%r" % (tid, _done_exp))
+            return False
+        if time.time() >= float(_done_exp):
             print("[!] 任务 [%s] 的租约已过期，拒绝落账；请重新认领" % tid)
             return False
         if lease and not lock_file.exists():
@@ -1048,8 +1141,7 @@ def complete_task_atomic(
                         print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能完成" % tid)
                         return False
                     if lease != _lk:
-                        print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝完成"
-                              % (tid, lease, _lk))
+                        print("[!] 任务 [%s] 的租约已更换，拒绝完成；请重新认领" % tid)
                         return False
                 lock_file.unlink()  # 任务完成，解除互斥排他锁
             except Exception as _e:
@@ -1218,14 +1310,17 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
                     print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入才能续期" % tid)
                     return False
                 if lease != _lk:
-                    print("[!] 任务 [%s] 的租约已更换（你手里的是 %s，当前是 %s），拒绝续期"
-                          % (tid, lease, _lk))
+                    print("[!] 任务 [%s] 的租约已更换，拒绝续期；请重新认领" % tid)
                     return False
             now_ts = time.time()
-            if now_ts >= float(curr.get("expires_at_ts") or 0):
+            _cur_exp = curr.get("expires_at_ts") if isinstance(curr, dict) else None
+            if not _valid_ts(_cur_exp):
+                print("[!] 任务 [%s] 的锁 expires_at_ts 非法，拒绝续期：%r" % (tid, _cur_exp))
+                return False
+            if now_ts >= float(_cur_exp):
                 print("[!] 任务 [%s] 的租约已过期，不能续期；请重新认领" % tid)
                 return False
-            old_exp = curr.get("expires_at_ts", now_ts)
+            old_exp = _cur_exp
             base_ts = max(now_ts, old_exp)
             new_ts = base_ts + (extend_minutes * 60)
             new_exp_str = (datetime.now() + timedelta(minutes=int((new_ts - now_ts)/60))).strftime("%Y-%m-%d %H:%M:%S")
