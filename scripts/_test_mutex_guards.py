@@ -235,6 +235,64 @@ def main():
         finally:
             nm._pid_alive = _orig_alive
 
+
+        # ---- 10. 回收时「放回去」绝不覆盖第三方新锁 ----
+        # 为什么单独立一条：_reclaim_replace 在「移走的不是核对过的那把」时必须把
+        # 第三方刚写进去的锁原样放回。旧实现用裸 os.link 并吞异常，覆盖与否取决于
+        # 时序，功能测试全绿也看不出来；这里直接把契约钉住。
+        #
+        # 诚实声明：这 4 条是**契约/回归护栏**，不是「修复有判别力」的证明。把
+        # _restore_exclusive 换回旧语义（裸 os.link + pass，退路 lexists+replace）
+        # 跑同一批断言同样全 PASS —— 真实差异在 lexists→replace 的 TOCTOU 窗口，
+        # 以及「link 因非 EEXIST 原因失败时旧实现把锁路径留空」这个洞，单线程
+        # 用例在结构上区分不了；要证明修复得靠多进程并发压制。
+        _payload = b"third-party-new-lock"
+        _foreign = b"someone-elses-lock"
+
+        _s1 = pathlib.Path(tmp) / "restore1.src"
+        _d1 = pathlib.Path(tmp) / "restore1.dst"
+        _s1.write_bytes(_payload)
+        _ok = nm.FileMutex._restore_exclusive(_s1, _d1)
+        check("恢复：目标不存在时写回成功",
+              _ok and _d1.read_bytes() == _payload,
+              "ok=%s content=%r" % (_ok, _d1.read_bytes() if _d1.exists() else b""))
+
+        _s2 = pathlib.Path(tmp) / "restore2.src"
+        _d2 = pathlib.Path(tmp) / "restore2.dst"
+        _s2.write_bytes(_payload)
+        _d2.write_bytes(_foreign)
+        _ok = nm.FileMutex._restore_exclusive(_s2, _d2)
+        check("恢复：目标已被抢入时拒绝覆盖",
+              (not _ok) and _d2.read_bytes() == _foreign,
+              "ok=%s content=%r" % (_ok, _d2.read_bytes()))
+
+        # 硬链接不可用（权限/文件系统受限，或链接本身就是失败原因）时的退路
+        # 同样不许覆盖别人的锁；但目标为空时必须真的写回去，否则锁路径会留空。
+        def _no_link(*_a, **_k):
+            raise OSError("hardlink unavailable")
+
+        _orig_link = nm.os.link
+        try:
+            nm.os.link = _no_link
+            _s3 = pathlib.Path(tmp) / "restore3.src"
+            _d3 = pathlib.Path(tmp) / "restore3.dst"
+            _s3.write_bytes(_payload)
+            _d3.write_bytes(_foreign)
+            _ok = nm.FileMutex._restore_exclusive(_s3, _d3)
+            check("恢复：无硬链接时也不覆盖已存在的锁",
+                  (not _ok) and _d3.read_bytes() == _foreign,
+                  "ok=%s content=%r" % (_ok, _d3.read_bytes()))
+
+            _s4 = pathlib.Path(tmp) / "restore4.src"
+            _d4 = pathlib.Path(tmp) / "restore4.dst"
+            _s4.write_bytes(_payload)
+            _ok = nm.FileMutex._restore_exclusive(_s4, _d4)
+            check("恢复：无硬链接时目标为空仍能写回（不把锁路径留空）",
+                  _ok and _d4.read_bytes() == _payload,
+                  "ok=%s exists=%s" % (_ok, _d4.exists()))
+        finally:
+            nm.os.link = _orig_link
+
     print()
     total = len(PASS) + len(FAIL)
     print("RESULT: %s (%d/%d)" % ("ALL_PASS" if not FAIL else "HAS_FAIL",
