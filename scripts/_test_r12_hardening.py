@@ -33,8 +33,7 @@ def main():
     lk.write_text("", encoding="utf-8")
     try:
         with nm.FileMutex(lk, timeout=0.4):
-            pass
-        ck("空新锁未被抢走", True)
+            ck("空新锁未被抢走", False, "意外获得了锁")
     except TimeoutError:
         ck("空新锁未被抢走", True)
     ck("空新锁仍存在", lk.exists())

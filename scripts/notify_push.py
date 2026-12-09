@@ -199,7 +199,7 @@ def mask_secret(val: str) -> str:
 def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int = 15,
                    strict_200: bool = False, no_redirect: bool = False,
                    strict_2xx_post: bool = False,
-                   want_body: bool = True) -> Tuple[bool, str]:
+                   want_body: bool = True, form: bool = False) -> Tuple[bool, str]:
     """标准 HTTP POST JSON 请求。
 
     三个判据相互独立（审计第 11 轮：混用会把「重定向后的 GET 200」记成发送成功）：
@@ -211,11 +211,14 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
         "Content-Type": "application/json; charset=utf-8",
         "User-Agent": "AutoSkills-MultiChannelHub/2.0"
     }
+    if form:
+        req_headers["Content-Type"] = "application/x-www-form-urlencoded"
     if headers:
         req_headers.update(headers)
 
     try:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        body = (urllib.parse.urlencode(payload).encode("utf-8") if form
+                else json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
         if no_redirect:
             class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -294,25 +297,20 @@ def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通�
         return False, "未配置 Server酱 SendKey"
     url = f"https://sctapi.ftqq.com/{sendkey}.send"
     payload = {"title": title[:100], "desp": desp, "tags": tags}
-    try:
-        data = urllib.parse.urlencode(payload).encode("utf-8")
-        req = urllib.request.Request(url, data=data, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            # 严格 UTF-8：替换式解码会把损坏的响应「修补」成合法 JSON，
-            # 于是字节坏掉的消息也被判成推送成功。
-            raw = resp.read().decode("utf-8")
-        # 与其它渠道同口径：走严格解析（拒绝裸 NaN/Infinity），并对 code 做类型校验。
-        r, why = _parse_confirm(raw, "Server酱")
-        if r is None:
-            return False, why
-        _code = r.get("code")
-        if isinstance(_code, bool) or not isinstance(_code, int):
-            return False, "Server酱响应 code 缺失或类型非法，未能确认是否送达: %s" % raw[:200]
-        if _code == 0:
-            return True, "推送成功 (Server酱)"
-        return False, f"Server酱返回错误: {r.get('message', r)}"
-    except Exception as e:
-        return False, str(e)
+    # 与其它内置渠道同口径：拒绝重定向（否则 302→GET 200 会被记成送达）、
+    # 只认原请求的 200、正文严格 UTF-8 解码（坏字节不能「修补」成成功）。
+    ok, raw = http_post_json(url, payload, strict_200=True, no_redirect=True, form=True)
+    if not ok:
+        return False, raw
+    r, why = _parse_confirm(raw, "Server酱")
+    if r is None:
+        return False, why
+    _code = r.get("code")
+    if isinstance(_code, bool) or not isinstance(_code, int):
+        return False, "Server酱响应 code 缺失或类型非法，未能确认是否送达: %s" % raw[:200]
+    if _code == 0:
+        return True, "推送成功 (Server酱)"
+    return False, f"Server酱返回错误: {r.get('message', r)}"
 
 
 def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -324,7 +322,7 @@ def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "msgtype": "markdown",
         "markdown": {"content": markdown_content}
     }
-    ok, res = http_post_json(url, payload, strict_200=True)
+    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "企业微信")
@@ -349,7 +347,7 @@ def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
             "text": f"【{title}】\n\n{desp}"
         }
     }
-    ok, res = http_post_json(url, payload, strict_200=True)
+    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "飞书")
@@ -399,7 +397,7 @@ def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
             "text": f"### {title}\n\n{desp}"
         }
     }
-    ok, res = http_post_json(target_url, payload, strict_200=True)
+    ok, res = http_post_json(target_url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "钉钉")
@@ -424,7 +422,7 @@ def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "content": desp,
         "template": "markdown"
     }
-    ok, res = http_post_json(url, payload, strict_200=True)
+    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "PushPlus")
@@ -449,7 +447,7 @@ def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "text": f"*{title}*\n\n{desp}",
         "parse_mode": "Markdown"
     }
-    ok, res = http_post_json(url, payload, strict_200=True)
+    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "Telegram")
