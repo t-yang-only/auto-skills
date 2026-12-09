@@ -112,6 +112,10 @@ def main():
         ck("renew 拒绝 NaN", False, "异常 %s" % e)
 
     # 7) 新建租约：超大 TTL 必须在写盘前被拒，不得抛 OverflowError/OSError
+    try:
+        lockf.unlink()          # 清掉上一段故意留的坏锁：它会让严格读取先行拦截
+    except OSError:
+        pass
     for ttl in (10 ** 30, 600_000_000, 0, -5):
         try:
             r = nm.claim_task_atomic(root, "ttl", "C1", task_id="TTL_BAD",
