@@ -684,6 +684,20 @@ def claim_task_atomic(
 
         # 检查涉及的文件是否有其他 Agent 正在修改
         file_list = [f.strip() for f in files.split(",") if f.strip()]
+        # 续约（同一 client 重入）要继承上一轮的文件占用：只有在**确定最终清单之后**
+        # 做冲突检查，才能挡住「不带 --files 重新认领」绕过他人占用的情形
+        # （评审实测：旧租约过期、他人先占 ./X.py 后，原 client 不带 --files 仍能
+        # 重新占住 x.py，两把锁同时生效）。
+        _prev = None
+        try:
+            if task_lock_file.exists():
+                _x = json.loads(task_lock_file.read_text(encoding="utf-8"))
+                if str(_x.get("client") or "") == str(client):
+                    _prev = _x
+        except Exception:
+            _prev = None
+        if _prev is not None and not file_list and isinstance(_prev.get("files"), list):
+            file_list = [x for x in _prev["files"] if isinstance(x, str)]
         # 无论本次是否声明了文件，都先严格读一遍锁目录：自己这个 task 的旧锁若是
         # 「无法确认」状态（NaN/坏 JSON/坏编码），直接覆盖等于替别人释放占用。
         all_claims, claim_problems = read_task_claims_strict(locks_dir)
@@ -741,14 +755,6 @@ def claim_task_atomic(
         # 同一个人变成两个 Agent），保留没被重新声明的文件清单（否则一次不带
         # --files 的续约会静默放开原本占着的文件），到期时间只能前进不能后退
         # （否则用更短的 ttl 续约反而缩短了自己的租约）。
-        _prev = None
-        try:
-            if task_lock_file.exists():
-                _p = json.loads(task_lock_file.read_text(encoding="utf-8"))
-                if str(_p.get("client") or "") == str(client):
-                    _prev = _p
-        except Exception:
-            _prev = None
         if _prev is not None:
             agent_id = _prev.get("holder_id") or agent_id
             try:
@@ -757,11 +763,11 @@ def claim_task_atomic(
                 pass
             if not file_list and isinstance(_prev.get("files"), list):
                 file_list = [x for x in _prev["files"] if isinstance(x, str)]
-            if force:
-                # 走到这里说明前面的校验都过了（没有坏锁、没有他人活租约冲突），
-                # 这才该说「正在接管」——原来在验证之前就打印，遇到无关坏锁会出现
-                # 「先说接管、随后被拒」的自相矛盾输出。
-                print("[!] 正在强制接管任务 [%s]（原持有者: %s）..." % (tid, _prev.get("holder_id")))
+            if force and task_lock_file.exists():
+                # _prev 只会在「锁属于本 client」时被设置；能走到这里且锁文件存在、
+                # _prev 为空，才是真的在接管别人。原实现只要 force 就打印「接管」，
+                # 强制续约自己的锁时也会误报。
+                print("[!] 正在强制接管任务 [%s]（原持有者为其他 client）..." % tid)
 
         expire_time = datetime.fromtimestamp(expire_ts)
 
@@ -1134,7 +1140,7 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
     for _key, c in claims.items():
         if now_ts < c.get("expires_at_ts", 0):
             target_files = c.get("files", [])
-            overlap = set(file_list).intersection(set(target_files))
+            overlap = _norm_paths(file_list, root) & _norm_paths(target_files, root)
             if overlap:
                 conflicts.append({
                     "task_id": c.get("task_id") or _key,

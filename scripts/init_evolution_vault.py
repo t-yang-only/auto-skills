@@ -192,7 +192,10 @@ def _finish_private_git(private_remote):
     st_ok, st_out = _git_out(["diff", "--cached", "--name-only", "--"] + _files, EVOLUTION_DIR)
     dirty = bool((st_out or "").strip()) if st_ok else True
     commit_ok, commit_why = True, ""
-    if head_ok and st_ok and (not dirty or not _files):
+    # 已有首个提交时**无条件**跳过提交：这条路径只补远端。否则一旦
+    # `git diff --cached` 失败（st_ok=False），会落进下面的 `git commit --`（无
+    # pathspec），把用户已暂存的任何内容一起提交掉（评审实测提交数 1→2）。
+    if _had_head or (head_ok and st_ok and not dirty):
         # 已有有效 HEAD 且没有待提交的初始化内容：**不要再调 commit**。
         # 否则「没有东西可提交」的 rc≠0 会和真正的提交失败混在一起，
         # 而工作区恰好干净时又会把真实失败读成「沿用已有提交」。

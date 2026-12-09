@@ -1251,7 +1251,9 @@ def print_db_status():
                 _set_op_result("status", OP_NOOP, "isolated db absent")
                 return
             import sqlite3 as _sqlite3
-            conn = _sqlite3.connect("file:%s?mode=ro" % str(_iso_path).replace("\\", "/"), uri=True)
+            # 必须用 Path.as_uri()：路径里出现 `#` 时，`file:C:/a#b.db?mode=ro`
+            # 会在 `#` 处截断，打开的是另一个文件且 mode=ro 失效（实测会新建 `with`）。
+            conn = _sqlite3.connect(_iso_path.as_uri() + "?mode=ro", uri=True)
             cur = conn.cursor()
             cur.execute("SELECT sqlite_version(), 'sqlite(isolated)', 'n/a'")
         else:
@@ -1924,7 +1926,9 @@ def print_db_doctor() -> bool:
                 print("=" * 70)
                 return True
             import sqlite3 as _sqlite3
-            conn = _sqlite3.connect("file:%s?mode=ro" % str(_iso_path).replace("\\", "/"), uri=True)
+            # 必须用 Path.as_uri()：路径里出现 `#` 时，`file:C:/a#b.db?mode=ro`
+            # 会在 `#` 处截断，打开的是另一个文件且 mode=ro 失效（实测会新建 `with`）。
+            conn = _sqlite3.connect(_iso_path.as_uri() + "?mode=ro", uri=True)
             # sqlite3.Cursor 不支持上下文管理器（只有 Connection 支持）：沿用
             # `with conn.cursor()` 会让健康库也抛 AttributeError，自检恒返回 1。
             ver = conn.execute("SELECT sqlite_version()").fetchone()[0]

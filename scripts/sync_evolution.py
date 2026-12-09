@@ -149,7 +149,9 @@ def ensure_private_git_repo() -> bool:
         ign = EVOLUTION_DIR / ".gitignore"
         if not ign.exists():
             ign.write_text("\n".join(GITIGNORE_LINES) + "\n", encoding="utf-8")
-        _stage_all(memory_sync_enabled())
+        if not _stage_all(memory_sync_enabled()):
+            print("[ERROR] 暂存面清理失败（凭据可能已进入索引），不创建初始化提交。", file=sys.stderr, flush=True)
+            return False
         run_git_cmd(["commit", "-m", "chore: initialize user private evolution repository"], EVOLUTION_DIR)
         print("[OK] 独立私有 Git 仓库初始化完成！")
     return True
@@ -246,7 +248,7 @@ MEMORY_EXCLUDE_MARK = "# auto-skills: memory/ 跨端同步关闭时的本机排�
 MEMORY_EXCLUDE_PATHSPEC = ":(exclude)memory"
 
 
-def _stage_all(memory_sync_on: bool) -> None:
+def _stage_all(memory_sync_on: bool) -> bool:
     """`git add -A`；关闭记忆同步时用 pathspec 把 memory/ 排出暂存面（对已跟踪文件同样有效）。"""
     args = ["add", "-A"]
     if not memory_sync_on:
@@ -261,6 +263,10 @@ def _stage_all(memory_sync_on: bool) -> None:
     if code != 0:
         print("[!] 从索引移除凭据路径失败：%s" % ((err or out).strip()),
               file=sys.stderr, flush=True)
+        # 摘不掉就必须中止：此时 add -A 已经把凭据放进索引，继续 commit 就等于
+        # 把它们提交并推送出去（评审实测：预先 git add -f 的两个凭据文件确实进了提交）。
+        return False
+    return True
 
 
 def _status_porcelain(memory_sync_on: bool, short: bool = False):
@@ -576,7 +582,9 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
         print("[*] 记忆层跨端同步：已关闭（.evolution/memory/ 仅在本机，不提交不推送）")
 
     print(f"[*] 正在为用户私有进化空间 (.evolution) 执行自动同步与暂存...")
-    _stage_all(memory_sync_on)
+    if not _stage_all(memory_sync_on):
+        _set_sync_state("失败：暂存面清理失败（凭据路径未能从索引移除，已中止）")
+        return False
     # 暂存完成时刻：推送成功后回填项目登记回执时以它为截止上界，
     # 免得把「git add 之后才写进来的事件」也标成已推送（那会让云端事实看起来更完整）。
     staged_at = datetime.now().astimezone().isoformat(timespec="seconds")
