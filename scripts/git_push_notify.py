@@ -88,7 +88,14 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
         if parts:
             stat_line = "改动：" + " / ".join(parts)
 
-    summary = commit_msg.strip()
+    # 提交说明是**自由文本**，会经微信通知外发。按外发契约（codex 第 14 轮裁决）
+    # 不猜边界：交给 redact_for_notify 判定，不可判就整条隐去，绝不部分遮蔽。
+    try:
+        from sync_evolution import redact_for_notify as _rf
+        _safe_commit = _rf(commit_msg, 300)
+    except Exception:
+        _safe_commit = "[提交说明含不确定内容，已隐去]"
+    summary = _safe_commit.strip()
     if stat_line:
         summary += "\n" + stat_line
     # 交付物不再自动塞「100% 通过」这类**未经当次验证**的话术
@@ -96,7 +103,7 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
 
     print("[*] 正在发送 Server酱 微信通知...")
     notify_task_complete(
-        task_name=f"Git推送完成 - {commit_msg}",
+        task_name=f"Git推送完成 - {_safe_commit}",
         project_name=project_name,
         summary=summary,
         deliverables=deliverables,

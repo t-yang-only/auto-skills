@@ -176,12 +176,12 @@ def main():
                "token: first, DEMOONLY",
                "token:'first DEMOONLY'",
                'token: "a\\"b DEMOONLY"'):
-        _out = se.redact_for_notify(_s, 300)
+        _out = se.mask_debug(_s, 300)
         ck("整段遮蔽 %s" % _s[:18], "DEMOONLY" not in _out, _out)
     _bs = "\\" * 3
     _multi = "{" + _bs + '"password' + _bs + '":' + _bs + '"first DEMOONLY' + _bs + '"' + "}"
     ck("整段遮蔽 三反斜杠转义",
-       "DEMOONLY" not in se.redact_for_notify(_multi, 300))
+       "DEMOONLY" not in se.mask_debug(_multi, 300))
     for _s, _mark in (
             ('{"Authorization": "Basic dXNlcjpwYXNz"}', "dXNlcjpwYXNz"),
             ("{'Authorization': 'Basic dXNlcjpwYXNz'}", "dXNlcjpwYXNz"),
@@ -201,47 +201,47 @@ def main():
             ('https://user:p%40ss@host', "ss@host"),
             ('https://user:p%40ss%40host', "p%40"),
             ('https://user:p%2FSYNTH_DEPTH%2540host', "SYNTH_DEPTH")):
-        ck("脱敏 %s" % _s[:20], _mark not in se.redact_for_notify(_s, 300))
+        ck("脱敏 %s" % _s[:20], _mark not in se.mask_debug(_s, 300))
     ck("已闭合引号保留尾随文本",
-       "tail" in se.redact_for_notify('token: "closed" tail', 300))
+       "tail" in se.mask_debug('token: "closed" tail', 300))
     ck("等号写法保留尾随文本",
-       "tail" in se.redact_for_notify('token="closed" tail', 300))
+       "tail" in se.mask_debug('token="closed" tail', 300))
     # 混排编码 @（%40 与 %2540 都在）解码后含空格：整条 URL 尾巴必须吞掉
     for _s in ("https://u:p%40LEAK%20TAIL%2540host/p",
                "https://u:p%2540LEAK%20TAIL%40host/p"):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("混排编码 userinfo %s" % _s[8:26], "LEAK" not in _o and "TAIL" not in _o, _o)
     # 已闭合的多行值：只遮值，保留同行尾文与后续正常行
-    _o = se.redact_for_notify('token: "a\nb" tail\nNEXT_NORMAL', 300)
+    _o = se.mask_debug('token: "a\nb" tail\nNEXT_NORMAL', 300)
     ck("多行闭合值保留后续行", "NEXT_NORMAL" in _o and "tail" in _o, repr(_o))
     # 多重编码的未闭合引号：遮值但不吞后面的 key=value 行
     for _s in ("token: %2522DEMO\nNORMAL=ok", "token: %252522DEMO\nNORMAL=ok"):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("多重编码不吞正常行 %s" % _s[:14], "DEMO" not in _o and "NORMAL=ok" in _o, repr(_o))
     # 解码换行把 URL 切成两行、以及值续行（codex 第 9 轮）
     for _s in ("https://u:p%2540MARK%250ATAIL%40host/p\nKEEP=ok",
                "https://u:p%250AMARK%2540host/p\nKEEP=ok"):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("解码换行 URL %s" % _s[8:22], "MARK" not in _o and "TAIL" not in _o and "KEEP=ok" in _o, repr(_o))
-    _o = se.redact_for_notify("token: %2522first%250AFRAGMENT=DEMO_VALUE\nKEEP=ok", 300)
+    _o = se.mask_debug("token: %2522first%250AFRAGMENT=DEMO_VALUE\nKEEP=ok", 300)
     ck("编码换行值续行", "FRAGMENT" not in _o and "KEEP=ok" in _o, repr(_o))
 
     # 裸值（不带引号）同样会被编码换行切开：解码后第二行不是 kv 行，必须一起遮蔽；
     # 但下一条真赋值（KEEP=ok）必须留下 —— 两个方向都断言，否则「吞多了」看不出。
     for _s in ("token: A%0ASECRETTAIL", "token: A%250ASECRETTAIL"):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("裸值编码换行 %s" % _s[7:22], "SECRETTAIL" not in _o, repr(_o))
-    _o = se.redact_for_notify("token: A%250ASECRETTAIL\nKEEP=ok", 300)
+    _o = se.mask_debug("token: A%250ASECRETTAIL\nKEEP=ok", 300)
     ck("裸值编码换行不吞下一条赋值",
        "SECRETTAIL" not in _o and "KEEP=ok" in _o, repr(_o))
-    _o = se.redact_for_notify('token: "first\nNEXT="ok"\nEND=ok', 300)
+    _o = se.mask_debug('token: "first\nNEXT="ok"\nEND=ok', 300)
     ck("下一条赋值不当闭引号", "first" not in _o and 'NEXT="ok"' in _o and "END=ok" in _o, repr(_o))
-    _o = se.redact_for_notify("token:\nKEEP=ok\nNEXT=ok", 300)
+    _o = se.mask_debug("token:\nKEEP=ok\nNEXT=ok", 300)
     ck("空值不吞下一行", "KEEP=ok" in _o and "NEXT=ok" in _o, repr(_o))
     # 裸值（无引号）的编码换行续行：%0A 之后的尾巴不能落成活文本（codex 第 10 轮 #6）
     for _s in ("token: DEMOBARE%0ABARETAIL\nKEEP=ok",
                "token: DEMOBARE%250ABARETAIL\nKEEP=ok"):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("裸值编码换行续行 %s" % _s[:18],
            "BARETAIL" not in _o and "KEEP=ok" in _o, repr(_o))
     ck("remote_display 隐藏编码 @",
@@ -253,50 +253,121 @@ def main():
     ck("远端摘要保留干净主机名", _o == "https://host.example", repr(_o))
     for _s in ("https://u:ALPHA%0ABETA%0AGAMMA@host.example/repo",
                "https://u:ALPHA%250ABETA%250AGAMMA%40host.example/repo"):
-        _o = se.redact_for_notify(_s, 400)
+        _o = se.mask_debug(_s, 400)
         ck("URL 凭据多段编码换行 %s" % _s[8:16],
            "ALPHA" not in _o and "BETA" not in _o and "GAMMA" not in _o, repr(_o))
-    _o = se.redact_for_notify('{"token": "A%22MARK"}', 300)
+    _o = se.mask_debug('{"token": "A%22MARK"}', 300)
     ck("解码引号不提前闭合", "MARK" not in _o, repr(_o))
-    _o = se.redact_for_notify("https://host.example/repo?token=ALPHA%0AX=ONE%0AY=MARK", 300)
+    _o = se.mask_debug("https://host.example/repo?token=ALPHA%0AX=ONE%0AY=MARK", 300)
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 15 轮：判据漏口
+    _o = se.redact_for_notify('{\n"access_token"\n: "demo-credential"\n}', 300)
+    ck("跨行键名也判为凭据", _o == se._AMBIG_PLACEHOLDER, repr(_o))
+    for _s in ("ordinary%0Dsecond field", "ordinary%FF", "ordinary%ZZ"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("编码形态不外发解码结果 %s" % _s[:12],
+           _o in (se._AMBIG_PLACEHOLDER, _s), repr(_o))
+    ck("普通转义原样保留", se.redact_for_notify("done%20ok", 300) == "done%20ok",
+       repr(se.redact_for_notify("done%20ok", 300)))
+    for _u in ("https://first@DEMO/path@host.example/repo", "https://demo credential/path"):
+        ck("远端主机不可判即隐去 %s" % _u[:18],
+           "demo" not in se.remote_display(_u).lower(), repr(se.remote_display(_u)))
+
+    # 外发契约（codex 第 14 轮裁决）：自由文本含凭据形态或编码边界不确定 -> 整条隐去
+    for _s in ('token: "x" tail', "https://u:p@host.example/repo",
+               "https://example.com/repo?token=ABC", "commit by ops@example.com",
+               "token: DEMOBARE%0ABARETAIL\nKEEP=ok"):
+        ck("外发整条隐去 %s" % _s[:16],
+           se.redact_for_notify(_s, 400) == se._AMBIG_PLACEHOLDER,
+           repr(se.redact_for_notify(_s, 400)))
+    for _s in ("同步完成：无变更", "GitHub 返回 403 rate limited", "refactor: rename helper"):
+        ck("干净文本原样外发 %s" % _s[:12],
+           se.redact_for_notify(_s, 400) == _s, repr(se.redact_for_notify(_s, 400)))
+
+    # agy 第 13 轮三条
+    for _s in ("https://u:PART1%0APART2%40PART3%0APART4@host.example/repo",
+               "https://u:p@PART1%0APART2%40PART3%0APART4@host.example/repo",
+               "https://u:L1%0AL2%0AL3%0AL4%0AL5%0AL6%0AL7%0AL8@host.example/repo",
+               "https://u:PART1%0Ahttp://fake%0ASECRET_TAIL@host.example/repo"):
+        _o = se.mask_debug(_s, 400)
+        ck("多段/多@/scheme 片段仍吞 %s" % _s[8:20],
+           "PART1" not in _o and "PART4" not in _o and "SECRET_TAIL" not in _o
+           and "L7" not in _o, repr(_o))
+    _o = se.mask_debug('token: "A%22%20B\nSECRET_LEAK"', 300)
+    ck("跨行编码引号不提前闭合", "SECRET_LEAK" not in _o and " B" not in _o, repr(_o))
+    ck("多重编码远端地址整条隐去",
+       "SECRET_USER" not in se.remote_display(
+           "https://SECRET_USER/PRIV%25252525252540host.example/repo"),
+       repr(se.remote_display("https://SECRET_USER/PRIV%25252525252540host.example/repo")))
+
+    # codex 第 13 轮三条：收紧过度遮蔽
+    _o = se.mask_debug('{"token":"demo","status":"failed"}', 300)
+    ck("紧凑 JSON 保留后续字段",
+       "demo" not in _o and '"status":"failed"' in _o, repr(_o))
+    _o = se.mask_debug("https://example.com/repo\nstatus=failed\ncontact=ops@example.com", 400)
+    ck("邮箱不当 URL 凭据",
+       "status=failed" in _o and "ops@example.com" in _o, repr(_o))
+    _o = se.mask_debug("https://u:p@example.com/repo\nstatus=failed\ncontact=ops@example.com", 400)
+    ck("首行已完整时只遮首行",
+       "status=failed" in _o and "ops@example.com" in _o, repr(_o))
+    _o = se.mask_debug('token="demo" status=failed message=a%0Ab', 400)
+    ck("同行别的字段的编码换行不连坐",
+       "demo" not in _o and "status=failed" in _o and "message" in _o, repr(_o))
+
+    # agy 第 12 轮两条回归
+    _o = se.remote_display("https://user/PRIV@host.example/repo")
+    ck("远端摘要隐藏 path 里的 @", "PRIV" not in _o and "user" not in _o, repr(_o))
+    _o = se.mask_debug("https://u:p@ALPHA%0ABETA%0AGAMMA@host.example/repo", 400)
+    ck("首行含 @ 也吞多段", "BETA" not in _o and "GAMMA" not in _o, repr(_o))
+
+    # codex 第 12 轮三条
+    for _s in ("https://u:DEMO_LEFT%0A%0ADEMO_RIGHT@example.com/repo",
+               "https://u:DEMO_LEFT%0Afoo=DEMO_MID%0ADEMO_RIGHT@example.com/repo"):
+        _o = se.mask_debug(_s, 400)
+        ck("URL 空行/kv 形续行仍吞 %s" % _s[8:22],
+           "DEMO_LEFT" not in _o and "DEMO_RIGHT" not in _o and "DEMO_MID" not in _o, repr(_o))
+    _o = se.mask_debug('{"token":"A%22%20DEMO_TAIL"}', 300)
+    ck("编码引号后跟空格不提前闭合", "DEMO_TAIL" not in _o, repr(_o))
+    _o = se.mask_debug("https://example.com/?token=%22A%22%26DEMO_TAIL%22", 300)
+    ck("query 编码引号不提前闭合", "DEMO_TAIL" not in _o, repr(_o))
+    _o = se.mask_debug("https://example.com/?token=DEMO\nstatus=failed\nmessage=a%0Ab", 400)
+    ck("编码换行不吞别的字段",
+       "status=failed" in _o and "message" in _o and "DEMO" not in _o, repr(_o))
+
     # agy 第 11 轮：key 本身就是凭据参数名 + query 带引号形态
     for _s in ('key="SECRET_VAL"', "https://example.com/api?x=1&key=%22SECRET_VAL%22",
                'https://example.com/api?key=abc"SECRET_VAL'):
-        _o = se.redact_for_notify(_s, 300)
+        _o = se.mask_debug(_s, 300)
         ck("key 参数遮蔽 %s" % _s[-24:], "SECRET_VAL" not in _o, repr(_o))
     # 十六进制数字本身被编码的换行
     for _s in ("token: DEMOBARE%25%30%41FRAGMENT=BARETAIL\nKEEP=ok",
                "token: %2522first%25%30%41FRAGMENT=DEMO_VALUE\nKEEP=ok"):
-        _o = se.redact_for_notify(_s, 400)
+        _o = se.mask_debug(_s, 400)
         ck("编码十六进制的换行 %s" % _s[7:21],
            "FRAGMENT" not in _o and "BARETAIL" not in _o and "DEMO_VALUE" not in _o
            and "KEEP=ok" in _o, repr(_o))
     # 下一行用冒号赋值的键也算「新键」
-    _o = se.redact_for_notify('token: "first\nNEXT: "ok"\nEND=ok', 300)
+    _o = se.mask_debug('token: "first\nNEXT: "ok"\nEND=ok', 300)
     ck("冒号键不当闭引号", "first" not in _o and 'NEXT: "ok"' in _o and "END=ok" in _o, repr(_o))
     # 转义形态值内部的「转义反斜杠 + 引号」
-    _o = se.redact_for_notify('{\\"password\\":\\"a\\\\\\"b SECRET_TAIL\\"}', 300)
+    _o = se.mask_debug('{\\"password\\":\\"a\\\\\\"b SECRET_TAIL\\"}', 300)
     ck("转义形态不吃一半", "SECRET_TAIL" not in _o, repr(_o))
     # 含 @ 的续行即使形似 kv 也要吞
     for _s in ("https://user:SECRET%0Ax=1@example.com/repo",
                "https://user:SECRET%0Aline1%0Aline2@example.com/repo"):
-        _o = se.redact_for_notify(_s, 400)
+        _o = se.mask_debug(_s, 400)
         ck("kv 形续行仍吞 @ %s" % _s[8:20], "SECRET" not in _o, repr(_o))
-    # 看板首列显示 task_id 而不是复合键（`TID1#task_TID1.json`）。
-    # 断言必须读回写出的文件：refresh_board_markdown 只写文件、没有返回值——
-    # 第 12 轮改成取返回值后，这条在 main 上恒为假（假红），且引用了后方才创建的
-    # task_badneighbor fixture。这里恢复成「造锁 → 刷新 → 读文件」。
-    _board = nm.get_agent_paths(root)[0] / "任务认领表.md"
+    # 看板首列显示 task_id 而不是复合键（`TID1#task_TID1.json`）
     _good = locks / "task_TID1.json"
     _good.write_text(json.dumps({
         "task_id": "TID1", "task_name": "示例任务", "holder_id": "holder-a",
         "claimed_at": "2026-01-01 00:00:00", "expires_at": "2100-01-01 00:00:00",
         "expires_at_ts": 4102444800, "files": ["a.py"]}), encoding="utf-8")
     nm.refresh_board_markdown(nm.get_agent_paths(root)[0], locks)
-    _bd = _board.read_text(encoding="utf-8", errors="replace")
+    _bd = (nm.get_agent_paths(root)[0] / "任务认领表.md").read_text(
+        encoding="utf-8", errors="replace")
     _head = _bd.split("无法确认")[0]
     ck("看板首列不显示复合键",
        "| TID1 |" in _head and "task_TID1.json" not in _head, repr(_head[-160:]))
