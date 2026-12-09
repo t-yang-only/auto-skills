@@ -159,16 +159,24 @@ def _finish_private_git(private_remote):
             return any(_x.is_file() for _x in _p.rglob("*"))
         return False
 
-    _owned = tuple(x for x in _owned if _trackable(EVOLUTION_DIR / x))
-    for _rel in _owned:
+    # 提交面只认「本轮自己写入的明确文件」：把目录交给 `git commit -- <dir>` 会把
+    # 目录里用户的未暂存改动一起带上，且索引里没有条目时整次 commit 直接失败。
+    _files = [x for x in ("README.md", "profile/user_habits.yaml")
+              if (EVOLUTION_DIR / x).is_file()]
+    for _rel in _files:
         ok, why = _git_run(["add", "--", _rel], EVOLUTION_DIR)
         if not ok:
             return False, "Git 初始化未完成（暂存失败）：" + why
+    # info/exclude 只挡未跟踪文件；已跟踪/已暂存的凭据必须从索引里摘掉。
+    for _rel in ("secrets", "obsidian_sync/config.json"):
+        _git_run(["rm", "-r", "--cached", "--ignore-unmatch", "--", _rel], EVOLUTION_DIR)
+    if not _files:
+        return False, "Git 初始化未完成（没有可提交的初始化文件）"
 
     head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
     # 只认「自有路径里已暂存的差异」：未跟踪文件（如用户放进 secrets/ 的凭据）
     # 不该把仓库判成脏；用户自己 git add 的其它文件也必须留在暂存区、不被本向导带走。
-    st_ok, st_out = _git_out(["diff", "--cached", "--name-only", "--"] + list(_owned), EVOLUTION_DIR)
+    st_ok, st_out = _git_out(["diff", "--cached", "--name-only", "--"] + _files, EVOLUTION_DIR)
     dirty = bool((st_out or "").strip()) if st_ok else True
     commit_ok, commit_why = True, ""
     if head_ok and st_ok and not dirty:
@@ -179,7 +187,7 @@ def _finish_private_git(private_remote):
     else:
         # 带 pathspec：只提交自有路径，用户已暂存的其它文件仍留在暂存区。
         commit_ok, commit_why = _git_run(
-            ["commit", "-m", "chore: init private evolution vault", "--"] + list(_owned),
+            ["commit", "-m", "chore: init private evolution vault", "--"] + _files,
             EVOLUTION_DIR
         )
         head_ok, _ = _git_run(["rev-parse", "--verify", "HEAD"], EVOLUTION_DIR)
