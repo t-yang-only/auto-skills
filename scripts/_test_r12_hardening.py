@@ -262,6 +262,13 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 17 轮：所有 Unicode 行/段分隔符都要算行边界
+    for _s in ("ordinary%E2%80%A8second field", "ordinary%E2%80%A9second field",
+               "ordinary%0Bsecond field", "ordinary%0Csecond field",
+               "ordinary%C2%85second field"):
+        _o = se.redact_for_notify(_s, 300)
+        ck("其它行分隔符也算边界 %s" % _s[8:20], _o == se._AMBIG_PLACEHOLDER, repr(_o))
+
     # codex 第 16 轮（PR #5）三条
     _o = se.redact_for_notify("status: failed\npass\nword=demo-value", 300)
     ck("换行拼开的键名也整条隐去", _o == se._AMBIG_PLACEHOLDER, repr(_o))
