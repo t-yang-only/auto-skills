@@ -174,6 +174,10 @@ def main():
                'token: "a\\"b DEMOONLY"'):
         _out = se.redact_for_notify(_s, 300)
         ck("整段遮蔽 %s" % _s[:18], "DEMOONLY" not in _out, _out)
+    _bs = "\\" * 3
+    _multi = "{" + _bs + '"password' + _bs + '":' + _bs + '"first DEMOONLY' + _bs + '"' + "}"
+    ck("整段遮蔽 三反斜杠转义",
+       "DEMOONLY" not in se.redact_for_notify(_multi, 300))
 
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
