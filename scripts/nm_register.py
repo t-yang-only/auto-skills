@@ -1111,6 +1111,9 @@ def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
         if lock_file.exists():
             try:
                 curr = json.loads(lock_file.read_text(encoding="utf-8"))
+                if not isinstance(curr, dict):
+                    print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝释放" % tid)
+                    return False
                 holder = curr.get("holder_id", "")
                 _lk = str(curr.get("lease_id") or "")
                 if _lk:
@@ -1361,6 +1364,9 @@ def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
 
         try:
             curr = json.loads(lock_file.read_text(encoding="utf-8"))
+            if not isinstance(curr, dict):
+                print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝续期" % tid)
+                return False
             _lk = str(curr.get("lease_id") or "")
             if _lk:
                 if not lease:
@@ -1442,7 +1448,8 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
     conflicts = []
 
     for _key, c in claims.items():
-        if now_ts < c.get("expires_at_ts", 0):
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp) and now_ts < float(_exp):
             target_files = c.get("files", [])
             overlap = _norm_paths(file_list, root) & _norm_paths(target_files, root)
             if overlap:
@@ -1471,7 +1478,8 @@ def cmd_whoami(root: Path):
 
     active_locks = []
     for tid, c in claims.items():
-        if now_ts < c.get("expires_at_ts", 0):
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp) and now_ts < float(_exp):
             active_locks.append(c)
 
     print("\n" + "=" * 70)
@@ -1519,8 +1527,14 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
 
     rows = []
     for tid, c in claims.items():
-        is_active = now_ts < c.get("expires_at_ts", 0)
-        status = "🟢 执行中" if is_active else "⌛ 租约已超时"
+        _exp = c.get("expires_at_ts")
+        if _valid_ts(_exp):
+            is_active = now_ts < float(_exp)
+            status = "🟢 执行中" if is_active else "⌛ 租约已超时"
+        else:
+            # 邻锁字段坏了不能让整张看板 500：标记出来，其余行照常渲染。
+            is_active = False
+            status = "⚠️ 锁字段异常"
         files_str = "、".join(c.get("files", [])) or "全局/未限定"
         cells = [
             tid,
@@ -1553,9 +1567,13 @@ def clean_stale_locks(root: Path) -> int:
         for f in locks_dir.glob("task_*.json"):
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-                try:
-                    expires_at = float(data.get("expires_at_ts"))
-                except (TypeError, ValueError):
+                if not isinstance(data, dict):
+                    print("[!] 清理僵尸锁跳过（内容不是对象）：%s" % f, file=sys.stderr)
+                    continue
+                _raw_exp = data.get("expires_at_ts")
+                if _valid_ts(_raw_exp):
+                    expires_at = float(_raw_exp)
+                else:
                     # 字段缺失或不可解析时，**绝不能**当成「早已过期」。
                     # 实测踩过：一个刚创建、只是缺该字段的锁被 gc 立刻删掉，
                     # 还打印「已清理过期僵尸任务锁」—— 而它根本不是僵尸。
