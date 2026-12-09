@@ -262,6 +262,14 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 20 轮：头部 JSON 含空白的 JWT（base64 不以 eyJ 开头）
+    import base64 as _b64t
+    _spaced = "%s.e30.c2ln" % _b64t.urlsafe_b64encode(
+        b'{ "alg": "HS256"}').decode().rstrip("=")  # 头部含空白的 JWT
+    ck("非 eyJ 头的 JWT 也隐去",
+       se.redact_for_notify(_spaced, 300) == se._AMBIG_PLACEHOLDER,
+       repr(se.redact_for_notify(_spaced, 300)))
+
     # codex 第 19 轮：短载荷 JWT（payload = {} -> e30）
     for _s in ("eyJhbGciOiJIUzI1NiJ9.e30.c2ln",
                "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.e30.X"):

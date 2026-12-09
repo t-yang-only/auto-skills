@@ -387,6 +387,27 @@ def _redact_once(text: str) -> str:
 _AMBIG_PLACEHOLDER = "[诊断含凭据或编码边界不确定，已整条隐去]"
 
 
+_JWT_SHAPE_RE = re.compile(
+    r"(?<![A-Za-z0-9_\-])([A-Za-z0-9_\-]{2,})\.([A-Za-z0-9_\-]+)\.([A-Za-z0-9_\-]+)")
+
+
+def _looks_like_jwt(text: str) -> bool:
+    """三段点分的 base64url，且头段解出来是 JSON 对象——JWT 的判定不靠前缀。"""
+    if text.count(".") < 2:
+        return False
+    for m in _JWT_SHAPE_RE.finditer(text):
+        _h = m.group(1)
+        try:
+            import base64 as _b64
+            _raw = _b64.urlsafe_b64decode(_h + "=" * (-len(_h) % 4))
+            _dec = _raw.decode("utf-8", "ignore").strip()
+        except Exception:
+            continue
+        if _dec.startswith("{"):
+            return True
+    return False
+
+
 def _has_secret_shape(text: str) -> bool:
     """这段文本里有没有「可能承载凭据」的结构。
 
@@ -415,11 +436,10 @@ def _has_secret_shape(text: str) -> bool:
         return True
     if re.search(r"(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])", text):
         return True
-    # JWT：头段以 base64 的 `{"` 开头（`eyJ`），三段点分。**不设段长下限**——
-    # 载荷是 `{}` 时 base64 只有 `e30` 三字符，要求长段会把整条 JWT 放过去
-    # （codex 第 19 轮用验签合法的 HS256 样本实测）。
-    if re.search(r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{2,}"
-                 r"\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+", text):
+    # JWT：三段点分的 base64url，且**把头段解出来看是不是 JSON**。
+    # 不能锚 `eyJ` 前缀——头部 JSON 里只要有空白（`{ "alg": ...`）编码就不是 `eyJ`
+    # 开头，整条 JWT 会被放过去（codex 第 20 轮）；载荷段也可能很短（`{}` -> `e30`）。
+    if _looks_like_jwt(text):
         return True
     # 自由文本里出现 `@`：可能是 userinfo、也可能是邮箱，二者用户态无法区分，
     # 一律按凭据处理（codex 第 14 轮裁决：边界不确定就整条隐去）。
