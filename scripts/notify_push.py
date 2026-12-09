@@ -33,6 +33,7 @@ notify_push.py — 多渠道消息同步与任务自动化推送总控中心 (Mu
 
 import os
 import sys
+import decimal
 import json
 import time
 import hmac
@@ -208,6 +209,10 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST", headers=req_headers)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # 只接受明确的 200：206/重定向后的页面都会带 body，不能当送达。
+            _st = getattr(resp, "status", None)
+            if _st is not None and int(_st) != 200:
+                return False, "HTTP 状态 %s（只接受 200）" % _st
             # 严格解码：替换式解码会把损坏字节「修补」成合法 JSON，
             # 让协议确认把一次坏响应判成发送成功。
             resp_text = resp.read().decode("utf-8")
@@ -226,10 +231,22 @@ def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
     def _no_constants(name):
         raise ValueError("非标准 JSON 常量: %s" % name)
 
+    def _no_dup(_pairs):
+        _seen = set()
+        for _k, _v in _pairs:
+            if _k in _seen:
+                raise ValueError("响应含重复键: %s" % _k)
+            _seen.add(_k)
+        return dict(_pairs)
+
     try:
         # json.loads 默认接受裸 NaN/Infinity：它们不是合法 JSON，却会让
         # `errcode == 0` 这类判定拿到一个「既非失败也非成功」的怪值。
-        r = json.loads(res, parse_constant=_no_constants)
+        # Decimal 是必需的：`{"code":1e-400}` 用 float 会下溢成 0.0，
+        # 于是「天文数字以外的正值」冒充成功码。
+        r = json.loads(res, parse_constant=_no_constants,
+                       object_pairs_hook=_no_dup,
+                       parse_float=decimal.Decimal, parse_int=decimal.Decimal)
     except Exception:
         return None, "%s返回非 JSON，未能确认是否送达: %s" % (channel, str(res)[:200])
     if not isinstance(r, dict):
@@ -433,9 +450,10 @@ def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     if r is None:
         return False, why
     _code = r.get("code")
-    if isinstance(_code, bool) or not isinstance(_code, int):
+    # Bark 官方的成功业务码是 **200**（不是 0）：按 0 判会把每次成功投递记成失败。
+    if isinstance(_code, bool) or not isinstance(_code, decimal.Decimal):
         return False, "Bark 响应 code 缺失或类型非法，未能确认是否送达: %s" % res[:200]
-    if _code == 0:
+    if _code == 200:
         return True, "Bark 推送成功"
     return False, "Bark 返回错误: %s" % (r.get("message") or r)
 

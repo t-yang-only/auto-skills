@@ -1437,19 +1437,32 @@ def _notify(title: str, body: str) -> None:
         if not key:
             raise RuntimeError("熔断告警已开启但未配置 notifications.serverchan_sendkey（告警不会发出）")
         import decimal
+        import urllib.error
         import urllib.parse
         import urllib.request
         data = urllib.parse.urlencode({"title": title, "desp": body}).encode("utf-8")
         req = urllib.request.Request(
             f"https://sctapi.ftqq.com/{key}.send", data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
-        _resp = urllib.request.urlopen(req, timeout=8)
+        # 绝不跟随重定向：POST 被 302 成 GET 后，正文根本没送到端点，而最终 200
+        # 会让「告警没发出」看起来像送达（codex 第 9 轮实测）。
+        class _NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, _req, _fp, _code, _msg, _hdrs, _newurl):
+                raise RuntimeError("告警端点返回重定向 %s（拒绝跟随）" % _code)
+
+        _opener = urllib.request.build_opener(_NoRedirect)
         try:
-            # 只接受 200：206/重定向/网关错误页都可能带着一段「看起来正常」的 body，
-            # 把部分响应当送达确认比直接报错更危险。
+            _resp = _opener.open(req, timeout=8)
+        except urllib.error.HTTPError as _he:
+            try:
+                _he.close()
+            except Exception:
+                pass
+            raise RuntimeError("HTTP 错误 %s（告警未确认送达）" % _he.code)
+        try:
             _status = getattr(_resp, "status", None)
-            if _status is not None and int(_status) != 200:
-                raise RuntimeError("HTTP 状态 %s（只接受 200 的完整响应）" % _status)
+            if _status is None or int(_status) != 200:
+                raise RuntimeError("HTTP 状态 %s（只接受明确的 200）" % _status)
             _raw = _resp.read()
         finally:
             try:
