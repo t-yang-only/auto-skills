@@ -1428,7 +1428,23 @@ def _notify(title: str, body: str) -> None:
         req = urllib.request.Request(
             f"https://sctapi.ftqq.com/{key}.send", data=data,
             headers={"Content-Type": "application/x-www-form-urlencoded"})
-        urllib.request.urlopen(req, timeout=8).read()
+        _raw = urllib.request.urlopen(req, timeout=8).read()
+        # 只 read() 不看内容等于没送达确认：Server酱 的失败是 HTTP 200 + 业务码非 0，
+        # 坏字节/网关错误页同样不会抛异常。必须严格解码、解析并把非 0 码说清楚，
+        # 否则「告警推送失败」与「告警已送达」在使用者眼里没有区别。
+        try:
+            _text = _raw.decode("utf-8")
+        except UnicodeDecodeError as _de:
+            raise RuntimeError("响应不是合法 UTF-8：%s" % _de)
+        import json as _json
+        try:
+            _obj = _json.loads(_text)
+        except ValueError:
+            raise RuntimeError("响应不是 JSON（前 80 字符）：%r" % _text[:80])
+        _code = _obj.get("code", _obj.get("errno", _obj.get("err_code")))
+        if _code is not None and str(_code).strip() not in ("0", "None", ""):
+            raise RuntimeError("服务端拒绝：code=%s message=%s"
+                               % (_code, _obj.get("message") or _obj.get("errmsg") or ""))
     except Exception as e:
         print("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
               "%s: %s" % (type(e).__name__, e), file=sys.stderr)
