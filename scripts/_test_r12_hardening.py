@@ -374,6 +374,46 @@ def main():
         ck("干净文本原样外发 %s" % _s[:12],
            se.redact_for_notify(_s, 400) == _s, repr(se.redact_for_notify(_s, 400)))
 
+    # 「句子里的邮箱」不是凭据形态：中文通知里 URL 后面跟邮箱时，fail-closed 会把整条
+    # 消息换成占位符，人什么都看不到。六道闸全成立时只中和这一个 `@`（第 26 轮）。
+    for _s in ("请参考 https://example.com/doc 这份文档。有问题联系 ops@example.com 处理。",
+               "见 https://example.com/doc 这份说明。有问题联系 ops@example.com 处理。"):
+        ck("句子里的邮箱照原样外发 %s" % _s[:12], se.redact_for_notify(_s, 400) == _s,
+           repr(se.redact_for_notify(_s, 400)))
+    # 反向：只要有一条闸不成立，仍旧整条隐去（下面每条各自只触发一道闸）
+    for _s in ("见 https://example.com/doc 与 ops@example.com",
+               "请先看 https://example.com/doc 这份说明。登录口令 admin/P@ssw0rd，联系 ops@corp.com",
+               "https://密 X@a.co",
+               "见 https://a.example/b 这份文档。\n有问题联系 ops@c.com",
+               "http://a.co/密 。汉X@a.co",
+               "见 https://a/b 这份文档。联系 ALPHA@internal/repo 处理",
+               "同事 https://a/b 这份文档。联系 ops@x.com 与 ops@y.com",
+               "参考 https://a/b 用户 admin:secret。联系 ops@c.com",
+               "见 https://密 X 这份文档。联系 ops@c.com"):
+        ck("其余 @ 仍旧整条隐去 %s" % _s[:12],
+           se.redact_for_notify(_s, 400) == se._AMBIG_PLACEHOLDER,
+           repr(se.redact_for_notify(_s, 400)))
+    # 中和掉散文邮箱之后，消息会被原样外发 —— 所以「同行/同消息别处藏着凭据」必须
+    # 各自仍整条隐去（这些是 PR 复核时列出的泄漏形状，全部实测为占位符）。
+    for _i, _s in enumerate((
+            "见 https://a/b 这份文档。联系 ops@x.com，口令 admin/P@ssw0rd",
+            "见 https://a/b 这份文档。联系 ops@x.com\nhttps://u:p@host/x",
+            "见 https://a/b 这份文档。联系 ops@x.com\npassword: hunter2",
+            "见 https://a/b 这份文档。联系 ops%40x.com 口令 admin/P@ssw0rd",
+            "见 https://a/b 这份文档。联系 ops@x.com 与 https://u:p@host",
+            "见 https://a/b 这份文档。联系 ops@x.com 密@主机")):
+        ck("中和之后别处凭据仍整条隐去 #%d" % _i,
+           se.redact_for_notify(_s, 400) == se._AMBIG_PLACEHOLDER,
+           repr(se.redact_for_notify(_s, 400)))
+
+    # JWT 判据不能只看「base64 解出来以 { 开头」：`example` 解出来恰好是 `{\x16W`，
+    # 那是随机字节不是 JSON，曾让含 example.com 的文本整条隐去。
+    ck("普通单词不是 JWT", not se._looks_like_jwt("example.com"),
+       repr(se._looks_like_jwt("example.com")))
+    ck("普通主机名不触发隐去", se.redact_for_notify("参考 example.com 这份文档。", 400)
+       == "参考 example.com 这份文档。",
+       repr(se.redact_for_notify("参考 example.com 这份文档。", 400)))
+
     # agy 第 13 轮三条
     for _s in ("https://u:PART1%0APART2%40PART3%0APART4@host.example/repo",
                "https://u:p@PART1%0APART2%40PART3%0APART4@host.example/repo",
