@@ -262,6 +262,16 @@ def main():
     ck("query 参数编码换行整段遮蔽", "MARK" not in _o and "ALPHA" not in _o, repr(_o))
     ck("escape_cell 吃掉回车", "\r" not in nm.escape_cell("alpha\rbeta | gamma"),
        repr(nm.escape_cell("alpha\rbeta | gamma")))
+    # codex 第 16 轮（PR #5）三条
+    _o = se.redact_for_notify("status: failed\npass\nword=demo-value", 300)
+    ck("换行拼开的键名也整条隐去", _o == se._AMBIG_PLACEHOLDER, repr(_o))
+    _o = se.redact_for_notify("ordinary%0Dsecond field", 300)
+    ck("CR 也算行边界", _o == se._AMBIG_PLACEHOLDER, repr(_o))
+    for _u in ("https://demo..example/repo", "https://-demo.example/repo",
+               "https://de\tmo.example/repo"):
+        ck("无效主机名不输出 %s" % _u[8:20],
+           "example" not in se.remote_display(_u), repr(se.remote_display(_u)))
+
     # codex 第 15 轮：判据漏口
     _o = se.redact_for_notify('{\n"access_token"\n: "demo-credential"\n}', 300)
     ck("跨行键名也判为凭据", _o == se._AMBIG_PLACEHOLDER, repr(_o))
