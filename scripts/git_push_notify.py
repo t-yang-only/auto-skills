@@ -118,7 +118,8 @@ def git_commit_push_and_notify(commit_msg: str, project_name: str = "auto-skills
 
     print("[*] 正在发送 Server酱 微信通知...")
     notify_task_complete(
-        task_name=f"Git推送完成 - {_safe_commit}",
+        # 标题只取首行（main 的 #6 口径）：多行说明进标题会把整段塞进推送横幅。
+        task_name=f"Git推送完成 - {_safe_commit.strip().splitlines()[0] if _safe_commit.strip() else ''}",
         project_name=project_name,
         summary=summary,
         deliverables=deliverables,
