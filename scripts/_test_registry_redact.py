@@ -2311,7 +2311,8 @@ def main():
                    + r"*token|private" + _OLD_SEP + r"*token|client" + _OLD_SEP
                    + r"*secret)")
     _OLD_KV = r"\s*[\"'`]?\s*[:=：＝]"
-    _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE, pr._PASS_KEY_RE)
+    _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE, pr._PASS_KEY_RE,
+                pr._STRONG_KEY_TAIL_RE)
     pr._STRONG_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9])(?P<key>" + _OLD_STRONG + r")" + _OLD_KV)
     pr._STRONG_KEY_PREFIXED_RE = _re.compile(
@@ -2319,6 +2320,11 @@ def main():
         + r")s?|(?:" + _OLD_STRONG + r")s)" + _OLD_KV)
     pr._PASS_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
+    # 键名口径要**整体**退回旧版才叫忠实变异：本轮新增的 `_STRONG_KEY_TAIL_RE` 与
+    # 上面三条同属一个契约，只退其中三条会让新守卫兜住、判据变绿（假绿）。
+    pr._STRONG_KEY_TAIL_RE = _re.compile(
+        r"(?i)(?<![A-Za-z0-9_%])(?P<key>[A-Za-z0-9_\-]*?(?:" + _OLD_STRONG
+        + r")s?)" + _OLD_KV)
     try:
         _m54 = [pr._redact(x) for x in ("**password**: M8kP3qZ9xL",
                                         'cfg["password"]=M8kP3qZ9xL',
@@ -2326,7 +2332,7 @@ def main():
                                         "dbpass1=M8kP3qZ9xL")]
     finally:
         (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
-         pr._PASS_KEY_RE) = _save_kv
+         pr._PASS_KEY_RE, pr._STRONG_KEY_TAIL_RE) = _save_kv
     ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
        all(x != W for x in _m54), [x[:24] for x in _m54])
 
@@ -2697,6 +2703,212 @@ def main():
     finally:
         pr._enc_sep_hides_credential = _orig_esh
     ck("M69 只 match 不 search 时 T39-F0 原样", _m69 != W, repr(_m69[:50]))
+
+    # ---------------------------------------------------------------- T40 第二十七轮补遗
+    section("T40 第二十七轮补遗：希腊小写同形 / HTML 命名实体 / 不可见码点 / 变换组合链 / "
+            "保护串长度 / 贴连边界 / 截断 \\xHH")
+
+    # ---- 阻断 1：希腊小写同形（原来只映射了大写） ----
+    for i, _v in enumerate(("toke\u03bd=M8kP3qZ9xL", "ap\u03b9_key=M8kP3qZ9xL")):
+        ck("T40-G%d 希腊小写同形仍判" % i, pr._redact(_v) == W,
+           repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 2：HTML 命名实体（空白 / 零宽 / 结构符） ----
+    for i, (_v, _why) in enumerate((
+            ("password&Tab;=M8kP3qZ9xL", "&Tab;"),
+            ("password&NewLine;=M8kP3qZ9xL", "&NewLine;"),
+            ("pa&ZeroWidthSpace;ssword=M8kP3qZ9xL", "&ZeroWidthSpace;"),
+            ("pa&zwnj;ssword=M8kP3qZ9xL", "&zwnj;"),
+            ("pa&zwj;ssword=M8kP3qZ9xL", "&zwj;"),
+            ("password&lowbar;prod=M8kP3qZ9xL", "&lowbar;"),
+            ("password&lsqb;0&rsqb;=M8kP3qZ9xL", "&lsqb;…&rsqb;"))):
+        ck("T40-H%d 命名实体仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T40-H7 未知命名实体原样（通用名字匹配不得误伤散文）",
+       pr._redact("Tom &notanentity; Jerry 的笔记") == "Tom &notanentity; Jerry 的笔记",
+       repr(pr._redact("Tom &notanentity; Jerry 的笔记")))
+    ck("T40-H8 命名实体表已扩充到 30 个以上", len(pr._HTML_NAMES) >= 30,
+       len(pr._HTML_NAMES))
+
+    # ---- 阻断 3：不可见码点覆盖 ----
+    for i, (_v, _why) in enumerate((
+            ("pa\u034fssword=M8kP3qZ9xL", "U+034F 组合字形连接符"),
+            ("pa\ufe0fssword=M8kP3qZ9xL", "U+FE0F 变体选择符"),
+            ("pa\ufe00ssword=M8kP3qZ9xL", "U+FE00 变体选择符"))):
+        ck("T40-I%d 不可见码点仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T40-I3 普通文本里 U+034F 不改变输出",
+       pr._redact("部署说明\u034f完成") == "部署说明\u034f完成",
+       repr(pr._redact("部署说明\u034f完成")))
+
+    # ---- 阻断 4：变换组合链（单一变换都不认，链才认） ----
+    _T40_X = (
+        ("\uff50\uff41\u200bssword=M8kP3qZ9xL", "全角 + 零宽",
+         ("pa\u200bssword=M8kP3qZ9xL", "\uff50\uff41ssword=M8kP3qZ9xL")),
+        ("pa\u200b%7\n3sword=M8kP3qZ9xL", "零宽 + 折行劈开转义",
+         ("pa%7\n3sword=M8kP3qZ9xL", "pa\u200bssword=M8kP3qZ9xL")),
+        ("\uff50%6\\\n1ssword=M8kP3qZ9xL", "全角 + 续行反斜杠 + 折行转义",
+         ("p%61ssword=M8kP3qZ9xL", "\uff50assword=M8kP3qZ9xL")),
+        ("\uff50\uff41\\\nssword=M8kP3qZ9xL", "全角 + 续行反斜杠",
+         ("pa\\\nssword=M8kP3qZ9xL", "\uff50\uff41ssword=M8kP3qZ9xL")),
+    )
+    for i, (_v, _why, _singles) in enumerate(_T40_X):
+        ck("T40-X%d 组合形状仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+        # 单一变换形状由老变体覆盖（链不是它们的唯一守卫）；组合形状只有链能管。
+        ck("T40-X%db 单一变换形状仍由老变体覆盖" % i,
+           all(pr._redact(_s) == W for _s in _singles),
+           [repr(pr._redact(_s))[:24] for _s in _singles])
+
+    # ---- 非阻断 3：变换入口校验保护串长度（等长错位必须报错，不能静默补 0） ----
+    for _fn in (pr._strip_invisible_tracked, pr._flatten_tracked,
+                pr._flatten_bs_tracked):
+        _raised = False
+        try:
+            _fn("abc", "0")
+        except ValueError:
+            _raised = True
+        ck("T40-P %s 保护串过短必须报错（不得静默补 0）" % _fn.__name__,
+           _raised, _raised)
+
+    # ---- 非阻断 2：贴连令牌的左边界（≥8 位字母数字才认） ----
+    ck("T40-B0 7 位前缀贴连不判",
+       not pr._TOKEN_GLUED_RE.search("xxxxxxxsk-LEAK1234567890"),
+       repr(pr._TOKEN_GLUED_RE.search("xxxxxxxsk-LEAK1234567890")))
+    ck("T40-B1 8 位前缀贴连判",
+       bool(pr._TOKEN_GLUED_RE.search("xxxxxxxxsk-LEAK1234567890")),
+       repr(pr._TOKEN_GLUED_RE.search("xxxxxxxxsk-LEAK1234567890")))
+    ck("T40-B2 词干贴连不误伤（disk-/task- 只有 3~4 位）",
+       pr._redact("disk-usage-report-2026") == "disk-usage-report-2026",
+       repr(pr._redact("disk-usage-report-2026")))
+    ck("T40-B3 长串贴连仍判（起点钉在串首，不随长度二次增长）",
+       bool(pr._TOKEN_GLUED_RE.search("a" * 2048 + "sk-LEAK1234567890")),
+       "matched")
+
+    # ---- 非阻断 4：截断不得把 \xHH 切成半个 ----
+    _raw40 = "x" * 298 + "\\x41" + "tail"
+    _out40 = pr._redact(_raw40, 300)
+    ck("T40-T0 截断后不以字面 \\x 结尾", not _out40.endswith("\\x"),
+       repr(_out40[-12:]))
+    ck("T40-T1 截断结果二次处理幂等", pr._redact(_out40, 300) == _out40,
+       repr(pr._redact(_out40, 300)[-12:]))
+
+    # ---- 落盘：四条 ----
+    pr.register_event("note", project={"path": str(_WORK / "r29t-1")},
+                      note="toke\u03bd=M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r29t-2")},
+                      note="pa&ZeroWidthSpace;ssword=M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r29t-3")},
+                      note="\uff50\uff41\u200bssword=M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r29t-4")},
+                      nm={"dbpass": "pa\u034fssword=M8kP3qZ9xL"})
+    for _nm in ("r29t-1", "r29t-2", "r29t-3", "r29t-4"):
+        _blob40 = json.dumps(_events_for(_nm), ensure_ascii=False)
+        ck("T40 落盘：%s 明文未进事件" % _nm,
+           "M8kP3qZ9xL" not in _blob40, _blob40[:140])
+
+    # ---- 变异自检：每条只证明对应判据不是自伤 ----
+    # M70：希腊小写映射去掉 ν / ι。
+    _orig_conf40 = pr._CONFUSABLE
+    pr._CONFUSABLE = {k: v for k, v in _orig_conf40.items()
+                      if k not in (0x03BD, 0x03B9)}
+    try:
+        _m70 = [pr._redact(v) for v in ("toke\u03bd=M8kP3qZ9xL",
+                                        "ap\u03b9_key=M8kP3qZ9xL")]
+    finally:
+        pr._CONFUSABLE = _orig_conf40
+    ck("M70 去掉希腊小写映射时 T40-G0/G1 原样", all(x != W for x in _m70),
+       [x[:24] for x in _m70])
+
+    # M71：命名实体表退回旧版 11 个。
+    _orig_names = pr._HTML_NAMES
+    pr._HTML_NAMES = dict(list(_orig_names.items())[:11])
+    try:
+        _m71 = [pr._redact(v) for v in ("password&Tab;=M8kP3qZ9xL",
+                                        "pa&ZeroWidthSpace;ssword=M8kP3qZ9xL")]
+    finally:
+        pr._HTML_NAMES = _orig_names
+    ck("M71 实体表退回旧版时 T40-H0/H2 原样", all(x != W for x in _m71),
+       [x[:30] for x in _m71])
+
+    # M72：不可见码点去掉 U+034F 与变体选择符。
+    _orig_inv40 = pr._INVISIBLE_RE
+    pr._INVISIBLE_RE = re.compile(
+        "[\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+        "\u202a-\u202e\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb]")
+    try:
+        _m72 = pr._redact("pa\u034fssword=M8kP3qZ9xL")
+    finally:
+        pr._INVISIBLE_RE = _orig_inv40
+    ck("M72 去掉 U+034F 时 T40-I0 原样", _m72 != W, repr(_m72[:40]))
+
+    # M73：链上的「剥不可见」步骤置恒等 → 组合形状（全角 + 零宽）不再隐去。
+    _orig_strip40 = pr._strip_invisible_tracked
+    pr._strip_invisible_tracked = lambda s, prot: (s, prot)
+    try:
+        _m73 = pr._redact("\uff50\uff41\u200bssword=M8kP3qZ9xL")
+    finally:
+        pr._strip_invisible_tracked = _orig_strip40
+    ck("M73 链上剥不可见步骤失效时 T40-X0 原样（证明链不是自伤判据）",
+       _m73 != W, repr(_m73[:40]))
+
+    # M74：链上的「拼行」步骤失效 → 组合形状（零宽 + 折行劈开转义）不再隐去。
+    _orig_flat40 = pr._FLATTEN_RE
+    pr._FLATTEN_RE = re.compile(r"(?!)")
+    try:
+        _m74 = pr._redact("pa\u200b%7\n3sword=M8kP3qZ9xL")
+    finally:
+        pr._FLATTEN_RE = _orig_flat40
+    ck("M74 链上拼行步骤失效时 T40-X1 原样（证明链不是自伤判据）",
+       _m74 != W, repr(_m74[:40]))
+
+    # M75：贴连令牌去掉左边界。**这是纯性能守卫**（codex 第二十七轮非阻断观察 2）——
+    # 新旧两条式在行为上等价（左边界只把匹配起点钉在串首，省掉同一串上每个位置的重试），
+    # 所以不能断言「去掉边界后行为不同」。判据改为等价性 + 计时观察：行为必须一致，
+    # 且长串上带边界的版本不得更慢。计时只作观察，不作硬断言（机器抖动会假红）。
+    _orig_glued = pr._TOKEN_GLUED_RE
+    _no_boundary = re.compile(
+        r"[A-Za-z0-9]{8,}(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+        r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,}|xoxo-[A-Za-z0-9\-]{8,}"
+        r"|glpat-[A-Za-z0-9_\-]{8,})",
+        re.I)
+    _shapes = ("a" * 2048 + "sk-LEAK1234567890",
+               "abxxxxxxxxsk-LEAK1234567890",
+               "xxxxxxxsk-LEAK1234567890",
+               "sk-LEAK1234567890",
+               "abcdefghglpat-LEAK1234567890")
+    try:
+        _m75_new = [bool(_orig_glued.search(_x)) for _x in _shapes]
+        _m75_old = [bool(_no_boundary.search(_x)) for _x in _shapes]
+        import time as _t75
+        _big = "a" * 2048 + "sk-LEAK1234567890"
+        _t0 = _t75.perf_counter()
+        for _ in range(20):
+            _orig_glued.search(_big)
+        _t_new = _t75.perf_counter() - _t0
+        _t0 = _t75.perf_counter()
+        for _ in range(20):
+            _no_boundary.search(_big)
+        _t_old = _t75.perf_counter() - _t0
+    finally:
+        pr._TOKEN_GLUED_RE = _orig_glued
+    ck("M75 左边界是纯性能守卫：五条形状上新旧判定完全一致",
+       _m75_new == _m75_old, [_m75_new, _m75_old])
+    ck("M75b 8 位与 7 位前缀的分界在两条式上相同（边界不改变行为）",
+       _m75_new[1] is True and _m75_new[2] is False, _m75_new[:3])
+    ck("M75c 长串上带左边界不得更慢（计时仅作观察）",
+       _t_new <= _t_old * 3 + 0.05, [_t_new, _t_old])
+
+    # M76：截断回退缺 \xHH 分支 → 以字面 \x 结尾。
+    _raw76 = "x" * 298 + "\\x41" + "tail"
+    _cut76 = 300
+    while _cut76 > 0 and (re.search(r"%[0-9A-Fa-f]?$", _raw76[:_cut76])
+                          or re.search(r"\\u[0-9A-Fa-f]{0,3}$", _raw76[:_cut76])
+                          or re.search(r"(?<!\\)(?:\\\\)*\\$", _raw76[:_cut76])):
+        _cut76 -= 1
+    _m76 = _raw76[:_cut76]
+    ck("M76 截断回退缺 \\xHH 分支时以字面 \\x 结尾（证明该分支必要）",
+       _m76.endswith("\\x"), repr(_m76[-12:]))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
