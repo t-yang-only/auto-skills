@@ -846,6 +846,56 @@ def main():
     ck("落盘：note 逐字符变成占位",
        [e.get("note") for e in ev16] == [W], [e.get("note") for e in ev16][:1])
 
+    # ---------------------------------------------------------------- T26 第十七轮
+    section("T26 第十六轮阻断修复：路径里的编码井号、引号内的分号")
+
+    a26 = "https://h/a%23b?%74oken=DemoOnly42"
+    ck("A：路径里的 %23 不得把查询凭据一起掩掉", pr._redact(a26) == W, pr._redact(a26))
+    ck("A 对照：不带路径编码时同样隐去",
+       pr._redact("https://h/a?%74oken=DemoOnly42") == W)
+    b26 = '"https://docs.example/guide#sections;token:overview"'
+    ck("B：引号内分号不截断同一片段（锚点原样保留）",
+       pr._redact(b26) == b26, pr._redact(b26))
+    b26e = '"https://docs.example/guide#sections%3Btoken:overview%23details"'
+    ck("B 编码变体同样原样保留", pr._redact(b26e) == b26e, pr._redact(b26e))
+    ck("B 反例：引号外分号仍终止片段，后面的独立赋值要判",
+       pr._redact("https://h/#docs;password=LEAKSEMI1") == W,
+       pr._redact("https://h/#docs;password=LEAKSEMI1"))
+
+    # 落盘（codex 非阻断建议：编码井号与结构化终止符也要有 JSONL 断言，不能只判返回值）
+    pr.register_event("note", project={"path": str(_WORK / "r17-a")}, note=a26)
+    pr.register_event("note", project={"path": str(_WORK / "r17-b")}, note=b26)
+    pr.register_event("note", project={"path": str(_WORK / "r17-c")},
+                      note="https://docs.example/guide#token:overview%23details")
+    pr.register_event("note", project={"path": str(_WORK / "r17-d")},
+                      note='"https://h/#docs" token=LEAKAFTERQ4')
+    ev_a = _events_for("r17-a")
+    ck("落盘：A 的 note 逐字符变成占位",
+       [e.get("note") for e in ev_a] == [W], [e.get("note") for e in ev_a][:1])
+    ck("落盘：A 的明文没进事件",
+       "DemoOnly42" not in json.dumps(ev_a, ensure_ascii=False))
+    ev_b = _events_for("r17-b")
+    ck("落盘：B 的 note 原样保留",
+       [e.get("note") for e in ev_b] == [b26], [e.get("note") for e in ev_b][:1])
+    ev_c = _events_for("r17-c")
+    ck("落盘：编码井号锚点原样保留",
+       [e.get("note") for e in ev_c]
+       == ["https://docs.example/guide#token:overview%23details"],
+       [e.get("note") for e in ev_c][:1])
+    ev_d = _events_for("r17-d")
+    ck("落盘：引号后的独立赋值仍整条隐去",
+       [e.get("note") for e in ev_d] == [W], [e.get("note") for e in ev_d][:1])
+    pr.register_event("note", project={"path": str(_WORK / "r17-e")},
+                      note="(https://h/#docs) password=LEAKAFTERQ5")
+    pr.register_event("note", project={"path": str(_WORK / "r17-f")},
+                      note="https://h/#docs,password=LEAKAFTERQ6")
+    ev_e = _events_for("r17-e")
+    ck("落盘：右括号终止符后的赋值仍整条隐去",
+       [e.get("note") for e in ev_e] == [W], [e.get("note") for e in ev_e][:1])
+    ev_f = _events_for("r17-f")
+    ck("落盘：逗号终止符后的赋值仍整条隐去",
+       [e.get("note") for e in ev_f] == [W], [e.get("note") for e in ev_f][:1])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
