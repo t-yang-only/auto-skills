@@ -577,6 +577,68 @@ def main():
         pr._scrub_one_event_file = orig
     ck("清洗期间持有全局注册库锁（追加/轮转被阻塞）", held["ok"])
 
+    # ---------------------------------------------------------------- T20 第十轮
+    section("T20 第十轮反例：YAML 标量 #、嵌套大写敏感键、快捷键误伤")
+
+    ck("YAML 标量里的 # 属于值（不是注释）",
+       pr._redact("key: abc#123def456789") == W,
+       pr._redact("key: abc#123def456789"))
+    ck("URL 里的 # 仍是片段分隔符",
+       pr._redact("https://host/?key=language#section-2")
+       == "https://host/?key=language#section-2")
+    ck("URL 片段前的令牌仍然整条隐去",
+       pr._redact("https://host/?key=abc123def456789#section-2") == W)
+    ck("快捷键说明不误伤（连字符不是凭据特征）",
+       pr._redact("shortcut key: Ctrl-Shift-P") == "shortcut key: Ctrl-Shift-P",
+       pr._redact("shortcut key: Ctrl-Shift-P"))
+    ck("裸 pass 的真密码仍被隐去", pr._redact("pass: S3cr3tP@ss") == W,
+       pr._redact("pass: S3cr3tP@ss"))
+    ck("嵌套大写敏感键 → 值整条隐去",
+       pr._redact_tree({"nm": {"settings": {"DB_PASSWORD": "abc123def456789"}}})
+       ["nm"]["settings"]["DB_PASSWORD"] == W)
+    ck("驼峰敏感键 → 值整条隐去",
+       pr._redact_tree({"nm": {"dbPassword": "abc123def456789"}})["nm"]["dbPassword"] == W)
+    ck("驼峰普通键不误伤",
+       pr._redact_tree({"nm": {"keyboard": "us"}})["nm"]["keyboard"] == "us")
+
+    # 写入级：函数级绿不代表落盘路径也绿，三条都要在事件 JSONL 上验。
+    def _events_for(marker):
+        for pj in _TMP.rglob("project.json"):
+            try:
+                d = json.loads(pj.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if any(marker in str(x) for x in (d.get("paths") or [])):
+                ev = pj.parent / ("events-%s.jsonl" % pr.host_key())
+                if not ev.exists():
+                    return []
+                return [json.loads(x) for x in
+                        ev.read_text(encoding="utf-8").split("\n") if x]
+        return []
+
+    pr.register_event("note", project={"path": str(_WORK / "r10-yaml")},
+                      note="key: abc#123def456789")
+    pr.register_event("note", project={"path": str(_WORK / "r10-nested")},
+                      nm={"settings": {"DB_PASSWORD": "abc123def456789"}})
+    pr.register_event("note", project={"path": str(_WORK / "r10-hotkey")},
+                      note="shortcut key: Ctrl-Shift-P")
+
+    ev_yaml = _events_for("r10-yaml")
+    ck("落盘：YAML 标量令牌整条隐去",
+       any(e.get("note") == W for e in ev_yaml), ev_yaml[-1:] if ev_yaml else ev_yaml)
+    ck("落盘：YAML 明文没进事件",
+       "abc#123def456789" not in json.dumps(ev_yaml, ensure_ascii=False))
+    ev_nest = _events_for("r10-nested")
+    ck("落盘：嵌套敏感键整条隐去",
+       any(((e.get("nm") or {}).get("settings") or {}).get("DB_PASSWORD") == W
+           for e in ev_nest), ev_nest[-1:] if ev_nest else ev_nest)
+    ck("落盘：嵌套明文没进事件",
+       "abc123def456789" not in json.dumps(ev_nest, ensure_ascii=False))
+    ev_hot = _events_for("r10-hotkey")
+    ck("落盘：快捷键说明原样保留",
+       any(e.get("note") == "shortcut key: Ctrl-Shift-P" for e in ev_hot),
+       ev_hot[-1:] if ev_hot else ev_hot)
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
