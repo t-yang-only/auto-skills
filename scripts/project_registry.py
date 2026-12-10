@@ -191,6 +191,16 @@ _TOKEN_RE = re.compile(
     r"|glpat-[A-Za-z0-9_\-]{8,})",
     re.I,
 )
+# 贴连在长串后面的令牌（agy 第二十六轮阻断 7 的真实形状）：`x`*292 + `sk-LEAK…`。
+# 左侧无边界时 `_TOKEN_RE` 不认，而这类串多半是拼接产生的（`hook_done` 截断只是把
+# 它切短，不是成因）。要求前面有 **≥8 位连续字母数字**才判：`disk-`/`task-`/`risk-`
+# 这些词干只有 3~4 位，不会被误伤（超过 8 位的英文词干才可能，属可接受误伤）。
+_TOKEN_GLUED_RE = re.compile(
+    r"[A-Za-z0-9]{8,}(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
+    r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,}|xoxo-[A-Za-z0-9\-]{8,}"
+    r"|glpat-[A-Za-z0-9_\-]{8,})",
+    re.I,
+)
 # AWS Access Key ID 必须**大写**且恰好 20 位（`AKIA`/`ASIA` + 16 位大写数字）。整条
 # `re.I` 会把 `AsiaRegionDeployment01` / `asianpacificregion01` 当成密钥，尾部无边界
 # 又会把 `ASIAPACIFICREGION0123` 这类更长的全大写标识整段吃掉（第十八轮 agy 阻断）。
@@ -217,14 +227,21 @@ _STRONG_KEY_PREFIXED_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9_\-]*?(?:" + _STRONG_KEY + r")s?"
     r"|(?:" + _STRONG_KEY + r")s)" + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
-_BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
+# `Bearer:` 冒号写法与 `Bearer "…"` 引号写法都要认（agy 第二十六轮非核心补充）：
+# 只写 `\s+` 时这两种最常见的抄写方式整条漏判。
+_BEARER_RE = re.compile(
+    r"(?i)\b(bearer)\s*:?\s*[\"']?([A-Za-z0-9._~+/=\-]{8,})")
 # userinfo 必须含**冒号**才算凭据：`ssh://git@host/org/repo` 只有用户名，是正常远端；
 # `https://user:pw@host` 才是凭据。以令牌当用户名的写法（`https://ghp_...@host`）
 # 由 `_TOKEN_RE` 单独命中，不会因此漏掉。
 # 密码段允许字面/转义引号（agy 第二十五轮阻断 8）：`mysql://root:pass\"word@host`
 # 与 `https://deploy:p"ss@host` 原来被引号排除类挡掉，整条连接串明文落盘。
+# 密码段允许 `/`（agy 第二十六轮阻断 6）：JSON 里正斜杠常被转义成 `\/`，解码后
+# `mysql://user:p/w@db.internal` 的密码里就带 `/`，旧排除类 `[^/\s?#]*` 在 `/` 处断掉、
+# 整条连接串明文落盘。放开 `/` 的代价是「主机:端口/路径@」这种形状会被误认，用
+# `(?![0-9/]*@)` 挡掉：端口与路径都是数字/斜杠，真密码至少含一个字母。
 _URL_USERINFO_RE = re.compile(
-    r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s?#:]*:[^/\s?#]*@")
+    r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s?#:]*:(?![0-9/]*@)[^\s?#@]*@")
 # 裸 `pass` 在 query 里同样只认 `password`/`passwd`：`?pass=true` 是普通开关
 # （第十八轮 agy 阻断）；裸 `?pass=` 由 `_PASS_KEY_RE` 按值形态判，与自由文本同口径。
 _QUERY_STRONG_RE = re.compile(
@@ -244,10 +261,19 @@ _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # `re.match(r"\s*(\S+)", wl[m.end():])` 取。
 # `pass` 后面允许短后缀/编号（`pass_prod` / `pass1` / `dbpass2`）：agy 第二十五轮阻断 7
 # 里这类键名整条漏判。后缀仍按值形态判，不按名字销毁。
-_PASS_SUFFIX = r"(?:[_\-.]?[A-Za-z0-9]{1,6})?"
-_PASS_KEY_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_.\-]*?pass" + _PASS_SUFFIX
-    + r"\s*[\"'`*_]?\s*[:=：＝]")
+# 裸 `pass` 的后缀：`pass_prod` / `pass_production`（≤10 字母）/ `dbpass_v1_prod`
+# （两段）/ `dbpass1`（纯编号）。原来只允许单段 ≤6，`dbpass_staging` / `dbpass_v1_prod`
+# 整条漏判（agy 第二十六轮阻断 2）。
+_PASS_TAIL = r"(?:[_\-.][A-Za-z0-9]{1,10}(?:[_\-.][A-Za-z0-9]{1,10})?|[0-9]{1,4})?"
+# 三处判定（自由文本 / URL 片段 / 查询参数）共用同一个键名口径：强键 + 裸 `pass` + 后缀。
+# 口径分裂是这一类缺陷的唯一来源——同一份键名在字典路径认、在自由文本不认，
+# 就是「值能落盘」与「不能落盘」的差别。
+_CRED_NAME = (r"[A-Za-z0-9_.\[\]\-]*?(?:" + _STRONG_KEY
+              + r"|pass" + _PASS_TAIL + r")")
+# 裸 `pass` 专用式：**不含**强键。含强键时 `%3Btoken=` 里的 `3Btoken` 会被当成「前缀
+# 连写键」，再按「结构化写法一律判」把文档锚点整条吃掉（本轮回归 T38-K3 实测）。
+_PASS_NAME = r"[A-Za-z0-9_.\[\]\-]*?pass" + _PASS_TAIL
+_PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _PASS_NAME + r"s?" + _KV)
 # query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
 # 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
 # 参数名允许数字开头（agy 第二十一轮非阻断观察 4）：`&2fa=1` 是普通参数，只认
@@ -267,6 +293,37 @@ _CONFUSABLE = str.maketrans({
     "α": "a", "ε": "e", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "κ": "k",
     "Α": "A", "Ε": "E", "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Κ": "K",
 })
+# 同形折叠还得覆盖两类（agy 第二十六轮阻断 6）：全角 ASCII（`ｐａｓｓｗｏｒｄ=`）与
+# 常见希腊大写同形字母（`TOKE\u039d=` / `AP\u0399_KEY=`）。用代码生成而不是逐条手写——
+# 逐条写一定会漏字，而漏一个字母就整条漏判。
+_CONFUSABLE.update({cp: cp - 0xFEE0 for cp in range(0xFF01, 0xFF5F)})
+_CONFUSABLE.update({ord(k): ord(v) for k, v in zip("ΖΗΙΜΝΒΧϹ", "ZHIMNBXC")})
+
+# 零宽/不可见格式字符：`pa\u200bssword=` / `db\u200bfe\u200bff` / `pa\xadssword=` 这类
+# 写法把键名与令牌拆开，任何按字符匹配的正则都认不出来（agy 第二十六轮阻断 1）。
+# 只在**判定**里剥，绝不改动输出。空白类字符（`\u2000`-`\u200a`）不在此列：
+# 它们由 `_secret_shape` 的 `\s` 判定处理，剥掉反而会把两个词粘成一个。
+_INVISIBLE_RE = re.compile(
+    "[\u00ad\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
+    "\u202a-\u202e\u2060-\u2065\u206a-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb]")
+
+
+def _strip_invisible(s: str) -> str:
+    """剥掉零宽/不可见格式字符（只用于判定）。"""
+    return _INVISIBLE_RE.sub("", s)
+
+
+def _strip_invisible_tracked(s: str, prot: str):
+    """`_strip_invisible` 的带保护位版本：删字符时同步删保护位。"""
+    if not _INVISIBLE_RE.search(s):
+        return s, prot
+    out, pout = [], []
+    for i, ch in enumerate(s):
+        if _INVISIBLE_RE.match(ch):
+            continue
+        out.append(ch)
+        pout.append(prot[i] if i < len(prot) else "0")
+    return "".join(out), "".join(pout)
 
 
 # 时间戳 / 日期 / 版本号是结构化值，不参与「像不像凭据」的判定。
@@ -298,14 +355,23 @@ def _looks_like_secret_value(v: str) -> bool:
     # 先剥引号再剥空白，两步都做：`" K9m…"` 与 `\u00a0K9m…` 都要归一
     # （agy 第二十三轮阻断 1：只剥 ASCII 空白时 `\u00a0` / `\x0b` 前导值整条放行）。
     raw = str(v or "").strip().strip("\"'").strip()
+    # 零宽/不可见格式字符先剥（agy 第二十六轮阻断 1）：`M\u200b8\u200bk\u200bP…`
+    # 把每个字符都隔开，`_secret_shape` 的「字母数字混在同一段」永远不成立。
+    raw = _strip_invisible(raw)
     if _secret_shape(raw):
         return True
     dec = re.sub(r"%[0-9A-Fa-f]{2}", "", raw)
-    return dec != raw and _secret_shape(dec)
+    if dec != raw and _secret_shape(dec):
+        return True
+    # 百分号编码的值要**解出来**再判（agy 第二十六轮阻断 3）：`%61%62%63%64%31%32%33%34`
+    # 里没有 A-F 字母，删掉 `%XX` 后变成空串，删而不解 ⇒ 恒判「不像凭据」。
+    uq = unquote(raw)
+    return uq != raw and _secret_shape(uq)
 
 
 def _secret_shape(v: str) -> bool:
     """单个值形态的形状判定：调用方已剥掉引号与（可选的）百分号转义。"""
+    v = _strip_invisible(v)
     # `All tests pass: 2026-12-10T15:54:51` 的 `10T15`、`Tests pass: Python3.11` 的
     # `Python3` 曾被当成字母数字混合密钥（第十八轮 agy 阻断）。
     if _STRUCT_VALUE_RE.fullmatch(_CAMEL_UNDO_RE.sub("", v)):
@@ -332,9 +398,17 @@ def _secret_shape(v: str) -> bool:
 
 
 def _decode_round(s: str) -> str:
-    r"""一轮解码：百分号转义 + JSON 转义（`\uXXXX` 与 `\n`/`\r`/`\t`）。只判定，不输出。"""
+    r"""一轮解码：百分号 + JSON 转义（`\uXXXX` / `\xHH`）+ HTML 字符引用。只判定，不输出。
+
+    HTML 引用是 codex 第二十六轮阻断：`password&#61;M8kP3qZ9xL` 里 `&#61;` 就是 `=`，
+    原来只解百分号与 JSON 转义，判定因此看不到赋值分隔符。
+    """
     out = unquote(s, errors="replace")
-    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
+    out = _HTML_REF_RE.sub(_html_ref_text, out)
+    out = _JSON_ESC_RE.sub(_json_esc_text, out)
+    # JSON 的正斜杠转义 `\/`：`mysql:\/\/user:p\/w@db.internal` 里 `://` 被拆开，
+    # `_URL_USERINFO_RE` 与 `_BARE_USERINFO_RE` 都认不出（agy 第二十六轮阻断 6）。
+    out = out.replace("\\/", "/")
     for esc, ch in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t"),
                     ('\\"', '"'), ("\\'", "'")):
         out = out.replace(esc, ch)
@@ -356,7 +430,70 @@ def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
 
 _HEX2_RE = re.compile(r"[0-9A-Fa-f]{2}")
 _JSON_U_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+# Python 风格 `\xHH` 与 `\uXXXX` 同族：`pass\x3d"M8k…"` 里的 `\x3d` 就是 `=`。
+_JSON_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
+# HTML 字符引用：`&#61;` / `&#x3D;` / `&equals;`（codex 第二十六轮阻断）。只判定、不输出。
+_HTML_REF_RE = re.compile(
+    r"&(?:#(?P<dec>[0-9]{1,7})|#[xX](?P<hex>[0-9A-Fa-f]{1,6})"
+    r"|(?P<name>amp|lt|gt|quot|apos|colon|equals|semi|comma|num|period));",
+    re.I)
+_HTML_NAMES = {
+    "amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'",
+    "colon": ":", "equals": "=", "semi": ";", "comma": ",", "num": "#",
+    "period": ".",
+}
+
+
+def _scalar_ok(cp: int) -> bool:
+    """码点能否安全转成 str：拒 0、超范围与代理区。
+
+    `\\ud800` 这类孤立代理在 UTF-8 编码时会抛 UnicodeEncodeError——判定路径一旦把它
+    真的造出来，落盘时就可能炸；保持原样不替换是安全的（它本来也不等于任何分隔符）。
+    """
+    return 0 < cp <= 0x10FFFF and not 0xD800 <= cp <= 0xDFFF
+
+
+def _json_esc_text(m) -> str:
+    r"""`\uXXXX` / `\xHH` 解成一个字符；非法码点原样返回（不替换）。"""
+    hexs = m.group(1) or m.group(2)
+    cp = int(hexs, 16)
+    return chr(cp) if _scalar_ok(cp) else m.group(0)
+
+
+def _html_ref_text(m) -> str:
+    """HTML 字符引用解成一个字符；非法码点或未知名字原样返回。"""
+    name = m.group("name")
+    if name is not None:
+        return _HTML_NAMES.get(name.lower(), m.group(0))
+    cp = (int(m.group("dec"), 10) if m.group("dec") is not None
+          else int(m.group("hex"), 16))
+    return chr(cp) if _scalar_ok(cp) else m.group(0)
+
+
+def _tracked_re_sub(s: str, prot: str, rx, fn):
+    """正则替换并同步保护位：替换出来的字符一律标 `1`（来自转义）。"""
+    if not rx.search(s):
+        return s, prot
+    out, pout, i = [], [], 0
+    for m in rx.finditer(s):
+        rep = fn(m)
+        if rep == m.group(0):
+            continue
+        out.append(s[i:m.start()])
+        pout.append(prot[i:m.start()])
+        out.append(rep)
+        pout.append("1" * len(rep))
+        i = m.end()
+    out.append(s[i:])
+    pout.append(prot[i:])
+    return "".join(out), "".join(pout)
+# 拼行吃掉换行与缩进（保护位版本见 `_flatten_tracked`）。续行反斜杠**不在**这里删：
+# `\u00` + 换行 + `6frd` 里那个 `\` 属于转义序列本身，删了就拼不出 `\u006f`。
 _FLATTEN_RE = re.compile(r"\r?\n\s*")
+# 续行反斜杠单独一条变体（`pass\` + 换行 + `word=` → `password=`）：人类书写里行尾的
+# `\` 表示「这一行还没完」，它与「转义序列被折行劈开」是两种相反诉求，只能各出一条
+# 变体、由判定层取「任一命中即隐去」（agy 第二十六轮阻断 5）。
+_FLATTEN_BS_RE = re.compile(r"\\\r?\n\s*")
 
 
 def _tracked_replace(text: str, prot: str, old: str, new: str,
@@ -408,16 +545,20 @@ def _decode_round_tracked(s: str, prot: str):
     pout = []
     i, n = 0, len(cur)
     while i < n:
-        m = _JSON_U_RE.match(cur, i)
+        m = _JSON_ESC_RE.match(cur, i)
         if m:
-            out.append(chr(int(m.group(1), 16)))
-            pout.append("1")
-            i = m.end()
-            continue
+            _ch = _json_esc_text(m)
+            if _ch != m.group(0):
+                out.append(_ch)
+                pout.append("1" * len(_ch))
+                i = m.end()
+                continue
         out.append(cur[i])
         pout.append(cprot[i] if i < len(cprot) else "0")
         i += 1
     cur, cprot = "".join(out), "".join(pout)
+    cur, cprot = _tracked_re_sub(cur, cprot, _HTML_REF_RE, _html_ref_text)
+    cur, cprot = _tracked_replace(cur, cprot, "\\/", "/", "1")
     for esc, ch in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t"),
                     ('\\"', '"'), ("\\'", "'")):
         cur, cprot = _tracked_replace(cur, cprot, esc, ch, "1")
@@ -444,6 +585,26 @@ def _flatten_tracked(s: str, prot: str):
     pout = []
     i, n = 0, len(s)
     while i < n:
+        m = _FLATTEN_RE.match(s, i)
+        if m and m.end() > i:
+            i = m.end()
+            continue
+        out.append(s[i])
+        pout.append(prot[i] if i < len(prot) else "0")
+        i += 1
+    return "".join(out), "".join(pout)
+
+
+def _flatten_bs_tracked(s: str, prot: str):
+    """先吃掉「续行反斜杠 + 换行」，再走普通拼行（带保护位）。"""
+    out = []
+    pout = []
+    i, n = 0, len(s)
+    while i < n:
+        m = _FLATTEN_BS_RE.match(s, i)
+        if m and m.end() > i:
+            i = m.end()
+            continue
         m = _FLATTEN_RE.match(s, i)
         if m and m.end() > i:
             i = m.end()
@@ -544,9 +705,11 @@ _ENC_SEP_KV = (r"\s*(?:[\]\)>]?\s*[\"'`*_“”‘’「」『』]{0,3}\s*[\]\)>
 # `#/password=`、`#user[password]=`、`#ref;/password=` 都是「片段里直接写凭据」
 # （agy 第二十五轮阻断 6），原来这几种前导符一个都不认，整条被抹成空格。
 _ENC_SEP_ASSIGN_RE = re.compile(
-    r"(?i)\s*[\"'`(\[{（【〔［｛〈《「『!/*_\[\]]*[A-Za-z0-9_.\[\]\-]*?(?:"
-    + _STRONG_KEY + r"|pass)s?" + _ENC_SEP_KV
-    + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
+    # 起点前不许是字母数字或 `%`：否则 `search` 会从十六进制转义中间起匹配
+    # （`%3Btoken:` 的 `3B`+`token` 被读成「前缀连写键」），把文档锚点当凭据
+    # 整条吞掉（本轮回归 T38-K3 实测）。起点为字符串开头时负向后顾无字符可比，仍通过。
+    r"(?i)(?<![A-Za-z0-9%])\s*[\"'`(\[{（【〔［｛〈《「『!/*_\[\]:~+]*" + _CRED_NAME + r"s?"
+    + _ENC_SEP_KV + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
 # 分隔符之后紧跟另一个 URL 且带强键 query（agy 第二十一轮非阻断观察 2）：
 # `{"url":"https://h/#docs;https://other/?token=LEAK"}` 里引号内的 `;` 后面是独立 URL，
@@ -560,8 +723,7 @@ _ENC_SEP_STOPS = _FRAG_ENDS + "#"
 # `#ref;page=1&TOKEN:M8k…` 里凭据用的是冒号，原来只认 `=`，整条漏判。
 # 起点再认 `#`：片段里嵌 URL 的第二个 `#TOKEN=` 也是凭据参数（agy 第二十五轮阻断 6）；
 # `#sections%3Btoken:overview` 这类锚点不受影响——它走 `:` + 纯英文值的散文分支。
-_QUERY_CRED_TAIL = (r"[?&#](?:[A-Za-z0-9_.\[\]\-]*?(?:" + _STRONG_KEY
-                    + r"|pass(?:word|wd)?))s?\s*[:=：＝]")
+_QUERY_CRED_TAIL = r"[?&#](?:" + _CRED_NAME + r"s?" + _KV + ")"
 _QUERY_CRED_RE = re.compile(r"(?i)" + _QUERY_CRED_TAIL)
 
 
@@ -590,6 +752,12 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
     （agy 第十九轮阻断 1）。
     """
     m = _ENC_SEP_ASSIGN_RE.match(rest)
+    if not m:
+        # 片段前缀带路由段（`#ref/password=` / `#/v1/password=` / `#ref:password=` /
+        # `#ref+password=`）时首字符不是键名，`match` 失配 ⇒ 整段被抹成空格、下游
+        # 完全失明（agy 第二十六轮阻断 4）。同一条式在整段里搜一次；值判定不变，
+        # 文档锚点（`#sections/token:overview`）仍按普通英文词放行。
+        m = _ENC_SEP_ASSIGN_RE.search(rest)
     if not m:
         return _enc_sep_tail_hit(rest)
     val = m.group("val")
@@ -708,8 +876,9 @@ def _camel_split_tracked(s: str, prot: str):
     out = []
     pout = []
     for i, ch in enumerate(s):
-        if i > 0 and "A" <= ch <= "Z" and ("a" <= s[i - 1] <= "z"
-                                           or "0" <= s[i - 1] <= "9"):
+        if (i > 0 and "A" <= ch <= "Z"
+                and ("a" <= s[i - 1] <= "z" or "0" <= s[i - 1] <= "9")
+                and not _CAMEL_ESCAPE_GUARD.search(s[max(0, i - 8):i])):
             out.append("_")
             pout.append("0")
         out.append(ch)
@@ -718,6 +887,11 @@ def _camel_split_tracked(s: str, prot: str):
 
 
 _BLOCK_HDR_RE = re.compile(r"^[|>][0-9+\-]*")
+# 驼峰变体不能插进**转义序列内部**：`%3B` / `\u00A0` / `&#35;` 里的十六进制是大写字母，
+# 插进去会得到 `%3B_token`——`_` 成了合法左边界，`search` 就从 `token` 起匹配成功，
+# 文档锚点被当成凭据整条吞掉（本轮回归 T38-K3 实测）。
+_CAMEL_ESCAPE_GUARD = re.compile(
+    r"(?:%[0-9A-Fa-f]{1,2}|\\u[0-9A-Fa-f]{0,3}|\\x[0-9A-Fa-f]?|&#x?[0-9A-Fa-f]{0,6})$")
 
 
 def _block_has_secret_value(text: str, pos: int) -> bool:
@@ -867,8 +1041,9 @@ def _is_prose_value(run: str, allow_period: bool = False) -> bool:
 
 def _scan_candidates(s: str, prot: str = "") -> bool:
     """单份文本里有没有可独立识别的凭据候选（不含驼峰变体）。"""
-    if (_TOKEN_RE.search(s) or _AWS_KEY_RE.search(s) or _PEM_HDR_RE.search(s)
-            or _BEARER_RE.search(s) or _URL_USERINFO_RE.search(s) or _jwt_spans(s)):
+    if (_TOKEN_RE.search(s) or _TOKEN_GLUED_RE.search(s) or _AWS_KEY_RE.search(s)
+            or _PEM_HDR_RE.search(s) or _BEARER_RE.search(s)
+            or _URL_USERINFO_RE.search(s) or _jwt_spans(s)):
         return True
     for m in _BARE_USERINFO_RE.finditer(s):
         if _bare_userinfo_is_credential(m.group("pre"), m.group("pw")):
@@ -998,6 +1173,27 @@ def _redact(text: Any, limit: int = 0) -> str:
             raise ValueError("flatten mismatch")
         return flat, fprot
 
+    def _flat_bs_checked(s: str, prot: str):
+        """拼行并吃掉续行反斜杠；结果与普通 `re.sub` 逐字符一致、保护位等长才算数。"""
+        flat, fprot = _flatten_bs_tracked(s, prot)
+        if (flat != _FLATTEN_RE.sub("", _FLATTEN_BS_RE.sub("", s))
+                or len(fprot) != len(flat)):
+            raise ValueError("flatten bs mismatch")
+        return flat, fprot
+
+    def _dec_conv(s: str, prot: str):
+        """把 (文本, 保护位) 解到收敛；六轮不收敛或保护位错位 ⇒ 边界不可判。"""
+        cur, cprot, ok = s, prot, False
+        for _ in range(6):
+            nxt, nprot = _decode_round_tracked(cur, cprot)
+            if nxt == cur:
+                ok = True
+                break
+            cur, cprot = nxt, nprot
+        if not ok or len(cprot) != len(cur):
+            raise ValueError("decode mismatch")
+        return cur, cprot
+
     def _variants(s: str, prot: str):
         """判定变体：原文 / 拼行 / 同形折叠 / 折叠后拼行 / 先按行掩码再拼行。
 
@@ -1013,8 +1209,22 @@ def _redact(text: Any, limit: int = 0) -> str:
         conf_masked = _mask_url_fragments(conf, prot)
         masked_flat, masked_flat_prot = _flat_checked(masked, prot)
         conf_masked_flat, conf_masked_flat_prot = _flat_checked(conf_masked, prot)
+        # 三条补充分支，各修一类漏判：
+        #   · 剥零宽/不可见格式字符后重判（`pa\u200bssword=`，agy 第二十六轮阻断 1）；
+        #   · **拼行之后**再解一轮码（`%\n70assword=`，阻断 5）——折行把转义串劈成两半
+        #     时，单看「先解码」或「先拼行」都凑不出完整转义；
+        #   · 拼行并吃掉**续行反斜杠**（`pass\` + 换行 + `word=`，同一阻断的另一半）。
+        inv, inv_prot = _strip_invisible_tracked(s, prot)
+        if len(inv_prot) != len(inv):
+            raise ValueError("invisible prot mismatch")
+        inv_flat, inv_flat_prot = _flat_checked(inv, inv_prot)
+        bs, bs_prot = _flat_bs_checked(s, prot)
+        dec_flat, dec_flat_prot = _dec_conv(flat, flat_prot)
+        dec_bs, dec_bs_prot = _dec_conv(bs, bs_prot)
         return [(s, prot), (flat, flat_prot), (conf, prot), (conf_flat, conf_flat_prot),
-                (masked_flat, masked_flat_prot), (conf_masked_flat, conf_masked_flat_prot)]
+                (masked_flat, masked_flat_prot), (conf_masked_flat, conf_masked_flat_prot),
+                (inv, inv_prot), (inv_flat, inv_flat_prot),
+                (bs, bs_prot), (dec_flat, dec_flat_prot), (dec_bs, dec_bs_prot)]
 
     try:
         variants = []
@@ -3372,7 +3582,9 @@ def hook_done(root: Any, task_id: str, changes: str, files: str = "",
         return register_event(
             "done", project_dir=str(root), actor="nm_register", task=task_id,
             result="done", project=project,
-            nm={"task_id": task_id, "changes": str(changes)[:300],
+            # 先脱敏再截断（agy 第二十六轮阻断 7）：先 `[:300]` 会把跨边界的令牌切成
+            # `sk-LEAK1`（不足 8 位）漏过 `_TOKEN_RE`，截断后的半截明文原样落盘。
+            nm={"task_id": task_id, "changes": _redact(str(changes), 300),
                 "files": [f.strip() for f in str(files or "").split(",") if f.strip()],
                 "skills": skills, "tools": tools},
         )
