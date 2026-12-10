@@ -226,6 +226,9 @@ _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 裸 `pass`：只有值像凭据才算（见 `_has_candidate`）。
 _PASS_KEY_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
+# query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
+# 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
+_QUERY_PARAM_SEP_RE = re.compile(r"&[A-Za-z_][A-Za-z0-9_.\-]*=")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
     # 西里尔小写
@@ -505,16 +508,25 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
     val = m.group("val")
     if val[:1] and val[:1] in _ENC_SEP_STOPS:
         return True
-    for i, ch in enumerate(val):
-        if ch in _ENC_SEP_STOPS:
-            val = val[:i]
-            break
-    val = val.rstrip(".,;:!?。，；：！？")
-    if not val:
-        return False
     if literal and m.group("sep") in ("=", "＝"):
+        # 字面分隔符 + `=` 赋值：结构化写法不给散文豁免。必须排在「空值」判定**之前**——
+        # 值全是标点（`password=!!!` / `password=...`）时旧代码先被 rstrip 裁成空串直接
+        # 返回 False，整条明文落盘（codex 第二十轮阻断）。
         return True
-    return not _PLAIN_WORD_RE.match(val)
+    # 值要按**整段逐段**判，不能截断到第一个结构符只看前半段：`password=secret#DemoOnly42`
+    # 截成 `secret` 会被当普通词放行，后半段的密钥体整段漏掉（agy 第二十轮阻断 2）。
+    # 文档锚点（`token:overview#details`）每一段都是普通英文单词，仍然放行。
+    # 先解码：编码子锚点 `%23details` 解出来才是 `#`，否则「字面分号 + 编码子锚点」的组合
+    # 会被误伤（agy 第二十轮非阻断观察 1）。
+    val = unquote(val)
+    for seg in re.split("[" + re.escape(_ENC_SEP_STOPS) + "]", val):
+        if not seg:
+            continue
+        core = seg.rstrip(".,;:!?。，；：！？")
+        # 段内只剩标点（`!!!` / `...`）不是普通词，也不是「没有值」。
+        if not core or not _PLAIN_WORD_RE.match(core):
+            return True
+    return False
 
 
 def _mask_url_line(line: str, prot: str) -> str:
@@ -632,6 +644,12 @@ def _pass_value_token(v: str) -> str:
     （`pass: abc123,def456`）仍要整段判，不能因此漏掉。
     残余（台账 T30）：裸 `pass` 的无引号值里同时含引号与逗号、且逗号前那段不像凭据时
     会漏判；带引号的值（最常见的 JSON 形态）不受影响。
+
+    query 参数切分（agy 第二十轮非阻断观察 2）：`?pass=true&v2=1` 里 `\S+` 会把下一个
+    query 参数一起并进值，于是普通开关被整条销毁。值里出现 `&键=` 形态时在 `&` 处截断。
+    代价（台账）：真凭据里恰好含 `&xxx=` 形态、且 `&` 之前那段不像凭据时会漏判
+    （`pass=p@ss&word=1`）；`&` 后没有 `=`（`pass=aB3&xY9zQ2wR`）与 `&` 前那段已像凭据
+    （`pass=S3cr3tP@ss&x=1`）仍整条隐去。
     """
     if not v:
         return v
@@ -642,7 +660,11 @@ def _pass_value_token(v: str) -> str:
     if any(q in v for q in _QUOTES):
         for i, ch in enumerate(v):
             if ch in ",}]":
-                return v[:i]
+                v = v[:i]
+                break
+    m = _QUERY_PARAM_SEP_RE.search(v)
+    if m:
+        return v[:m.start()]
     return v
 
 
@@ -1037,9 +1059,11 @@ _SAFE_KEY_SUFFIXES = frozenset({
     "metric", "metrics", "quota", "cost", "price", "score", "level", "tier",
     "version",
 })
-# 强键**前面**是这些词时是统计字段而不是凭据：`max_tokens` / `total_tokens` /
-# `input_tokens` / `prompt_tokens`（agy 第十九轮非阻断观察：末尾复数 `tokens` 无后缀可查）。
-# 只放「计数/统计」语义的词；`auth` / `access` / `db` 这类前缀一律不放行。
+# 强键**前面**是这些词、且命中文本正是复数 `tokens` 时才是统计字段而不是凭据：
+# `max_tokens` / `total_tokens` / `input_tokens` / `prompt_tokens`（agy 第十九轮非阻断观察：
+# 末尾复数 `tokens` 无后缀可查）。**只对 `tokens` 生效**：`cached_token` / `used_token` /
+# `input_secret` / `max_password` 这类「计数前缀 + 强键」是真凭据字段名（agy 第二十轮阻断 1）。
+# `auth` / `access` / `db` 这类前缀一律不放行。
 _SAFE_KEY_PREFIXES = frozenset({
     "max", "min", "total", "avg", "mean", "sum", "num", "count", "input",
     "output", "prompt", "completion", "cached", "used", "remaining", "budget",
@@ -1047,11 +1071,15 @@ _SAFE_KEY_PREFIXES = frozenset({
 })
 
 
-def _key_occurrence_exempt(joined: str, spans, start: int, end: int) -> bool:
+def _key_occurrence_exempt(joined: str, spans, start: int, end: int,
+                            hit_text: str = "") -> bool:
     """`joined` 里 `[start, end)` 这一处强键命中是不是统计字段（可豁免）。
 
     豁免必须落在**完整词**上：`token_identity` 的 `identity` 不是 `id`；`token_id_secret`
     里 `token` 被 `id` 豁免后，后面的 `secret` 仍要单独判（agy 第十九轮阻断 2）。
+    前缀豁免**只对复数 `tokens` 生效**（`max_tokens` / `total_tokens` / `maxtokens`）；
+    单数 `token` 与其它强键一律不放行——`cached_token` / `used_token` / `input_secret` /
+    `max_password` 这类「计数前缀 + 强键」是真凭据字段名（agy 第二十轮阻断 1）。
     """
     pre = ""
     post = ""
@@ -1068,10 +1096,12 @@ def _key_occurrence_exempt(joined: str, spans, start: int, end: int) -> bool:
             next_tok = joined[ts:te]
     if post:
         return post in _SAFE_KEY_SUFFIXES
-    if pre:
-        return pre in _SAFE_KEY_PREFIXES
     if next_tok:
         return next_tok in _SAFE_KEY_SUFFIXES
+    if hit_text != "tokens":
+        return False
+    if pre:
+        return pre in _SAFE_KEY_PREFIXES
     if prev_tok:
         return prev_tok in _SAFE_KEY_PREFIXES
     return False
@@ -1090,6 +1120,9 @@ def _is_sensitive_key_name(key: Any) -> bool:
 
     逐处命中判：**任何一处**强键命中不能被统计后缀/前缀豁免，就整条隐去。只查首处命中
     会让 `token_id_secret` 被 `id` 豁免后整条放行（agy 第十九轮阻断 2）。
+    整名里出现**两处以上**强键命中时一律判敏感：前后两处命中会被各自的统计词互相豁免
+    （`token_count_secret` / `token_limit_secret` / `token_used_password`），夹心词
+    正是这样把真凭据字段名整条放行的（agy 第二十轮阻断 1）。
     """
     if not isinstance(key, str):
         return False
@@ -1109,8 +1142,10 @@ def _is_sensitive_key_name(key: Any) -> bool:
         hits = list(_STRONG_NAME_RE.finditer(joined))
         if not hits:
             continue
-        if any(not _key_occurrence_exempt(joined, spans, m.start(), m.end())
-               for m in hits):
+        if len(hits) > 1:
+            return True
+        m = hits[0]
+        if not _key_occurrence_exempt(joined, spans, m.start(), m.end(), m.group(0)):
             return True
     return False
 
