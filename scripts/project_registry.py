@@ -828,17 +828,20 @@ def _rotate_events_if_needed(pdir: Path, ep: Path) -> None:
         dst.parent.mkdir(parents=True, exist_ok=True)
         # 用 link 而不是 replace：两个进程同时轮转时，replace 会**无条件覆写**目标，
         # 把先归档的那整份历史吃掉；link 遇已存在会抛 FileExistsError，换序号再来。
-        linked = False
-        for _ in range(50):
-            try:
-                os.link(str(ep), str(dst))
-                linked = True
-                break
-            except FileExistsError:
-                n += 1
-                dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
-        if linked:
-            ep.unlink()
+        # link+unlink 必须与清洗/追加互斥：否则清洗刚替换完的文件会被搬进 history，
+        # 未清洗的旧副本留在那里，原路径被重建——凭据仍在磁盘上。
+        with _FileLock(ep):
+            linked = False
+            for _ in range(50):
+                try:
+                    os.link(str(ep), str(dst))
+                    linked = True
+                    break
+                except FileExistsError:
+                    n += 1
+                    dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
+            if linked:
+                ep.unlink()
     except Exception as e:
         _note_error("rotate_events", e)
 
