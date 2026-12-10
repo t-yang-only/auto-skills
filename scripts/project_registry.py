@@ -2122,7 +2122,8 @@ def _scrub_event_files() -> Tuple[int, int]:
         root = registry_dir()
         # 固定点循环：轮转可能在枚举之后把「待清洗的活跃文件」搬进 history 的新文件名，
         # 那一份不在本轮列表里。再扫一轮就能覆盖，直到某一轮没有任何文件需要清洗。
-        for _pass in range(3):
+        dirty = 0
+        for _pass in range(8):
             dirty = 0
             for p in sorted(root.rglob("events-*.jsonl")):
                 try:
@@ -2140,6 +2141,9 @@ def _scrub_event_files() -> Tuple[int, int]:
                     rewritten += file_changed
             if not dirty:
                 break
+        if dirty:
+            # 八轮之后仍有文件在变：说明并发写入持续发生，本轮清洗不算完整，必须报出来。
+            failed += 1
     except Exception:
         failed += 1
     return rewritten, failed
