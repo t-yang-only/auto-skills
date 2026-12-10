@@ -180,8 +180,8 @@ _TOKEN_RE = re.compile(
 )
 # 点分三段以上的 base64url 串（JWT/JWE）。真伪由 `_looks_like_jwt` 解头段确认。
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
-_STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + r"(\s*[\"']?\s*[:=])")
-_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + r"(\s*[\"']?\s*[:=])")
+_STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + r"(\s*[\"']?\s*[:=：＝])")
+_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + r"(\s*[\"']?\s*[:=：＝])")
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 _BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
 # URL 里能完整解析的两段：authority 的 userinfo、敏感 query 参数值。
@@ -197,9 +197,9 @@ _BARE_USERINFO_RE = re.compile(
 )
 # 块值 / 反斜杠续行：值不在同一行，局部遮蔽只能遮到首行 → 整条隐去。
 _BLOCK_VALUE_RE = re.compile(
-    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=]\s*[|>][+-]?\s*$")
+    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=：＝]\s*[|>][+-]?\s*$")
 _CONT_VALUE_RE = re.compile(
-    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=][^\n]*\\\s*$")
+    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=：＝][^\n]*\\\s*$")
 # 跨行 userinfo：局部遮蔽只能吃掉第一段，第二段会以明文留在后面 → 整条隐去。
 _CROSSLINE_USERINFO_RE = re.compile(r"(?i)[a-z][a-z0-9+.\-]*://[^\s]*\*{3}@[^\n]*\n[^\s]*@")
 
