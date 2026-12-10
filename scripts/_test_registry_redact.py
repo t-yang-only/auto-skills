@@ -1523,6 +1523,204 @@ def main():
     ck("M19 还原后 N2/N3 仍原样",
        pr._redact(_N2) == _N2 and pr._redact(_N3) == _N3)
 
+    # ---------------------------------------------------------------- T33 第二十三轮
+    section("T33 第二十三轮契约：裸 pass 值不再吞并整段 / 编码分隔符长前缀强键 / "
+            "值形态（编码空白与句末标点）/ 引号内片段后接 URL / 数字开头 query 参数 / "
+            "render_summary 入口兜底")
+
+    # ---- K1 agy 阻断一：`_PASS_KEY_RE` 不得把值编进正则 ----
+    # 根因：值写成 `\s*(\S+)` 时 `finditer` 一次吞完「分隔符到下一个空白」的整段无空白串，
+    # 游标跳过后面所有参数，第二个凭据永远扫不到。修法：正则只匹配到分隔符，值由调用方取。
+    _B1 = ("https://h/?pass=true&dbpass=S3cr3tP@ss",
+           "https://h/?pass=true&pass=S3cr3tP@ss",
+           "https://h/?pass=ok&tests_pass=S3cr3tP@ss",
+           '{"pass":true,"dbpass":"S3cr3tP@ss"}',
+           '{"pass":"ok","tests_pass":"S3cr3tP@ss"}',
+           '{"tests_pass":"352/352","dbpass":"S3cr3tP@ss"}')
+    for i, raw in enumerate(_B1):
+        ck("K1-%d 首个 pass 之后的凭据仍被扫到（%s）" % (i, raw[:32]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：值真像凭据的单个裸 pass 不受影响；统计/开关仍原样。
+    for i, raw in enumerate(("pass: S3cr3tP@ss", "https://h/?pass=true&v2=1",
+                             "tests_pass: 352/352", "bypass: 0")):
+        want = W if i == 0 else raw
+        ck("K1 对照-%d 裸 pass 既有口径不变（%s）" % (i, raw[:26]),
+           pr._redact(raw) == want, repr(pr._redact(raw)))
+
+    # ---- K2 agy 阻断二：编码分隔符后的长前缀强键不得被前缀上限漏掉 ----
+    # 根因：`_ENC_SEP_ASSIGN_RE` 前缀 `{0,20}?` 收束不了 22 字符长前缀，
+    # `github_actions_secret_token=` / `very_long_application_password=` 在分隔符后整段
+    # 被抹成空格而漏判；同一把键在自由文本里由 `_STRONG_KEY_PREFIXED_RE` 稳定隐去。
+    _B2 = ('{"url":"https://h/#docs;github_actions_secret_token=DemoOnly42"}',
+           '"https://h/#docs;very_long_application_password=DemoOnly42"',
+           "https://h/#docs%3Bgithub_actions_secret_token=DemoOnly42",
+           "https://h/#docs%3Bvery_long_application_password=DemoOnly42")
+    for i, raw in enumerate(_B2):
+        ck("K2-%d 长前缀强键整条隐去（%s）" % (i, raw[:40]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：自由文本里的同一把长前缀键口径一致。
+    for i, raw in enumerate(("github_actions_secret_token=DemoOnly42",
+                             "very_long_application_password=DemoOnly42")):
+        ck("K2 对照-%d 自由文本长前缀强键同样隐去" % i,
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- K3 agy 非阻断观察一 / 三：值里的编码空白与句末标点不得放行 ----
+    _O13 = ("https://h/#docs%3Bpassword=secret%20DemoOnly42",
+            "https://h/#docs%3Bpassword=secret%09DemoOnly42",
+            "https://h/#docs%3Bpassword=secret!",
+            "https://h/#docs%3Bpassword=secret%21")
+    for i, raw in enumerate(_O13):
+        ck("K3-%d 值形态整条隐去（%s）" % (i, raw[:40]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：锚点后跟纯散文仍然放行；已定案残余（纯字母短值）不变。
+    for i, raw in enumerate(("https://docs.example/guide#sections%3Btoken:overview%23details",
+                             "https://h/#docs%3Btoken=abcdefghijklmnop",
+                             "https://h/#docs%3Bdb_api_key=documentation")):
+        ck("K3 对照-%d 文档锚点/已定案残余仍原样（%s）" % (i, raw[:34]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- K4 agy 非阻断观察二：引号内片段的 `;` 后紧跟带强键 query 的 URL ----
+    _O2 = '{"url":"https://h/#docs;https://other/?token=LEAK"}'
+    ck("K4 引号内片段后接带强键 query 的 URL 整条隐去",
+       pr._redact(_O2) == W, repr(pr._redact(_O2)))
+    ck("K4 对照：无强键 query 的后续 URL 不因此改变锚点口径",
+       pr._redact('"https://docs.example/guide#sections;token:overview%23details"')
+       == '"https://docs.example/guide#sections;token:overview%23details"',
+       repr(pr._redact('"https://docs.example/guide#sections;token:overview%23details"')))
+
+    # ---- K5 agy 非阻断观察四：query 参数名允许数字开头（误伤修复） ----
+    ck("K5 数字开头的 query 参数不被并进裸 pass 的值",
+       pr._redact("https://h/?pass=true&2fa=1") == "https://h/?pass=true&2fa=1",
+       repr(pr._redact("https://h/?pass=true&2fa=1")))
+    ck("K5 对照：字母开头的参数切分口径不变",
+       pr._redact("https://h/?pass=true&v2=1") == "https://h/?pass=true&v2=1",
+       repr(pr._redact("https://h/?pass=true&v2=1")))
+
+    # ---- K6 agy 非阻断观察五：render_summary 是公开 API，入口必须兜底脱敏 ----
+    _sm = pr.render_summary([{
+        "pid": "deadbeef", "names": ["渲染项目"], "paths": ["/tmp/x"],
+        "purpose": "作用说明 token=LEAKRENDER123",
+        "stages": {"token=LEAKSTAGE123": 1},
+        "last_at": "2026-01-01T00:00:00+08:00"}])
+    _row = [l for l in _sm.splitlines() if "渲染项目" in l]
+    ck("K6 purpose 里的凭据渲染成占位符",
+       bool(_row) and W in _row[0] and "LEAKRENDER123" not in _row[0], _row)
+    ck("K6 阶段名里的凭据渲染成占位符",
+       bool(_row) and "LEAKSTAGE123" not in _row[0], _row)
+    _sm_ok = pr.render_summary([{
+        "pid": "deadbeef", "names": ["正常项目"], "paths": ["/tmp/x"],
+        "purpose": "普通作用说明", "stages": {"note": 1},
+        "last_at": "2026-01-01T00:00:00+08:00"}])
+    ck("K6 对照：正常 purpose 与阶段名一字不动",
+       "普通作用说明" in _sm_ok and "note" in _sm_ok, _sm_ok[:200])
+
+    # ---- 落盘：泄漏类与保留类都要在事件 JSONL 上验 ----
+    pr.register_event("note", project={"path": str(_WORK / "r23-b1")}, note=_B1[0])
+    pr.register_event("note", project={"path": str(_WORK / "r23-b2")}, note=_B2[0])
+    pr.register_event("note", project={"path": str(_WORK / "r23-o1")}, note=_O13[0])
+    pr.register_event("note", project={"path": str(_WORK / "r23-o2")}, note=_O2)
+    pr.register_event("note", project={"path": str(_WORK / "r23-keep")},
+                      note="https://h/?pass=true&2fa=1")
+    _ev_b1 = _events_for("r23-b1")
+    _ev_b2 = _events_for("r23-b2")
+    _ev_o1 = _events_for("r23-o1")
+    _ev_o2 = _events_for("r23-o2")
+    _ev_keep = _events_for("r23-keep")
+    ck("落盘：首个 pass 之后的凭据变成占位",
+       [e.get("note") for e in _ev_b1] == [W], [e.get("note") for e in _ev_b1][:1])
+    ck("落盘：长前缀强键变成占位",
+       [e.get("note") for e in _ev_b2] == [W], [e.get("note") for e in _ev_b2][:1])
+    ck("落盘：值含编码空白变成占位",
+       [e.get("note") for e in _ev_o1] == [W], [e.get("note") for e in _ev_o1][:1])
+    ck("落盘：片段后接带强键 URL 变成占位",
+       [e.get("note") for e in _ev_o2] == [W], [e.get("note") for e in _ev_o2][:1])
+    ck("落盘：数字开头 query 参数原样",
+       [e.get("note") for e in _ev_keep] == ["https://h/?pass=true&2fa=1"],
+       [e.get("note") for e in _ev_keep][:1])
+    ck("落盘：四类明文都没进事件",
+       not any(s in json.dumps(_ev_b1 + _ev_b2 + _ev_o1 + _ev_o2, ensure_ascii=False)
+               for s in ("S3cr3tP@ss", "DemoOnly42", "LEAK")))
+
+    # ---- M 变异自检：守卫被换回旧形态时，本节用例必须变红 ----
+    # M20/M21：`_PASS_KEY_RE` 换回「值编进正则」的旧形态。
+    _orig_pass = pr._PASS_KEY_RE
+    pr._PASS_KEY_RE = re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]"
+        r"\s*(\S+)")
+    try:
+        _m20 = [pr._redact(r) for r in _B1]
+    finally:
+        pr._PASS_KEY_RE = _orig_pass
+    ck("M20 pass 正则换回吞值形态时 K1 全部原样（证明 K1 不是自伤判据）",
+       _m20 == list(_B1), [x[:24] for x in _m20])
+    ck("M21 还原后 K1 仍隐去", all(pr._redact(r) == W for r in _B1))
+
+    # M22/M23：`_ENC_SEP_ASSIGN_RE` 前缀上限改回 `{0,20}?`。
+    _orig_enc = pr._ENC_SEP_ASSIGN_RE
+    pr._ENC_SEP_ASSIGN_RE = re.compile(
+        r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,20}?(?:" + pr._STRONG_KEY + r"|pass)s?"
+        + pr._ENC_SEP_KV + r"\s*(?P<val>\S+)")
+    try:
+        _m22 = [pr._redact(r) for r in _B2]
+    finally:
+        pr._ENC_SEP_ASSIGN_RE = _orig_enc
+    ck("M22 前缀上限改回 {0,20}? 时 K2 全部原样（证明 K2 不是自伤判据）",
+       _m22 == list(_B2), [x[:28] for x in _m22])
+    ck("M23 还原后 K2 仍隐去", all(pr._redact(r) == W for r in _B2))
+
+    # M24/M25：`_enc_sep_hides_credential` 置恒假。
+    _orig_fn = pr._enc_sep_hides_credential
+    pr._enc_sep_hides_credential = lambda rest, literal=False: False
+    try:
+        _m24 = [pr._redact(r) for r in _O13]
+    finally:
+        pr._enc_sep_hides_credential = _orig_fn
+    ck("M24 分隔符守卫置恒假时 K3 全部原样（证明 K3 不是自伤判据）",
+       _m24 == list(_O13), [x[:28] for x in _m24])
+    ck("M25 还原后 K3 仍隐去", all(pr._redact(r) == W for r in _O13))
+
+    # M26/M27：`_ENC_SEP_URL_RE` 换成永不匹配。
+    _orig_url = pr._ENC_SEP_URL_RE
+    pr._ENC_SEP_URL_RE = re.compile(r"(?!x)x")
+    try:
+        _m26 = pr._redact(_O2)
+    finally:
+        pr._ENC_SEP_URL_RE = _orig_url
+    ck("M26 URL 守卫失效时 K4 原样（证明 K4 不是自伤判据）", _m26 == _O2, repr(_m26))
+    ck("M27 还原后 K4 仍隐去", pr._redact(_O2) == W)
+
+    # M28/M29：`_QUERY_PARAM_SEP_RE` 改回只认字母/下划线开头。
+    _orig_sep = pr._QUERY_PARAM_SEP_RE
+    pr._QUERY_PARAM_SEP_RE = re.compile(r"&[A-Za-z_][A-Za-z0-9_.\-]*=")
+    try:
+        _m28 = pr._redact("https://h/?pass=true&2fa=1")
+    finally:
+        pr._QUERY_PARAM_SEP_RE = _orig_sep
+    ck("M28 参数名改回字母开头时 K5 被误伤（证明 K5 不是自伤判据）",
+       _m28 == W, repr(_m28))
+    ck("M29 还原后 K5 仍原样",
+       pr._redact("https://h/?pass=true&2fa=1") == "https://h/?pass=true&2fa=1")
+
+    # M30/M31：`render_summary` 入口兜底的 `_redact` 被摘掉。
+    _orig_redact = pr._redact
+    pr._redact = lambda text, limit=0: str(text or "")
+    try:
+        _m30 = pr.render_summary([{
+            "pid": "deadbeef", "names": ["渲染项目"], "paths": ["/tmp/x"],
+            "purpose": "作用说明 token=LEAKRENDER123",
+            "stages": {"token=LEAKSTAGE123": 1},
+            "last_at": "2026-01-01T00:00:00+08:00"}])
+    finally:
+        pr._redact = _orig_redact
+    ck("M30 入口兜底摘掉时 purpose 明文渲染进 summary（证明 K6 不是自伤判据）",
+       "LEAKRENDER123" in _m30, _m30[:200])
+    ck("M31 还原后 purpose 仍是占位符",
+       "LEAKRENDER123" not in pr.render_summary([{
+           "pid": "deadbeef", "names": ["渲染项目"], "paths": ["/tmp/x"],
+           "purpose": "作用说明 token=LEAKRENDER123",
+           "stages": {"token=LEAKSTAGE123": 1},
+           "last_at": "2026-01-01T00:00:00+08:00"}]))
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1

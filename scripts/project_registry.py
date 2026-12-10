@@ -224,11 +224,18 @@ _BARE_USERINFO_RE = re.compile(
 )
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 裸 `pass`：只有值像凭据才算（见 `_has_candidate`）。
+# **值不放进正则**（agy 第二十一轮阻断 1）：值写成 `\s*(\S+)` 时 `finditer` 一次就把
+# 「分隔符之后直到下一个空白」的整段无空白串吞完，游标直接跳过后面所有参数——
+# `?pass=true&dbpass=S3cr3tP@ss` / `{"pass":true,"dbpass":"S3cr3tP@ss"}` 里的第二个
+# 凭据永远扫不到。与 `_STRONG_KEY_RE` 同口径：正则只匹配到分隔符，值由调用方用
+# `re.match(r"\s*(\S+)", wl[m.end():])` 取。
 _PASS_KEY_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]")
 # query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
 # 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
-_QUERY_PARAM_SEP_RE = re.compile(r"&[A-Za-z_][A-Za-z0-9_.\-]*=")
+# 参数名允许数字开头（agy 第二十一轮非阻断观察 4）：`&2fa=1` 是普通参数，只认
+# `[A-Za-z_]` 会让 `?pass=true&2fa=1` 的 `2fa=1` 并进裸 pass 的值而误伤。
+_QUERY_PARAM_SEP_RE = re.compile(r"&[A-Za-z0-9_][A-Za-z0-9_.\-]*=")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
     # 西里尔小写
@@ -486,10 +493,24 @@ def _mask_url_fragments(s: str, prot: str = "") -> str:
 # `DBPASSWORD`），否则前缀连写键会漏判（codex/agy 第十八轮阻断）。带引号的值是结构化
 # 数据，不给散文豁免（agy 第十八轮：`%3Bpassword="DemoOnly42"`）。
 _ENC_SEP_KV = r"\s*[\"']?\s*(?P<sep>[:=：＝])"
+# 前缀上限必须**放宽**（agy 第二十一轮阻断 2）：`{0,20}?` 收束不了长前缀，
+# `github_actions_secret_token=`（前缀 22 字符）/ `very_long_application_password=`
+# （前缀 22 字符）这类长前缀强键在分隔符后整段被抹成空格而漏判——同一把键在自由文本里
+# 由 `_STRONG_KEY_PREFIXED_RE` 稳定隐去，两处口径必须一致。前缀仍允许为空（无前缀强键），
+# `s?` 保持可选：单数与复数强键都要认。
+# 值捕获跨空白（`\S+(?:[ \t]+\S+)*`）：`%20` / `%09` 解码出的空白不能把值截在首段，
+# 否则 `password=secret%20DemoOnly42` 只判到 `secret` 就放行，密钥体整段漏掉
+# （agy 第二十一轮非阻断观察 1）。
 _ENC_SEP_ASSIGN_RE = re.compile(
-    r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,20}?(?:" + _STRONG_KEY + r"|pass)s?"
-    + _ENC_SEP_KV + r"\s*(?P<val>\S+)")
+    r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,64}?(?:" + _STRONG_KEY + r"|pass)s?"
+    + _ENC_SEP_KV + r"\s*(?P<val>\S+(?:[ \t]+\S+)*)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
+# 分隔符之后紧跟另一个 URL 且带强键 query（agy 第二十一轮非阻断观察 2）：
+# `{"url":"https://h/#docs;https://other/?token=LEAK"}` 里引号内的 `;` 后面是独立 URL，
+# 不是文档锚点，掩码必须在这里终止，否则后面的 `?token=` 被整段抹掉而漏判。
+_ENC_SEP_URL_RE = re.compile(
+    r"\s*[\"']?[A-Za-z][A-Za-z0-9+.\-]*://[^\s]*[?&](?:" + _STRONG_KEY
+    + r"|pass(?:word|wd)?)s?=")
 
 
 def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
@@ -519,12 +540,16 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
     # 先解码：编码子锚点 `%23details` 解出来才是 `#`，否则「字面分号 + 编码子锚点」的组合
     # 会被误伤（agy 第二十轮非阻断观察 1）。
     val = unquote(val)
+    # 段判定：段内**每个**空白分隔的令牌都必须是普通英文单词才算文档锚点。
+    #   · `token:overview see the docs`（锚点后跟散文）仍放行；
+    #   · `secret DemoOnly42` 里 `DemoOnly42` 带数字 → 判独立赋值（观察 1）。
+    # 句末标点**不剥**（观察 3）：`password=secret!` / `password=secret%21` 里的 `!` 是值的
+    # 一部分，自由文本 `password=secret!` 会隐去，编码分隔符后必须同口径。段内只剩标点
+    # （`!!!` / `...`）不是普通词，也不是「没有值」，仍然判。
     for seg in re.split("[" + re.escape(_ENC_SEP_STOPS) + "]", val):
-        if not seg:
+        if not seg.strip():
             continue
-        core = seg.rstrip(".,;:!?。，；：！？")
-        # 段内只剩标点（`!!!` / `...`）不是普通词，也不是「没有值」。
-        if not core or not _PLAIN_WORD_RE.match(core):
+        if any(not _PLAIN_WORD_RE.match(tok) for tok in seg.split()):
             return True
     return False
 
@@ -556,7 +581,8 @@ def _mask_url_line(line: str, prot: str) -> str:
             if quote and ch == quote and not prot_ch:
                 break
             if ch in _FRAG_ENDS:
-                if _enc_sep_hides_credential(line[end + 1:], literal=not prot_ch):
+                if (_enc_sep_hides_credential(line[end + 1:], literal=not prot_ch)
+                        or _ENC_SEP_URL_RE.match(line[end + 1:])):
                     # 分隔符（字面或编码、引号内外）后面紧跟「强键 + 非普通英文单词的值」
                     # 时它是独立赋值而不是片段内容，掩码必须在这里终止。
                     break
@@ -706,13 +732,19 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
                 tok.rstrip(".,;:!?。，；：！？"))):
             return True
     for m in _PASS_KEY_RE.finditer(wl):
-        v = m.group(1)
+        mv = re.match(r"\s*(\S+)", wl[m.end():])
+        if not mv:
+            continue
+        v = mv.group(1)
+        # 块标量的正文扫描起点必须落在**值令牌之后**：正则不再吞值，`m.end()` 停在
+        # 分隔符处，直接拿它扫会把块头 `|-` 当成「不缩进的首行」而立刻 break，块体漏扫。
+        vend = m.end() + mv.end()
         if v[:1] in ("|", ">"):
             # YAML 块标量头：值在后续缩进行里（或拼行后紧跟在头后面）。
             rest_v = _BLOCK_HDR_RE.sub("", v, count=1)
             if rest_v and _looks_like_secret_value(rest_v):
                 return True
-            if _block_has_secret_value(wl, m.end()):
+            if _block_has_secret_value(wl, vend):
                 return True
             continue
         if _looks_like_secret_value(_pass_value_token(v)):
@@ -2842,11 +2874,17 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
     for pj in rows[:300]:
         # 渲染入口也复用同一清洗：本函数是公开 API，不能假定调用方已经洗过。
         name = _redact(str((pj.get("names") or [pj.get("pid", "")])[0]), 120)
-        purpose = _shorten((pj.get("purpose") or "").replace("|", "\\|"), 60)
+        # 入口兜底：本函数是公开 API，调用方可能直接喂未清洗的 project 字典
+        # （`rebuild()` 内部先过 `_sanitize_project_fields` 才安全），`purpose` 同样要过
+        # 同一套脱敏，否则凭据会直接渲染进 summary.md（agy 第二十一轮非阻断观察 5）。
+        purpose = _shorten(
+            _redact(str(pj.get("purpose") or ""), 400).replace("|", "\\|"), 60)
         stages = pj.get("stages") or {}
         last_stage = ""
         if stages:
             last_stage = sorted(stages.items(), key=lambda kv: -kv[1])[0][0]
+        # 与 purpose 同理：阶段名也是渲染入口，未清洗的字典里它同样可能是自由文本。
+        last_stage = _redact(str(last_stage), 120)
         lines.append("| %s | `%s` | %s | `%s` | %s |" % (
             name, _redact(str((pj.get("paths") or [""])[0]), 400), purpose, last_stage,
             pj.get("last_at", "")))
