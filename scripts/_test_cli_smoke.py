@@ -21,6 +21,7 @@
 文案会改，行为契约不该跟着漂。
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,7 +45,14 @@ def check(name, ok, detail=""):
 
 
 def run(root, args, timeout=90):
-    p = subprocess.run([sys.executable, str(SCRIPT), "--root", root] + args,
+    # `--root` 必须写在**子命令之后**：它是各 subparser 的父参数，写在前面的会被
+    # 子命令的默认值 None 覆盖，于是 root 回落成 cwd（= 仓库根），用例就往真实台账里写。
+    argv = [sys.executable, str(SCRIPT)]
+    if args:
+        argv += [args[0], "--root", str(root)] + list(args[1:])
+    else:
+        argv += ["--root", str(root)]
+    p = subprocess.run(argv,
                        capture_output=True, encoding="utf-8", errors="replace",
                        timeout=timeout)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
@@ -61,26 +69,36 @@ def main():
     isolate_database("cli-smoke")
 
     with tempfile.TemporaryDirectory() as tmp:
+        # 每轮唯一：登记的锁是持久的，写死任务号会让「上轮失败 → 本轮必红」自我传染。
+        tid = "T-SMOKE-%d" % os.getpid()
         # 装置：先认领一个任务，后续子命令才有东西可操作
-        rc, out = run(tmp, ["claim", "--task-id", "T-SMOKE",
+        rc, out = run(tmp, ["claim", "--task-id", tid,
                             "--task", "冒烟测试用任务",
                             "--client", "S", "--files", "scripts/smoke_target.py"])
         check("装置：claim 成功（否则后续判据不具判别力）",
               rc == 0 and "认领成功" in out, "rc=%s" % rc)
+
+        # 租约：claim 打印 `lease=<id>`，renew/release 必须把它传回去。
+        # client 只是标签，不能证明持有权——不传就会被拒（这条守卫一度是红的：
+        # 租约上线后用例仍按旧 CLI 调用，等于续约/释放两件事长期没被验证过）。
+        _lm = re.search(r"lease=([0-9A-Za-z._\-]+)", out)
+        lease = _lm.group(1) if _lm else ""
+        check("claim 输出 lease_id（renew/release 依赖它）", bool(lease), out[-200:])
 
         cases = [
             # (名称, 参数, 期望rc, 必须出现的标记)
             ("board 能列出看板", ["board"], 0, "看板"),
             ("whoami 能报当前身份", ["whoami"], 0, "agent_word"),
             ("log 能列工作日志", ["log", "--limit", "5"], 0, "登记"),
-            ("renew 能续租", ["renew", "--task-id", "T-SMOKE",
-                             "--extend", "10"], 0, "续期"),
+            ("renew 能续租", ["renew", "--task-id", tid,
+                             "--extend", "10", "--lease", lease], 0, "续期"),
             ("gc 能跑（无可清理时也要正常收尾）", ["gc"], 0, "僵尸锁"),
             ("check-file 检出已占用文件", ["check-file",
                                         "--files", "scripts/smoke_target.py"], 1, "冲突"),
             ("check-file 对空闲文件放行", ["check-file",
                                         "--files", "scripts/definitely_free.py"], 0, "检查通过"),
-            ("release 能释放", ["release", "--task-id", "T-SMOKE"], 0, "释放"),
+            ("release 能释放", ["release", "--task-id", tid,
+                              "--lease", lease], 0, "释放"),
         ]
 
         for name, args, want_rc, marker in cases:
@@ -97,7 +115,7 @@ def main():
                   out[-160:] if "Traceback" in out else "")
 
         # 重复操作：同一任务连释放两次，第二次应明确说「无活跃锁」而非报错
-        rc, out = run(tmp, ["release", "--task-id", "T-SMOKE"])
+        rc, out = run(tmp, ["release", "--task-id", tid, "--lease", lease])
         check("重复释放给出明确提示（幂等、不崩）",
               rc == 0 and ("并无活跃锁" in out or "已释放" in out),
               "rc=%s %s" % (rc, out.strip()[:100]))
