@@ -2106,7 +2106,7 @@ def main():
 
     # M48/M49：`pass` 值退回「逗号即截断」。
     _orig_pvt = pr._pass_value_token
-    pr._pass_value_token = lambda v: (v.split(",")[0] if any(
+    pr._pass_value_token = lambda v, vprot="": (v.split(",")[0] if any(
         q in v for q in pr._QUOTES) else v)
     try:
         _m48 = pr._redact('dbpass=alpha, "K9mP2xQ8"')
@@ -2131,6 +2131,274 @@ def main():
        repr(_m50))
     ck("M51 还原后 P4-4 仍隐去",
        pr._redact("https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer") == W)
+
+    # ---------------------------------------------------------------- T37 第二十六轮
+    section("T37 第二十六轮契约：值形态双形态 / 键名去分隔符 / 片段起点与点分下标 / "
+            "键名包裹符与后缀 / 块分支拆词 / 字典拼行 / userinfo 引号 / 逗号后字段取值")
+
+    # ---- X1 codex 第二十五轮 8 类 ----
+    for i, (obj, keyname) in enumerate((
+            ({"dbpass": "M8%6BP3%71Z9%78L"}, "dbpass"),
+            ({"db\u200bpa\u200bss": "M8kP3qZ9xL"}, "db\u200bpa\u200bss"))):
+        _got = pr._redact_tree({"nm": obj})
+        ck("X1-%d 字典裸 pass 的编码值/拆键整条隐去（%s）" % (i, keyname[:12]),
+           _got == {"nm": {keyname: W}}, _got)
+    _X1 = [
+        "https://portal.local/#ref%3Bpage=1%26TOKEN%3AM8kP3qZ9xL",
+        "https://portal.local/#ref%3Bservice.password%3DM8kP3qZ9xL",
+        "https://portal.local/#ref%3B%EF%BC%88password%3DM8kP3qZ9xL%EF%BC%89",
+        "dbpassword = hunter.",
+        "secrets : hunter.",
+        "api_keys = hunter.",
+        'dbpass="alpha", "M8kP3qZ9xL"',
+        'pass%3D%22K9%5C%22%20M8kP3qZ9xL%22',
+    ]
+    for i, raw in enumerate(_X1):
+        ck("X1-%d codex 第二十五轮形状整条隐去（%s）" % (i + 2, raw[:38]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- X2 agy 第二十五轮 5 类新形状 + 3 类共有边界 ----
+    for i, raw in enumerate(("%4B%39%6D%50%32%78%51%38%76%4C",
+                             "K9%6D%50%32%78%51%38",
+                             "K9mP\\\n2xQ8")):
+        _got = pr._redact_tree({"nm": {"dbpass": raw}})
+        ck("X2-1-%d 字典值的全编码/拼行形态整条隐去" % i,
+           _got == {"nm": {"dbpass": W}}, _got)
+    for i, raw in enumerate((
+            "https://portal.local/#ref%3Bpage=1%26dbpassword%20=%20hunter.",
+            'dbpass="alpha" K9mP2xQ8',
+            "https://portal.local/#ref%3Bdbpass%3D%22alpha%22%2C%22K9mP2xQ8%22",
+            'dbpass=alpha, "env":K9mP2xQ8',
+            "%7B%22pass%22%3A%22K9%5C%22,mP2xQ8vL%22%7D",
+            "%7B%22pass%22%3A%22K9%5C%22%20mP2xQ8vL%22%7D",
+            'pass%3D%22K9%5C%22%20mP2xQ8vL%22',
+            '%70ass="K9\\",mP2xQ8vL"',
+            '%70ass="K9\\" mP2xQ8vL"',
+            "https://portal.local/#ref%3Bdbpass%3D%22K9%5C%22,mP2xQ8vL%22",
+            '%70ass="K9\\u0022,mP2xQ8vL"',
+            "dbpass => alpha K9mP2xQ8",
+            "['dbpass' => 'alpha K9mP2xQ8']",
+            "dbpass: > alpha K9mP2xQ8")):
+        ck("X2-2-%d 多值/转义引号/箭头块整条隐去（%s）" % (i, raw[:34]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    for i, raw in enumerate((
+            "https://portal.local/#!password=M8kP3qZ9xL",
+            "https://portal.local/#/password=M8kP3qZ9xL",
+            "https://portal.local/#db.password=M8kP3qZ9xL",
+            "https://portal.local/#ref%3Bdb.password=M8kP3qZ9xL",
+            "https://portal.local/#ref%3Bpage=1%26db.password=M8kP3qZ9xL",
+            "https://portal.local/#ref%3B/password=M8kP3qZ9xL",
+            "https://portal.local/?user[password]=M8kP3qZ9xL",
+            "https://portal.local/#user[password]=M8kP3qZ9xL",
+            "https://portal.local/#redirect=https://auth.local/cb#TOKEN=M8kP3qZ9xL",
+            "https://portal.local/#next=https://auth.local/cb?db.token=M8kP3qZ9xL")):
+        ck("X2-3-%d 片段起点/点分/下标/嵌套 # 整条隐去（%s）" % (i, raw[:36]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    for i, raw in enumerate(("**password**: M8kP3qZ9xL", "``password``: M8kP3qZ9xL",
+                             "\u201cpassword\u201d: M8kP3qZ9xL",
+                             'cfg["password"]=M8kP3qZ9xL',
+                             "pass_prod=M8kP3qZ9xL", "dbpass1=M8kP3qZ9xL",
+                             "api.key=M8kP3qZ9xL")):
+        ck("X2-4-%d 包裹符/下标/后缀/点分键名整条隐去（%s）" % (i, raw[:28]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    ck("X2-4-7 字典键名带编号也整条隐去",
+       pr._redact_tree({"nm": {"dbpass1": "M8kP3qZ9xL"}})
+       == {"nm": {"dbpass1": W}})
+    for i, raw in enumerate(('mysql://root:pass\\"word@db.internal/app',
+                             'https://deploy:p"ss@db.internal/app')):
+        ck("X2-5-%d userinfo 含引号整条隐去（%s）" % (i, raw[:32]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # X2 对照：定案保留形状不能被「一律隐去」蒙过
+    for i, raw in enumerate((
+            "https://docs.example/guide#sections%3Btoken:overview%23details",
+            "https://h/#docs%3Btoken=abcdefghijklmnop",
+            "https://h/#docs%3Bdb_api_key=documentation",
+            "mailto:alice2026@example.com",
+            "tests_pass: 352/352",
+            "bypass: 0",
+            "Generate an API key: documentation.",
+            "https://h/?pass=true&2fa=1",
+            "https://h/?pass=true&v2=1",
+            '{"pass":true,"tests_pass":"352/352"}',
+            "node20.11.1 / python3.12 已安装",
+            "Ctrl+Shift+PageDown 可以翻页")):
+        ck("X2-K%d 定案保留仍原样（%s）" % (i, raw[:34]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- 落盘：六类各取一条 + 一条保留 ----
+    pr.register_event("note", project={"path": str(_WORK / "r26-1")},
+                      nm={"dbpass": "M8%6BP3%71Z9%78L"})
+    pr.register_event("note", project={"path": str(_WORK / "r26-2")},
+                      note="dbpassword = hunter.")
+    pr.register_event("note", project={"path": str(_WORK / "r26-3")},
+                      note="https://portal.local/#!password=M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r26-4")},
+                      note="**password**: M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r26-5")},
+                      note='dbpass=alpha, "env":K9mP2xQ8')
+    pr.register_event("note", project={"path": str(_WORK / "r26-6")},
+                      note='mysql://root:pass\\"word@db.internal/app')
+    pr.register_event("note", project={"path": str(_WORK / "r26-keep")},
+                      note="https://docs.example/guide#sections%3Btoken:overview%23details")
+    _w1 = _events_for("r26-1")
+    _w2 = _events_for("r26-2")
+    _w3 = _events_for("r26-3")
+    _w4 = _events_for("r26-4")
+    _w5 = _events_for("r26-5")
+    _w6 = _events_for("r26-6")
+    _wk = _events_for("r26-keep")
+    ck("落盘：编码字典值整条隐去",
+       [(e.get("nm") or {}).get("dbpass") for e in _w1] == [W],
+       [(e.get("nm") or {}).get("dbpass") for e in _w1][:1])
+    ck("落盘：键名后带排版空格的连写键整条隐去",
+       [e.get("note") for e in _w2] == [W], [e.get("note") for e in _w2][:1])
+    ck("落盘：片段 `#!` 整条隐去",
+       [e.get("note") for e in _w3] == [W], [e.get("note") for e in _w3][:1])
+    ck("落盘：Markdown 加粗键名整条隐去",
+       [e.get("note") for e in _w4] == [W], [e.get("note") for e in _w4][:1])
+    ck("落盘：逗号后字段值整条隐去",
+       [e.get("note") for e in _w5] == [W], [e.get("note") for e in _w5][:1])
+    ck("落盘：userinfo 含引号整条隐去",
+       [e.get("note") for e in _w6] == [W], [e.get("note") for e in _w6][:1])
+    ck("落盘：保留下拉样例仍原样",
+       [e.get("note") for e in _wk]
+       == ["https://docs.example/guide#sections%3Btoken:overview%23details"],
+       [e.get("note") for e in _wk][:1])
+    ck("落盘：本组明文都没进事件",
+       not any(s in json.dumps(_w1 + _w2 + _w3 + _w4 + _w5 + _w6,
+                               ensure_ascii=False)
+               for s in ("M8%6BP3", "hunter.", "M8kP3qZ9xL", "K9mP2xQ8",
+                         "db.internal")))
+
+    # ---- 变异自检：每条只证明对应判据不是自伤 ----
+    _re = pr.re
+    # M52：值形态退回「先删 %XX 再判」。
+    _orig_ss = pr._secret_shape
+    pr._secret_shape = lambda v: _orig_ss(_re.sub(r"%[0-9A-Fa-f]{2}", "", v))
+    try:
+        _m52 = pr._redact_tree({"nm": {"dbpass": "M8%6BP3%71Z9%78L"}})
+    finally:
+        pr._secret_shape = _orig_ss
+    ck("M52 值形态退回旧口径时 X1-0 原样（证明 X1-0 不是自伤判据）",
+       _m52 != {"nm": {"dbpass": W}}, _m52)
+
+    # M53：键名退回逐段判（不留去分隔符形态）。
+    _orig_bpn = pr._is_bare_pass_key_name
+
+    def _old_bpn(key):
+        if not isinstance(key, str):
+            return False
+        for v in pr._key_variants(key):
+            for t in pr._norm_key(v).split("_"):
+                if t and t.endswith("pass"):
+                    return True
+        return False
+
+    pr._is_bare_pass_key_name = _old_bpn
+    try:
+        _m53 = pr._redact_tree({"nm": {"db\u200bpa\u200bss": "M8kP3qZ9xL"}})
+    finally:
+        pr._is_bare_pass_key_name = _orig_bpn
+    ck("M53 键名退回逐段判时 X1-1 原样",
+       _m53 != {"nm": {"db\u200bpa\u200bss": W}}, _m53)
+
+    # M54：键名包裹符 / 下标 / 点分退回旧口径。
+    _OLD_SEP = r"(?:[^\S\r\n]|[_-])"
+    _OLD_STRONG = (r"(?:pass" + _OLD_SEP + r"*(?:word|wd|phrase)|secret|token"
+                   r"|authorization|api" + _OLD_SEP + r"*key|access" + _OLD_SEP
+                   + r"*token|private" + _OLD_SEP + r"*token|client" + _OLD_SEP
+                   + r"*secret)")
+    _OLD_KV = r"\s*[\"'`]?\s*[:=：＝]"
+    _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE, pr._PASS_KEY_RE)
+    pr._STRONG_KEY_RE = _re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?P<key>" + _OLD_STRONG + r")" + _OLD_KV)
+    pr._STRONG_KEY_PREFIXED_RE = _re.compile(
+        r"(?i)(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9_\-]*?(?:" + _OLD_STRONG
+        + r")s?|(?:" + _OLD_STRONG + r")s)" + _OLD_KV)
+    pr._PASS_KEY_RE = _re.compile(
+        r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
+    try:
+        _m54 = [pr._redact(x) for x in ("**password**: M8kP3qZ9xL",
+                                        'cfg["password"]=M8kP3qZ9xL',
+                                        "api.key=M8kP3qZ9xL",
+                                        "dbpass1=M8kP3qZ9xL")]
+    finally:
+        (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
+         pr._PASS_KEY_RE) = _save_kv
+    ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
+       all(x != W for x in _m54), [x[:24] for x in _m54])
+
+    # M55：query 尾部退回「只认 ? & + 紧邻 =」。
+    _save_q = pr._QUERY_CRED_RE
+    pr._QUERY_CRED_RE = _re.compile(
+        r"(?i)[?&](?:[A-Za-z0-9_\-]*?(?:" + _OLD_STRONG
+        + r"|pass(?:word|wd)?))s?=")
+    try:
+        _m55 = pr._redact(
+            "https://portal.local/#redirect=https://auth.local/cb#TOKEN=M8kP3qZ9xL")
+    finally:
+        pr._QUERY_CRED_RE = _save_q
+    ck("M55 query 尾部退回旧口径时嵌套 #TOKEN 原样", _m55 != W, repr(_m55[:40]))
+
+    # M56：逗号后一律当「下一个字段」。
+    _orig_second = pr._second_segment
+    pr._second_segment = lambda tail, vprot="": ""
+    try:
+        _m56 = [pr._redact(x) for x in ('dbpass="alpha", "M8kP3qZ9xL',
+                                        'dbpass=alpha, "env":K9mP2xQ8')]
+    finally:
+        pr._second_segment = _orig_second
+    ck("M56 逗号后一律截断时两条原样", all(x != W for x in _m56),
+       [x[:26] for x in _m56])
+
+    # M57：userinfo 退回排除引号。
+    _save_u = (pr._URL_USERINFO_RE, pr._BARE_USERINFO_RE)
+    pr._URL_USERINFO_RE = _re.compile(
+        r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s\"'?#:]*:[^/\s\"'?#]*@")
+    pr._BARE_USERINFO_RE = _re.compile(
+        r"(?<![A-Za-z0-9._%+\-])(?P<pre>[A-Za-z0-9._%+\-]+):(?P<pw>[^\s/\"'@:]+)@"
+        r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9\-.]*[A-Za-z0-9])?)")
+    try:
+        _m57 = [pr._redact(x) for x in ('mysql://root:pass\\"word@db.internal/app',
+                                        'https://deploy:p"ss@db.internal/app')]
+    finally:
+        pr._URL_USERINFO_RE, pr._BARE_USERINFO_RE = _save_u
+    ck("M57 userinfo 退回排除引号时两条原样", all(x != W for x in _m57),
+       [x[:24] for x in _m57])
+
+    # M58：字典路径退回「只逐词元判」。
+    _orig_any3 = pr._any_secret_shaped
+
+    def _old_any(obj):
+        if isinstance(obj, str):
+            toks = obj.split() or [obj]
+            return any(pr._looks_like_secret_value(t) for t in toks)
+        if isinstance(obj, dict):
+            return any(_old_any(v) for v in obj.values())
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            return any(_old_any(v) for v in obj)
+        return False
+
+    pr._any_secret_shaped = _old_any
+    try:
+        _m58 = pr._redact_tree({"nm": {"dbpass": "K9mP\\\n2xQ8"}})
+    finally:
+        pr._any_secret_shaped = _orig_any3
+    ck("M58 字典路径退回逐词元判时拼行值原样",
+       _m58 != {"nm": {"dbpass": W}}, _m58)
+
+    # M59：裸 pass 键名退回「无后缀」。
+    _save_p = pr._PASS_KEY_RE
+    pr._PASS_KEY_RE = _re.compile(
+        r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
+    try:
+        _m59 = [pr._redact(x) for x in ("pass_prod=M8kP3qZ9xL",
+                                        "dbpass1=M8kP3qZ9xL")]
+    finally:
+        pr._PASS_KEY_RE = _save_p
+    ck("M59 裸 pass 键名退回无后缀时两条原样", all(x != W for x in _m59),
+       [x[:22] for x in _m59])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
