@@ -311,9 +311,17 @@ def _has_candidate(s: str) -> bool:
         if _looks_like_secret_value(m.group(1)):
             return True
     for m in _WEAK_KEY_RE.finditer(s):
-        vs, ve, _ = _bounded_value(s, m.end())
-        if ve > vs and _looks_like_secret_value(s[vs:ve]):
-            return True
+        vs, ve, ok = _bounded_value(s, m.end())
+        if ve > vs:
+            if _looks_like_secret_value(s[vs:ve]):
+                return True
+        elif not ok:
+            # 值是空的、下一行还有内容（`key:\n  abc123def456789`）：按**下一行**的形态判，
+            # 不能只看「有下一行」就隐去——`key:\n  documentation` 是正常笔记。
+            rest = s[m.end():].split("\n", 1)
+            nxt = rest[1].strip() if len(rest) > 1 else ""
+            if nxt and (_looks_like_secret_value(nxt) or _has_candidate(nxt)):
+                return True
     # 弱键 + 块标量：值在下一行，必须整条隐去（看不到就无法判定）
     if _WEAK_BLOCK_RE.search(s):
         return True

@@ -131,6 +131,8 @@ FUNCTION_CASES = [
     ("TASK-2026-12-01T09:14:02", "TASK-2026-12-01T09:14:02", "任务号"),
     ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
     ("All tests pass: 12/12", "All tests pass: 12/12", "pass 是动词，不是凭据键"),
+    ("key:\n  abc123def456789", W, "弱键的值在下一行（令牌）"),
+    ("key:\n  documentation", "key:\n  documentation", "弱键的值在下一行（普通词）"),
     ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
