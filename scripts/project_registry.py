@@ -163,7 +163,9 @@ _REDACTED = "***"
 _WHOLE_HIDE = "[含凭据或编码边界不确定，已整条隐去]"
 
 # 键名内部允许的分隔（不含换行）：换行拆键属于「不可判」，由拼行判定处理。
-_KEY_SEP = r"[ \t_\-]"
+# 键名内部的连接符：任意**非换行**空白（`\xa0` / `\x0b` 也要认，agy 第二十三轮阻断 5）
+# 加 `_` / `-`。不用 `\s`：`\s` 含 CR/LF，会让跨行的两个词拼成一个键名。
+_KEY_SEP = r"(?:[^\S\r\n]|[_-])"
 # 注意 `pass` 后面必须跟 `word|wd`：`pass:` 在正常文本里是动词（`All tests pass: 12/12`），
 # 一律当敏感键会把测试结论整条吃掉；裸 `pass` 由 `_PASS_KEY_RE` 按值形态单独判。
 _STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd|phrase)|secret|token|authorization"
@@ -175,7 +177,7 @@ _STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd|phrase)|secret|token|author
 # 结构里的 `key` / `auth` 一律按普通字段语义处理，只有命中**可独立识别的凭据
 # 格式**（令牌 / PEM / Bearer / userinfo / JWT / 强键赋值）才整条隐去。
 # 键名后的分隔符：ASCII 与全角都认（中文输入下 `password：xxx` 是最自然的写法）。
-_KV = r"\s*[\"']?\s*[:=：＝]"
+_KV = r"\s*[\"'`]?\s*[:=：＝]"
 
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
@@ -233,7 +235,7 @@ _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 凭据永远扫不到。与 `_STRONG_KEY_RE` 同口径：正则只匹配到分隔符，值由调用方用
 # `re.match(r"\s*(\S+)", wl[m.end():])` 取。
 _PASS_KEY_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"']?\s*[:=：＝]")
+    r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
 # query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
 # 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
 # 参数名允许数字开头（agy 第二十一轮非阻断观察 4）：`&2fa=1` 是普通参数，只认
@@ -276,7 +278,9 @@ def _looks_like_secret_value(v: str) -> bool:
     # 前后空白也要剥（agy 第二十二轮阻断 6）：字典路径的值常带引号内空白
     # （`{"dbpass": " K9mP2xQ8vL"}`），留着空白会让下面的 `re.search(r"\s", v)`
     # 直接判「不像凭据」。
-    v = re.sub(r"%[0-9A-Fa-f]{2}", "", str(v or "").strip(" \t\r\n\"'"))
+    # 先剥引号再剥空白，两步都做：`" K9m…"` 与 `\u00a0K9m…` 都要归一
+    # （agy 第二十三轮阻断 1：只剥 ASCII 空白时 `\u00a0` / `\x0b` 前导值整条放行）。
+    v = re.sub(r"%[0-9A-Fa-f]{2}", "", str(v or "").strip().strip("\"'").strip())
     # `All tests pass: 2026-12-10T15:54:51` 的 `10T15`、`Tests pass: Python3.11` 的
     # `Python3` 曾被当成字母数字混合密钥（第十八轮 agy 阻断）。
     if _STRUCT_VALUE_RE.fullmatch(_CAMEL_UNDO_RE.sub("", v)):
@@ -500,7 +504,7 @@ def _mask_url_fragments(s: str, prot: str = "") -> str:
 # 锚点，掩码必须在这里终止。键名前缀按连写形态一并认（`dbPassword` / `my_token` /
 # `DBPASSWORD`），否则前缀连写键会漏判（codex/agy 第十八轮阻断）。带引号的值是结构化
 # 数据，不给散文豁免（agy 第十八轮：`%3Bpassword="DemoOnly42"`）。
-_ENC_SEP_KV = r"\s*[\"']?\s*(?P<sep>[:=：＝])"
+_ENC_SEP_KV = r"\s*[\"'`]?\s*(?P<sep>[:=：＝])"
 # 前缀**不设上限**（codex 第二十二轮阻断 3）：`{0,64}?` 只是把边界从 22 推到 65，
 # 换个更长的前缀照样漏判——上限本身就是缺陷，不是「再放宽一点」。`[A-Za-z0-9_\-]` 配惰性
 # 量词时引擎逐位尝试、每个位置都是锚定分支，复杂度对输入长度线性，不会因放开上限回溯爆炸。
@@ -509,7 +513,7 @@ _ENC_SEP_KV = r"\s*[\"']?\s*(?P<sep>[:=：＝])"
 # 解码出的空白把值截在首段——`password=secret%0BDemoOnly42` 只判到 `secret` 就放行。
 # 不用 `\s`：`\s` 含 CR/LF，会跨行把下一行并进值，反而把「本行之后的独立字段」一起吞掉。
 _ENC_SEP_ASSIGN_RE = re.compile(
-    r"(?i)\s*[\"']?[A-Za-z0-9_\-]*?(?:" + _STRONG_KEY + r"|pass)s?"
+    r"(?i)\s*[\"'`(\[{]*[A-Za-z0-9_\-]*?(?:" + _STRONG_KEY + r"|pass)s?"
     + _ENC_SEP_KV + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
 # 分隔符之后紧跟另一个 URL 且带强键 query（agy 第二十一轮非阻断观察 2）：
@@ -614,6 +618,14 @@ def _mask_url_line(line: str, prot: str) -> str:
                 else:
                     break
             if ch == "#" and frag < 0 and not prot_ch:
+                # `#` 后面直接就是凭据（`#access_token=…` / `#/auth/cb?TOKEN=…` /
+                # `#ref&password=…` / `#ref?password=…`）时不能把整段抹成空格——那会让
+                # 下游扫描器完全失明（agy 第二十三轮阻断 4b）。这里用 literal=False：
+                # `:` 写法仍按值形态判，`#sections:overview` 这类锚点不受影响。
+                if (_enc_sep_hides_credential(line[end + 1:])
+                        or _enc_sep_tail_hit(line[end + 1:])):
+                    end += 1
+                    continue
                 frag = end
             end += 1
         if frag >= 0:
@@ -682,6 +694,9 @@ def _block_has_secret_value(text: str, pos: int) -> bool:
     return False
 
 
+_NEW_FIELD_RE = re.compile(r"\s*[\"'`][^\"'`]*[\"'`]\s*[:=：＝]")
+
+
 def _pass_value_token(v: str) -> str:
     r"""裸 `pass` 的值令牌：紧凑 JSON 里不能把后续字段一起吞进来。
 
@@ -715,15 +730,31 @@ def _pass_value_token(v: str) -> str:
                 i += 2
                 continue
             if ch == q:
-                break
+                # 闭合引号后必须接结构符 / 空白 / 结尾才算真闭合：`%5C%22` 会在同一轮
+                # 解码里还原成普通 `"`，直接截断只拿到 `K9`（agy 第二十三轮阻断 2）。
+                nxt = v[i + 1:i + 2]
+                if i + 1 >= len(v) or nxt in ",}] \t\r\n":
+                    return "".join(out)
+                out.append(ch)
+                i += 1
+                continue
             out.append(ch)
             i += 1
         return "".join(out)
     if any(q in v for q in _QUOTES):
+        cut = -1
         for i, ch in enumerate(v):
             if ch in ",}]":
-                v = v[:i]
+                cut = i
                 break
+        if cut > 0:
+            head, tail = v[:cut], v[cut + 1:]
+            # 逗号后面形如「引号 + 键名 + 分隔符」时那是**下一个字段**
+            # （`{"pass":true,"tests_pass":"352/352"}`），不能并进来；否则它是第二个值
+            # （`dbpass=alpha, "K9mP2xQ8"`），必须一起判（agy 第二十三轮阻断 6）。
+            if _NEW_FIELD_RE.match(tail):
+                return head
+            return head + " " + re.sub(r"[,}\]]", " ", tail)
     m = _QUERY_PARAM_SEP_RE.search(v)
     if m:
         return v[:m.start()]
@@ -799,10 +830,11 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             return True
     for m in _STRONG_KEY_PREFIXED_RE.finditer(wl):
         # 连写/复数强键（`dbpassword=` / `api_keys=` / `secrets:`）与含空格的键名
-        # （`api key:`）都走这里：同一段值按词元判。句末**只允许句号**——`hunter!` 里的
-        # `!` 属于值（agy 第二十二轮阻断 3），而 `Generate an API key: documentation.`
-        # 是句子，句号属于标点。
-        if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=True):
+        # （`api key:`）都走这里。句号豁免**只给含空格的键名**：那是散文名词短语
+        # （`Generate an API key: documentation.`）；连写强键是结构化赋值，句号也属于值
+        # （agy 第二十三轮阻断 3：`dbpassword=hunter.` 曾整条放行）。
+        prose_key = " " in m.group(0)
+        if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=prose_key):
             return True
     for m in _PASS_KEY_RE.finditer(wl):
         v, _vpos = _value_run(wl, m.end())
@@ -1282,7 +1314,10 @@ def _any_secret_shaped(obj: Any) -> bool:
     （agy 第十九轮阻断 3）。
     """
     if isinstance(obj, str):
-        return _looks_like_secret_value(obj)
+        # 逐词元判（agy 第二十三轮阻断 1）：整串丢给 `_looks_like_secret_value` 时，
+        # `alpha K9mP2xQ8` 里的空白会让它一律返回 False。
+        toks = obj.split() or [obj]
+        return any(_looks_like_secret_value(t) for t in toks)
     if isinstance(obj, dict):
         return any(_any_secret_shaped(v) for v in obj.values())
     if isinstance(obj, (list, tuple, set, frozenset)):
