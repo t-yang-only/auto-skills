@@ -138,6 +138,12 @@ FUNCTION_CASES = [
     ("auth: >-\n  deployment notes", "auth: >-\n  deployment notes",
      "弱键折叠块 + 普通正文"),
     ("key: |- # generated\n  abc123def456789", W, "弱键块 + 令牌正文"),
+    ("key: |-\n  AAAA\n  BBBB\n  CCCC\n  abc123def456789", W,
+     "块正文第 4 行才是令牌"),
+    ("auth: |-\n  documentation\nrelease-2026:",
+     "auth: |-\n  documentation\nrelease-2026:", "块后面同级的正常字段不吞"),
+    ("auth: documentation\n2026 release", "auth: documentation\n2026 release",
+     "抹平换行不得把两行正常文字拼成令牌"),
     ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
@@ -545,6 +551,27 @@ def main():
     # 清洗返回值必须是二元组（曾因一处 return 少一个值导致调用方解包崩）
     got18 = pr._scrub_event_files()
     ck("清洗返回 (改写数, 失败数)", isinstance(got18, tuple) and len(got18) == 2, got18)
+
+    # ---------------------------------------------------------------- T19 第八轮
+    section("T19 第八轮：清洗期间必须持全局锁")
+
+    held = {"ok": False}
+
+    def _probe(p):                      # 被清洗调用时，尝试再取同一把全局锁
+        try:
+            with pr._FileLock(pr.registry_dir() / "events", timeout=0.1):
+                pass
+        except TimeoutError:
+            held["ok"] = True
+        return 0, 0, True
+
+    orig = pr._scrub_one_event_file
+    pr._scrub_one_event_file = _probe
+    try:
+        pr._scrub_event_files()
+    finally:
+        pr._scrub_one_event_file = orig
+    ck("清洗期间持有全局注册库锁（追加/轮转被阻塞）", held["ok"])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
