@@ -261,6 +261,105 @@ def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
     return cur, _decode_round(cur) == cur
 
 
+_HEX2_RE = re.compile(r"[0-9A-Fa-f]{2}")
+_JSON_U_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_FLATTEN_RE = re.compile(r"\r?\n\s*")
+
+
+def _tracked_replace(text: str, prot: str, old: str, new: str,
+                     mark: Optional[str] = None):
+    """`str.replace` 的带保护位版本（左到右、不重叠，与 `str.replace` 同序）。"""
+    if not old or old not in text:
+        return text, prot
+    out = []
+    pout = []
+    i, n = 0, len(text)
+    while i < n:
+        if text.startswith(old, i):
+            out.append(new)
+            if mark is not None:
+                pout.append(mark * len(new))
+            else:
+                seg = prot[i:i + len(old)]
+                pout.append(("1" if "1" in seg else "0") * len(new))
+            i += len(old)
+            continue
+        out.append(text[i])
+        pout.append(prot[i] if i < len(prot) else "0")
+        i += 1
+    return "".join(out), "".join(pout)
+
+
+def _decode_round_tracked(s: str, prot: str):
+    """`_decode_round` 的带保护位版本：文本逐字符一致，保护位标出转义来源。"""
+    out = []
+    pout = []
+    i, n = 0, len(s)
+    while i < n:
+        if s[i] == "%" and i + 3 <= n and _HEX2_RE.fullmatch(s[i + 1:i + 3]):
+            j = i
+            buf = bytearray()
+            while j + 3 <= n and s[j] == "%" and _HEX2_RE.fullmatch(s[j + 1:j + 3]):
+                buf.append(int(s[j + 1:j + 3], 16))
+                j += 3
+            text = bytes(buf).decode("utf-8", "replace")
+            out.append(text)
+            pout.append("1" * len(text))
+            i = j
+            continue
+        out.append(s[i])
+        pout.append(prot[i] if i < len(prot) else "0")
+        i += 1
+    cur, cprot = "".join(out), "".join(pout)
+    out = []
+    pout = []
+    i, n = 0, len(cur)
+    while i < n:
+        m = _JSON_U_RE.match(cur, i)
+        if m:
+            out.append(chr(int(m.group(1), 16)))
+            pout.append("1")
+            i = m.end()
+            continue
+        out.append(cur[i])
+        pout.append(cprot[i] if i < len(cprot) else "0")
+        i += 1
+    cur, cprot = "".join(out), "".join(pout)
+    for esc, ch in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t")):
+        cur, cprot = _tracked_replace(cur, cprot, esc, ch, "1")
+    cur, cprot = _tracked_replace(cur, cprot, "\r\n", "\n")
+    cur, cprot = _tracked_replace(cur, cprot, "\r", "\n")
+    return cur, cprot
+
+
+def _decode_all_tracked(s: str, rounds: int = 6):
+    """`_decode_all` 的带保护位版本：返回 (文本, 保护位, 是否收敛)。"""
+    cur, cprot = s, "0" * len(s)
+    for _ in range(rounds):
+        nxt, nprot = _decode_round_tracked(cur, cprot)
+        if nxt == cur:
+            return cur, cprot, True
+        cur, cprot = nxt, nprot
+    nxt, _ = _decode_round_tracked(cur, cprot)
+    return cur, cprot, nxt == cur
+
+
+def _flatten_tracked(s: str, prot: str):
+    """`re.sub(r"\r?\n\s*", "", s)` 的带保护位版本（删字符时同步删保护位）。"""
+    out = []
+    pout = []
+    i, n = 0, len(s)
+    while i < n:
+        m = _FLATTEN_RE.match(s, i)
+        if m and m.end() > i:
+            i = m.end()
+            continue
+        out.append(s[i])
+        pout.append(prot[i] if i < len(prot) else "0")
+        i += 1
+    return "".join(out), "".join(pout)
+
+
 
 
 def _jwt_spans(text: str) -> List[Tuple[int, int]]:
@@ -296,41 +395,75 @@ def _jwt_spans(text: str) -> List[Tuple[int, int]]:
 # URL 片段在结构化文本里的终止符：紧凑 JSON / 列表 / 括号 / 参数串的后缀字符。
 # 少一个就会把「片段之后的独立字段」一起掩进片段里，等于放弃那段文本的判定。
 _FRAG_ENDS = "\"',;)]}><|`"
+# URL 起点紧跟在引号后面时，token 到**闭合引号**为止：`"…/guide#sections;token:overview"`
+# 里那个 `;` 仍属同一片段，拿它当终止符会把文档锚点误判成凭据（PR#9 第十六轮反例 B）。
+# 引号内只放宽 `;` 一项，其余结构符照旧终止——放宽面越小，「片段之后真有独立赋值」
+# 被一起吞掉的风险越小。
+_QUOTES = "\"'`"
+# 保护位：该字符来自转义（`%23` / `%3B` / `\u0023` …）。受保护的 `#` **不开片段**：
+# `https://h/a%23b?%74oken=X` 解码后路径里的 `#` 是路径内容，当成片段起点会把
+# 后面的查询凭据一起掩掉（PR#9 第十六轮反例 A）。受保护的引号也不开引号上下文。
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
 
 
-def _mask_url_fragments(s: str) -> str:
-    """把 URL 片段（`scheme://…` 之后第一个 `#` 起）抹成空格。
+def _is_prot(prot: str, i: int) -> bool:
+    return bool(prot) and i < len(prot) and prot[i] == "1"
+
+
+def _mask_url_fragments(s: str, prot: str = "") -> str:
+    """把 URL 片段（`scheme://…` 之后第一个**字面** `#` 起）抹成空格。
 
     片段里的 `&key=…` 是片段内容，不是查询参数；抹掉后弱键扫描不再把它当候选
-    （PR#9 第十一轮反例）。
+    （PR#9 第十一轮反例）。`prot` 是与 `s` 等长的保护位串（'1' = 该字符来自转义），
+    只用来回答两件事：这个 `#` 是不是原文里真的片段起点、这个引号是不是真引号。
     """
-    out = []
-    for line in s.split("\n"):
-        pos = 0
-        while pos < len(line):
-            # `\S*?#` **非贪婪**：`#token:overview%23details` 解码后有两个 `#`，
-            # 贪婪匹配会从最后一个开始掩，把片段里的 `token:` 露给强键扫描
-            # （PR#9 第十五轮反例）。
-            m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*?#", line[pos:])
-            if not m:
+    if prot and len(prot) != len(s):
+        # 保护位与文本错位时不能猜：调用方按「编码边界不确定」整条隐去。
+        raise ValueError("prot length mismatch")
+    lines = s.split("\n")
+    plines = []
+    idx = 0
+    for ln in lines:
+        plines.append(prot[idx:idx + len(ln)])
+        idx += len(ln) + 1
+    return "\n".join(_mask_url_line(ln, lp) for ln, lp in zip(lines, plines))
+
+
+def _mask_url_line(line: str, prot: str) -> str:
+    """单行掩码。逐字符扫描：正则表达不了「受保护 `#` 不算起点」与「引号内只看闭合引号」。"""
+    chars = list(line)
+    n = len(line)
+    pos = 0
+    while pos < n:
+        m = _SCHEME_RE.search(line, pos)
+        if not m:
+            break
+        start, after = m.start(), m.end()
+        quote = ""
+        if start > 0 and line[start - 1] in _QUOTES and not _is_prot(prot, start - 1):
+            quote = line[start - 1]
+        frag = -1
+        end = after
+        while end < n:
+            ch = line[end]
+            if ch.isspace():
                 break
-            cut = pos + m.end() - 1                 # 第一个 `#` 的位置
-            # 掩到「URL 记号结束」为止。空白（含 U+00A0）与结构化文本的记号
-            # 终止符都算结束：紧凑 JSON `{"url":"https://h/#docs","password":"x"}`
-            # 里没有空白，只看空白会把后面的独立字段一起掩掉（PR#9 第十五轮反例）。
-            end = cut
-            while end < len(line) and not (line[end].isspace()
-                                           or line[end] in _FRAG_ENDS):
-                end += 1
-            line = line[:cut] + " " * (end - cut) + line[end:]
-            pos = end + 1
-        out.append(line)
-    return "\n".join(out)
+            if quote and ch == quote:
+                break
+            if ch in _FRAG_ENDS and not (quote and ch == ";"):
+                break
+            if ch == "#" and frag < 0 and not _is_prot(prot, end):
+                frag = end
+            end += 1
+        if frag >= 0:
+            chars[frag:end] = [" "] * (end - frag)
+        pos = end if end > start else start + 1
+    return "".join(chars)
 
 
 
 
-def _has_candidate(s: str) -> bool:
+def _has_candidate(s: str, prot: str = "") -> bool:
     """这个文本里有没有**可独立识别的**凭据候选。
 
     契约（PR#9 第十五轮，按 codex 第 14 轮设计裁决改为「按明确凭据语义脱敏」）：
@@ -339,6 +472,8 @@ def _has_candidate(s: str) -> bool:
         可以是公开记录号，也可以是有效访问密钥，检测器无从区分。代价是未知来源、
         无格式特征的凭据可能留存，调用方需提供明确的字段语义。
       · 裸 `pass` 仍按值形状判（codex 明确把这一项留在设计裁决范围之外）。
+      · `prot` 是判定变体的保护位串：受保护的 `#`（来自 `%23`）不算片段起点，
+        否则解码后路径里的 `#` 会把后面的查询凭据一起掩掉（PR#9 第十六轮 A）。
     """
     if not s:
         return False
@@ -348,7 +483,11 @@ def _has_candidate(s: str) -> bool:
         return True
     # 键赋值类只在「URL 片段已抹掉」的副本上扫：`https://docs.example/guide#token:overview`
     # 的 `token:` 是文档锚点，不是凭据（PR#9 第十四轮反例）。
-    wl = _mask_url_fragments(s)
+    try:
+        wl = _mask_url_fragments(s, prot)
+    except ValueError:
+        # 保护位与文本错位：不能猜，按「有候选」处理（fail-closed）。
+        return True
     if _QUERY_STRONG_RE.search(wl) or _STRONG_KEY_RE.search(wl):
         return True
     for m in _PASS_KEY_RE.finditer(wl):
@@ -383,21 +522,29 @@ def _redact(text: Any, limit: int = 0) -> str:
     dec, converged = _decode_all(raw)
     if not converged:
         return _trim_placeholder(limit)
+    # 解码要同时带出「哪些字符来自转义」：否则 `%23` 解出来的 `#` 会被当成片段起点，
+    # 把后面的查询凭据一起掩掉（PR#9 第十六轮反例 A）。
+    dec_t, prot_t, conv_t = _decode_all_tracked(raw)
+    if not conv_t or dec_t != dec or len(prot_t) != len(dec_t):
+        # 带保护位的解码与普通解码对不上 ⇒ 编码边界不可判，按契约整条隐去。
+        return _trim_placeholder(limit)
 
-    def _variants(s: str) -> List[str]:
+    def _variants(s: str, prot: str):
         """判定变体：原文 / 去掉换行的拼行 / 同形字母折叠 / 折叠后再拼行。
 
         必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
-        `p\u0410ssword` 折叠后才认得出来。
+        `p\u0410ssword` 折叠后才认得出来。每一份都带自己的保护位串。
         """
         conf = s.translate(_CONFUSABLE)
-        return [s, re.sub(r"\r?\n\s*", "", s), conf,
-                re.sub(r"\r?\n\s*", "", conf)]
+        flat, flat_prot = _flatten_tracked(s, prot)
+        conf_flat, conf_flat_prot = _flatten_tracked(conf, prot)
+        return [(s, prot), (flat, flat_prot), (conf, prot),
+                (conf_flat, conf_flat_prot)]
 
-    variants: List[str] = []
-    for base in (raw, dec):
-        variants.extend(_variants(base))
-    if any(_has_candidate(v) for v in variants):
+    variants = []
+    variants.extend(_variants(raw, "0" * len(raw)))
+    variants.extend(_variants(dec, prot_t))
+    if any(_has_candidate(v, vp) for v, vp in variants):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
