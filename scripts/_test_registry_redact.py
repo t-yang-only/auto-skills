@@ -1975,22 +1975,14 @@ def main():
        _m40 != list(_L5), [x[:24] for x in _m40])
     ck("M41 还原后 L5 全部隐去", all(pr._redact(r) == W for r in _L5))
 
-    # M42/M43：值形态的「剥前后空白」退回旧形态（只剥引号）。
-    _orig_llsv = pr._looks_like_secret_value
-
-    def _llsv_no_strip(v):
-        # 忠实复刻旧口径：**先**判空白（不先剥空白），带前导空白的值直接判「不像凭据」。
-        s = str(v or "").strip("\"'")
-        if re.search(r"\s", s):
-            return False
-        return _orig_llsv(s)
-
-    pr._looks_like_secret_value = _llsv_no_strip
+    # M42/M43：字典路径的**值形态闸门**置恒假（`dbpass` 的名字判定还留着，值不再看）。
+    _orig_any = pr._any_secret_shaped
+    pr._any_secret_shaped = lambda obj: False
     try:
         _m42 = pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}})
     finally:
-        pr._looks_like_secret_value = _orig_llsv
-    ck("M42 值形态不剥空白时 L9-0 原样（证明 L9-0 不是自伤判据）",
+        pr._any_secret_shaped = _orig_any
+    ck("M42 值形态闸门置假时 L9-0 原样（证明 L9-0 不是自伤判据）",
        _m42 == {"nm": {"dbpass": " K9mP2xQ8vL"}}, _m42)
     ck("M43 还原后 L9-0 仍隐去",
        pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}}) == {"nm": {"dbpass": W}})
@@ -2005,6 +1997,140 @@ def main():
     ck("M44 摘掉尾部判定时 L8 原样（证明 L8 不是自伤判据）",
        _m44 == list(_L8), [x[:30] for x in _m44])
     ck("M45 还原后 L8 仍隐去", all(pr._redact(r) == W for r in _L8))
+
+    # ---------------------------------------------------------------- T36 第二十五轮
+    section("T36 第二十五轮契约：字典值拆词与非 ASCII 空白 / 同轮解码的转义引号 / "
+            "连写键的句号 / 片段起点与开括号 / 反引号与键内非 ASCII 空白 / 逗号后第二段")
+
+    # ---- P1 字典路径：多词值与 Unicode 空白前导值（agy 阻断 1） ----
+    for i, (obj, val) in enumerate((
+            ({"dbpass": "alpha K9mP2xQ8"}, "alpha K9mP2xQ8"),
+            ({"pass": "alpha K9mP2xQ8"}, "alpha K9mP2xQ8"),
+            ({"dbpass": "\u00a0K9mP2xQ8vL"}, "U+00A0"),
+            ({"dbpass": "\x0bK9mP2xQ8vL"}, "U+000B"))):
+        got = pr._redact_tree({"nm": obj})
+        ck("P1-%d 字典裸 pass 的多词/空白前导值整条隐去（%s）" % (i, val),
+           got == {"nm": {list(obj)[0]: W}}, got)
+
+    # ---- P2 编码 + 转义引号同轮解码（agy 阻断 2） ----
+    for i, raw in enumerate(("%7B%22pass%22%3A%22K9%5C%22mP2xQ8vL%22%7D",
+                             "pass%3D%22K9%5C%22mP2xQ8vL%22",
+                             "%70ass=\"K9\\\"mP2xQ8vL\"",
+                             "https://portal.local/#ref%3Bdbpass%3D%22K9%5C%22mP2xQ8vL%22")):
+        ck("P2-%d 同轮解码出的转义引号不得截断值（%s）" % (i, raw[:34]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- P3 连写/复数强键不得用句号豁免（agy 阻断 3） ----
+    for i, raw in enumerate(("dbpassword=hunter.", "secrets: hunter.", "api_keys=hunter.",
+                            "https://portal.local/#ref%3Bpage=1&dbpassword=hunter.")):
+        ck("P3-%d 连写键的句末句号属于值（%s）" % (i, raw[:34]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：含空格的键名仍是散文名词短语，句号豁免保留。
+    ck("P3 对照：含空格键名 + 单词 + 句号仍原样",
+       pr._redact("Generate an API key: documentation.")
+       == "Generate an API key: documentation.",
+       repr(pr._redact("Generate an API key: documentation.")))
+
+    # ---- P4 片段掩码：开括号前缀与 `#` 后直接带凭据（agy 阻断 4） ----
+    for i, raw in enumerate((
+            "https://portal.local/#ref%3B(password=M8kP3qZ9xL)",
+            '{"next":"https://portal.local/#ref;(password=M8kP3qZ9xL)"}',
+            "https://portal.local/#ref%3B[password=M8kP3qZ9xL]",
+            "https://portal.local/#ref%3B{password=M8kP3qZ9xL}",
+            "https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer",
+            "https://portal.local/#/auth/cb?TOKEN=M8kP3qZ9xL",
+            "https://portal.local/#redirect=https://auth.local/cb?TOKEN=M8kP3qZ9xL",
+            "https://portal.local/#ref&password=M8kP3qZ9xL",
+            "https://portal.local/#ref?password=M8kP3qZ9xL")):
+        ck("P4-%d 片段不把强凭据抹成空格（%s）" % (i, raw[:40]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：`#` 后是普通词/锚点时仍按片段掩码，不因新判定误伤。
+    ck("P4 对照：`#` 后普通锚点仍原样",
+       pr._redact("https://docs.example/guide#sections%3Btoken:overview%23details")
+       == "https://docs.example/guide#sections%3Btoken:overview%23details",
+       repr(pr._redact("https://docs.example/guide#sections%3Btoken:overview%23details")))
+
+    # ---- P5 反引号键名与键名内非 ASCII 空白（agy 阻断 5） ----
+    for i, raw in enumerate(("`password`: M8kP3qZ9xL", "`api_key`: M8kP3qZ9xL",
+                             "`dbpass`=M8kP3qZ9xL", "api\u00a0key=M8kP2xQ8vL",
+                             "api%C2%A0key=M8kP2xQ8vL", "pass%0Bword=M8kP2xQ8vL")):
+        ck("P5-%d 反引号键名 / 键内非 ASCII 空白仍判（%s）" % (i, raw[:30]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- P6 逗号后接引号的第二段（agy 阻断 6） ----
+    ck("P6-0 逗号后第二段凭据也判",
+       pr._redact('dbpass=alpha, "K9mP2xQ8"') == W,
+       repr(pr._redact('dbpass=alpha, "K9mP2xQ8"')))
+    ck("P6 对照：逗号后是下一个字段时不并进来（统计 JSON 仍原样）",
+       pr._redact('{"pass":true,"tests_pass":"352/352"}')
+       == '{"pass":true,"tests_pass":"352/352"}',
+       repr(pr._redact('{"pass":true,"tests_pass":"352/352"}')))
+
+    # ---- 落盘：六类各取一条 ----
+    pr.register_event("note", project={"path": str(_WORK / "r25-p1")},
+                      nm={"dbpass": "alpha K9mP2xQ8"})
+    pr.register_event("note", project={"path": str(_WORK / "r25-p2")}, note="%70ass=\"K9\\\"mP2xQ8vL\"")
+    pr.register_event("note", project={"path": str(_WORK / "r25-p4")},
+                      note="https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer")
+    pr.register_event("note", project={"path": str(_WORK / "r25-p5")}, note="api\u00a0key=M8kP2xQ8vL")
+    _q1 = _events_for("r25-p1")
+    _q2 = _events_for("r25-p2")
+    _q4 = _events_for("r25-p4")
+    _q5 = _events_for("r25-p5")
+    ck("落盘：字典多词值整条隐去",
+       [(e.get("nm") or {}).get("dbpass") for e in _q1] == [W],
+       [(e.get("nm") or {}).get("dbpass") for e in _q1][:1])
+    ck("落盘：同轮解码的转义引号整条隐去",
+       [e.get("note") for e in _q2] == [W], [e.get("note") for e in _q2][:1])
+    ck("落盘：`#access_token=` 整条隐去",
+       [e.get("note") for e in _q4] == [W], [e.get("note") for e in _q4][:1])
+    ck("落盘：键内非 ASCII 空白整条隐去",
+       [e.get("note") for e in _q5] == [W], [e.get("note") for e in _q5][:1])
+    ck("落盘：本组明文都没进事件",
+       not any(s in json.dumps(_q1 + _q2 + _q4 + _q5, ensure_ascii=False)
+               for s in ("K9mP2xQ8", "M8kP2xQ8", "M8kP3qZ9xL")))
+
+    # ---- 变异自检 ----
+    # M46/M47：字典路径退回「整串判值形态」。
+    _orig_any2 = pr._any_secret_shaped
+    pr._any_secret_shaped = lambda obj: (_orig_any2(obj) if not isinstance(obj, str)
+                                         else pr._looks_like_secret_value(obj))
+    try:
+        _m46 = pr._redact_tree({"nm": {"dbpass": "alpha K9mP2xQ8"}})
+    finally:
+        pr._any_secret_shaped = _orig_any2
+    ck("M46 字典路径退回整串判时 P1-0 原样（证明 P1 不是自伤判据）",
+       _m46 == {"nm": {"dbpass": "alpha K9mP2xQ8"}}, _m46)
+    ck("M47 还原后 P1-0 仍隐去",
+       pr._redact_tree({"nm": {"dbpass": "alpha K9mP2xQ8"}}) == {"nm": {"dbpass": W}})
+
+    # M48/M49：`pass` 值退回「逗号即截断」。
+    _orig_pvt = pr._pass_value_token
+    pr._pass_value_token = lambda v: (v.split(",")[0] if any(
+        q in v for q in pr._QUOTES) else v)
+    try:
+        _m48 = pr._redact('dbpass=alpha, "K9mP2xQ8"')
+    finally:
+        pr._pass_value_token = _orig_pvt
+    ck("M48 逗号即截断时 P6-0 原样（证明 P6 不是自伤判据）",
+       _m48 == 'dbpass=alpha, "K9mP2xQ8"', repr(_m48))
+    ck("M49 还原后 P6-0 仍隐去", pr._redact('dbpass=alpha, "K9mP2xQ8"') == W)
+
+    # M50/M51：`#` 后的凭据守卫与开括号前缀一起摘掉。
+    _orig_sub = pr._enc_sep_hides_credential
+    _orig_tail4 = pr._enc_sep_tail_hit
+    pr._enc_sep_hides_credential = lambda rest, literal=False: False
+    pr._enc_sep_tail_hit = lambda rest: False
+    try:
+        _m50 = pr._redact("https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer")
+    finally:
+        pr._enc_sep_hides_credential = _orig_sub
+        pr._enc_sep_tail_hit = _orig_tail4
+    ck("M50 摘掉片段守卫时 P4-4 原样（证明 P4 不是自伤判据）",
+       _m50 == "https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer",
+       repr(_m50))
+    ck("M51 还原后 P4-4 仍隐去",
+       pr._redact("https://portal.local/#access_token=M8kP3qZ9xL&token_type=bearer") == W)
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
