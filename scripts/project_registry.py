@@ -270,7 +270,9 @@ def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
             k += 1
         return i, i, (k >= n)
     j = i
-    while j < n and s[j] not in " \t\r\n,;&":
+    # `#` 是 URL 片段分隔符：`?key=language#section-2` 里的 `section-2` 不是值，
+    # 它的数字曾让普通 URL 被当成令牌（PR#9 第九轮）。
+    while j < n and s[j] not in " \t\r\n,;&#":
         j += 1
     return i, j, True
 
@@ -303,7 +305,7 @@ def _jwt_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _block_body(s: str, header_end: int, limit: int = 200) -> List[str]:
+def _block_body(s: str, header_end: int) -> List[str]:
     """取 YAML 块标量的正文：只收**缩进比键名更深**的连续行。
 
     两个必须一起满足的点（PR#9 第八轮）：
@@ -322,8 +324,6 @@ def _block_body(s: str, header_end: int, limit: int = 200) -> List[str]:
         if indent <= header_indent:
             break
         body.append(ln.strip())
-        if len(body) >= limit:
-            break
     return body
 
 
