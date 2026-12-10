@@ -164,7 +164,9 @@ _WHOLE_HIDE = "[含凭据或编码边界不确定，已整条隐去]"
 
 # 键名内部允许的分隔（不含换行）：换行拆键属于「不可判」，由拼行判定处理。
 _KEY_SEP = r"[ \t_\-]"
-_STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd)?|secret|token|authorization"
+# 注意 `pass` 后面必须跟 `word|wd`：`pass:` 在正常文本里是动词（`All tests pass: 12/12`），
+# 一律当敏感键会把测试结论整条吃掉；裸 `pass` 由 `_PASS_KEY_RE` 按值形态单独判。
+_STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd)|secret|token|authorization"
                r"|api" + _KEY_SEP + r"*key|access" + _KEY_SEP + r"*token"
                r"|private" + _KEY_SEP + r"*token|client" + _KEY_SEP + r"*secret)")
 _WEAK_KEY = r"(?:auth|key)"
@@ -195,6 +197,11 @@ _BARE_USERINFO_RE = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9\-.]*[A-Za-z0-9])?"
 )
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
+# 裸 `pass`：只有值像凭据才算（见 `_has_candidate`）。
+_PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
+# 弱键后跟 YAML 块标量（`key: |-`）：值在下一行，局部判定看不到。
+_WEAK_BLOCK_RE = re.compile(
+    r"(?im)(?<![A-Za-z0-9])" + _WEAK_KEY + r"\s*[\"']?\s*[:=：＝]\s*[|>][0-9+\-]*")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
     # 西里尔小写
@@ -306,6 +313,13 @@ def _has_candidate(s: str) -> bool:
     for m in _WEAK_KEY_RE.finditer(s):
         vs, ve, _ = _bounded_value(s, m.end())
         if ve > vs and _looks_like_secret_value(s[vs:ve]):
+            return True
+    # 弱键 + 块标量：值在下一行，必须整条隐去（看不到就无法判定）
+    if _WEAK_BLOCK_RE.search(s):
+        return True
+    # 裸 `pass` 赋值：只有值像凭据才算
+    for m in _PASS_KEY_RE.finditer(s):
+        if _looks_like_secret_value(m.group(1)):
             return True
     return bool(_jwt_spans(s))
 
@@ -551,7 +565,7 @@ def machine_block() -> Dict[str, str]:
     return dict(_MACHINE)
 
 
-_STRONG_NAME_RE = re.compile(r"(?i)^" + _STRONG_KEY + r"$")
+_STRONG_NAME_RE = re.compile(r"(?i)^(?:" + _STRONG_KEY + r"|pass)$")
 _WEAK_NAME_RE = re.compile(r"(?i)^" + _WEAK_KEY + r"$")
 
 
@@ -583,6 +597,11 @@ def _value_looks_secret(value: Any) -> bool:
     `{"key": "abc%31%32%33def%34%35%36%37%38%39"}` 解码后是 `abc123def456789`，
     只看原文会漏判（PR#9 第五轮）。
     """
+    if isinstance(value, dict):
+        return any(_value_looks_secret(v) for v in value.values()) or any(
+            _has_candidate(str(k)) for k in value)
+    if isinstance(value, (list, tuple)):
+        return any(_value_looks_secret(v) for v in value)
     s = str(value or "")
     dec, _ = _decode_all(s)
     for base in (s, dec):
@@ -1398,9 +1417,15 @@ def register_event(
         # （codex 第 29 轮点到的独立写入绕行）。先做一份脱敏副本再派生任何东西——
         # 只在 _redact_tree 那一层加强，会让事件文件看着干净，快照与索引仍是原值。
         info = dict(info) if isinstance(info, dict) else {}
-        for _k, _lim in (("name", 120), ("purpose", 400), ("remote", 400)):
+        # `slug_source` 会经 sanitize_slug 把 `=` 换成 `-`，之后再也认不出
+        # `password=DEMO` 这种形态，所以必须在替换**之前**洗。
+        for _k, _lim in (("name", 120), ("purpose", 400), ("remote", 400),
+                         ("slug_source", 120)):
             if info.get(_k):
                 info[_k] = _redact(str(info[_k]), _lim)
+        # slug 是给人看的短名：被整条隐去后不该把占位符本身当 slug，回落成项目名/目录名。
+        if info.get("slug_source") == _WHOLE_HIDE:
+            info["slug_source"] = ""
         if info.get("key_points"):
             info["key_points"] = [_redact(str(x), 2000)
                                   for x in info["key_points"] if str(x).strip()][:12]
@@ -1417,6 +1442,9 @@ def register_event(
         else:
             pid, shard = pid_of(identity)
         slug = slug_of(info, display_name)
+        # 名字被整条隐去时，slug 不该变成占位符的残片（可读性差且难检索），回落成 project。
+        if "含凭据" in slug or "含凭据" in display_name:
+            slug = "project"
         pdir = project_dir_of(pid, shard)
         first_sight = not pdir.exists()
         pdir.mkdir(parents=True, exist_ok=True)
@@ -2036,11 +2064,33 @@ def _scrub_one_event_file(p: Path) -> Tuple[int, int, bool]:
         out.append(new)
     if not changed:
         return 0, bad, True
-    now = hashlib.sha1(p.read_text(encoding="utf-8", errors="replace")
-                       .encode("utf-8")).hexdigest()
-    if now != before:
-        return 0, False         # 读完之后被追加过 → 放弃，绝不覆盖
-    return changed, bad, bool(_atomic_write(p, "\n".join(out) + "\n"))
+    body = "\n".join(out) + "\n"
+    # 先把清洗结果写进临时文件，再复核原文件哈希，最后一步只剩 os.replace：
+    # 「复核 → 替换」的窗口从「写完整份文件」缩到一次 rename。
+    tmp = p.with_name("%s.%d.%s.tmp" % (p.name, os.getpid(), uuid.uuid4().hex[:8]))
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(body)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        now = hashlib.sha1(p.read_text(encoding="utf-8", errors="replace")
+                           .encode("utf-8")).hexdigest()
+        if now != before:
+            return 0, bad, False    # 读完之后被追加过 → 放弃，绝不覆盖
+        os.replace(str(tmp), str(p))
+        return changed, bad, True
+    except Exception as e:
+        _note_error("scrub(%s)" % p.name, e)
+        return 0, bad, False
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
 
 
 def _scrub_event_files() -> Tuple[int, int]:
