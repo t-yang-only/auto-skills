@@ -265,33 +265,88 @@ _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # （两段）/ `dbpass1`（纯编号）。原来只允许单段 ≤6，`dbpass_staging` / `dbpass_v1_prod`
 # 整条漏判（agy 第二十六轮阻断 2）。
 _PASS_TAIL = r"(?:[_\-.][A-Za-z0-9]{1,10}(?:[_\-.][A-Za-z0-9]{1,10})?|[0-9]{1,4})?"
-# 强键的后缀/下标（`password_prod` / `api_key_v2` / `password[0]` / `db_password_1`）：
-# 第二十六轮只给裸 `pass` 补了后缀，强键这一半漏了——agy 阻断 2 的另一半。
-_STRONG_TAIL = (r"(?:[_\-.][A-Za-z0-9]{1,10}(?:[_\-.][A-Za-z0-9]{1,10})?"
-                r"|[0-9]{1,4})?(?:\[[0-9]{1,3}\])*")
-# 强键的后缀/下标（`password_prod` / `api_key_v2` / `password[0]` / `db_password_1`）：
-# 第二十六轮只给裸 `pass` 补了后缀，强键这一半漏了——agy 阻断 2 的另一半。
-_STRONG_TAIL = (r"(?:[_\-.][A-Za-z0-9]{1,10}(?:[_\-.][A-Za-z0-9]{1,10})?"
-                r"|[0-9]{1,4})?(?:\[[0-9]{1,3}\])*")
-# 三处判定（自由文本 / URL 片段 / 查询参数）共用同一个键名口径：强键 + 裸 `pass` + 后缀。
-# 口径分裂是这一类缺陷的唯一来源——同一份键名在字典路径认、在自由文本不认，
-# 就是「值能落盘」与「不能落盘」的差别。
-_CRED_NAME = (r"[A-Za-z0-9_.\[\]\-]*?(?:" + _STRONG_KEY + _STRONG_TAIL
-              + r"|pass" + _PASS_TAIL + r")")
 # 裸 `pass` 专用式：**不含**强键。含强键时 `%3Btoken=` 里的 `3Btoken` 会被当成「前缀
 # 连写键」，再按「结构化写法一律判」把文档锚点整条吃掉（本轮回归 T38-K3 实测）。
 _PASS_NAME = r"[A-Za-z0-9_.\[\]\-]*?pass" + _PASS_TAIL
 _PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _PASS_NAME + r"s?" + _KV)
-# 自由文本里的强键后缀判定。左边界必须排除 `%`：否则 `%3Btoken:` 里的 `3Btoken` 会被
-# 读成前缀连写键，文档锚点被整条吞掉（本轮回归 T38-K3 实测）。
-_STRONG_KEY_TAIL_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_%])(?P<key>[A-Za-z0-9_.\[\]\-]*?(?:" + _STRONG_KEY + r")"
-    + _STRONG_TAIL + r"s?)" + _KV)
+# 强键后缀/下标（`password_prod` / `password[1000]` / `password_environment` /
+# `passwords[0]` / `password["prod"]`）**不再用有界正则尾部**：先线性提取完整键名，
+# 再交给 `_is_sensitive_key_name`（字典路径早已验证的同一套口径，含安全后缀/前缀豁免）。
+# 有界尾部两头都错——漏判（codex/agy 第二十八轮共 13 条），又带来 O(N²)~O(N³) 回溯
+# （agy 实测 1000 字符 20 秒跑不完）；而且它无条件 `return True` 架空了既有散文豁免，
+# 把 `token_count: 1200` / `max_tokens: 4096` / `secrets: overview` 整条隐去。
+# 键名长度本来就不该有上限，判定标准也不该有两份。
+# 键名主干与下标**可任意交错**（`password[1000]` / `password["prod"]` /
+# `password[0]_prod` / `password[0]["prod"]`）。主干字符类与 `[` 不相交，每一处的
+# 走向是确定的，所以不会回溯爆炸；下标内容不含 `[` `]` 与换行、长度有界。
+# 主干必须以 `+` 起头：写成 `*` 会匹配空串，扫描循环在原地打转。
+# 早先把 `[` `]` 放进主干字符类，导致引号下标整条漏判（codex/agy 第二十八轮）。
+_KEY_RUN_RE = re.compile(
+    r"[A-Za-z0-9_.\-]+(?:\[[^\[\]\n]{0,32}\][A-Za-z0-9_.\-]*)*")
+# 键名之后允许「包裹符 + 下标闭括号」再跟分隔符：`**password**:` / `cfg["password"]=` /
+# `“password”:` 都算同一个键名（与 `_KV` 同口径）。
+_KEY_SEP_RE = re.compile(
+    r"\s*(?:[\]\)>]?\s*[\"'`*_“”‘’「」『』]{0,3}\s*[\]\)>]?)?\s*[:=：＝]")
 
 
-def _strong_tail_key_exempt(key: str) -> bool:
-    """强键带后缀时整名是否在安全名单里（`token_saving_mode` 是配置开关）。"""
-    return re.sub(r"[^a-z0-9]+", "", str(key or "").lower()) in _SAFE_KEY_NAMES
+# 片段/查询参数里的键名粗筛式：**不含任何尾部量词**（`password_prod` / `password[1000]`
+# 这类完整键名由 `_iter_key_assignments` + `_is_sensitive_key_name` 判，不靠正则尾部）。
+# 尾部量词是本项目 O(N²)~O(N³) 回溯的唯一来源（agy 第二十八轮实测 1000 字符 20 秒跑不完）。
+_CRED_NAME = (r"[A-Za-z0-9_.\[\]\-]*?(?:" + _STRONG_KEY
+              + r"|pass" + _PASS_TAIL + r")")
+
+_ID_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _key_start_ok(text: str, i: int) -> bool:
+    """位置 `i` 能不能当键名的起点。
+
+    两条守卫都来自实测回归：
+      · 不从**标识符中间**起步——`3Btoken` 里的 `token` 不是独立键名；
+      · 不从 **`%XX` 转义序列内部**起步——`%3Btoken:` 里 `3B` 是转义 `%3B` 的尾巴，
+        把它并进键名会把文档锚点当凭据整条吞掉（本轮回归 T38-K3 实测）。
+    紧跟在完整转义**之后**的位置算真正的边界：`%3Bpassword=` 的 `password` 是键名
+    （前一个字符是转义的第二个十六进制位，不是标识符正文）。
+    """
+    if i == 0:
+        return True
+    prev = text[i - 1]
+    if prev not in _ID_CHARS:
+        return True
+    return (i >= 3 and text[i - 3] == "%" and text[i - 2] in _HEX_CHARS
+            and text[i - 1] in _HEX_CHARS)
+
+
+def _iter_key_assignments(text: str):
+    """线性扫出每一处「完整键名 + 分隔符」，产出 (键名, 值起点)。
+
+    引擎只在标识符起点各试一次，整体线性；键名长度不设上限，所以不会出现
+    「换个更长的后缀就漏判」或「前缀惰性量词逐位重试」的平方级退化。
+    """
+    n = len(text)
+    i = 0
+    while i < n:
+        # `%XX` 转义整体跳过：它的十六进制位不是键名的一部分，跳过后下一个位置
+        # 由 `_key_start_ok` 认作真正的边界（`%3Bpassword=` 的 `password`）。
+        if (text[i] == "%" and i + 2 < n
+                and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS):
+            i += 3
+            continue
+        m = _KEY_RUN_RE.match(text, i)
+        if not m:
+            i += 1
+            continue
+        j = m.end()
+        if not _key_start_ok(text, i):
+            # 标识符中间：这一段的最大串里所有位置都是中间位置，整段跳过。
+            i = j
+            continue
+        i = j
+        s = _KEY_SEP_RE.match(text, j)
+        if s:
+            yield m.group(0), s.end()
 
 # query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
 # 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
@@ -329,7 +384,10 @@ _CONFUSABLE.update({ord(k): ord(v) for k, v in zip("ΖΗΙΜΝΒΧϹ", "ZHIMNBXC
 _INVISIBLE_RE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
     "\u202a-\u202e\u2060-\u2065\u206a-\u206f\u3164\ufe00-\ufe0f"
-    "\ufeff\uffa0\ufff9-\ufffb]")
+    "\ufeff\uffa0\ufff9-\ufffb"
+    # 补充平面：标签字符 U+E0000-E007F 与变体选择符补充 U+E0100-E01EF
+    # （codex 第二十八轮阻断 4：`pa\U000e0100ssword=` 整条漏判）。
+    "\U000e0000-\U000e007f\U000e0100-\U000e01ef]")
 
 
 def _strip_invisible(s: str) -> str:
@@ -464,22 +522,10 @@ _JSON_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})|\\x([0-9a-fA-F]{2})")
 _HTML_REF_RE = re.compile(
     r"&(?:#(?P<dec>[0-9]{1,7})|#[xX](?P<hex>[0-9A-Fa-f]{1,6})"
     r"|(?P<name>[A-Za-z][A-Za-z0-9]{1,31}));")
-# 命名实体用**通用名字**匹配 + 查表，而不是把名字写死在正则里：写死一份就一定漏，
-# 漏掉 `&Tab;` / `&NewLine;` / `&ZeroWidthSpace;` 这类空白与零宽实体时，后面的
-# 空白与不可见字符处理根本拿不到解码后的字符（codex 第二十七轮阻断 2）。
-# 未知名字原样返回（`_tracked_re_sub` 见结果不变就跳过，不动保护位）。
-_HTML_NAMES = {
-    "amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'",
-    "colon": ":", "equals": "=", "semi": ";", "comma": ",", "num": "#",
-    "period": ".",
-    "tab": "\t", "newline": "\n", "nbsp": "\u00a0", "shy": "\u00ad",
-    "zerowidthspace": "\u200b", "zwnj": "\u200c", "zwj": "\u200d",
-    "lrm": "\u200e", "rlm": "\u200f", "nobreak": "\u2060",
-    "plus": "+", "ast": "*", "sol": "/", "bsol": "\\", "verbar": "|",
-    "quest": "?", "excl": "!", "dollar": "$", "lowbar": "_",
-    "lpar": "(", "rpar": ")", "lsqb": "[", "rsqb": "]",
-    "lcub": "{", "rcub": "}", "commat": "@", "grave": "`",
-}
+# 命名实体查 **标准库 HTML5 全表**（2231 条），不再手写子集：手写一份必然漏，
+# codex 第二十八轮实测 `&UnderBar;` / `&lbrack;` / `&Nu;` 等 7 条整条漏判。
+# 只认带分号的名字（无分号写法在散文里误伤面太大）；未知名字原样返回。
+from html.entities import html5 as _HTML5_ENTITIES
 
 
 def _scalar_ok(cp: int) -> bool:
@@ -502,7 +548,7 @@ def _html_ref_text(m) -> str:
     """HTML 字符引用解成一个字符；非法码点或未知名字原样返回。"""
     name = m.group("name")
     if name is not None:
-        return _HTML_NAMES.get(name.lower(), m.group(0))
+        return _HTML5_ENTITIES.get(name + ";", m.group(0))
     cp = (int(m.group("dec"), 10) if m.group("dec") is not None
           else int(m.group("hex"), 16))
     return chr(cp) if _scalar_ok(cp) else m.group(0)
@@ -750,7 +796,10 @@ _ENC_SEP_ASSIGN_RE = re.compile(
     # 起点前不许是字母数字或 `%`：否则 `search` 会从十六进制转义中间起匹配
     # （`%3Btoken:` 的 `3B`+`token` 被读成「前缀连写键」），把文档锚点当凭据
     # 整条吞掉（本轮回归 T38-K3 实测）。起点为字符串开头时负向后顾无字符可比，仍通过。
-    r"(?i)(?<![A-Za-z0-9%])\s*[\"'`(\[{（【〔［｛〈《「『!/*_\[\]:~+]*" + _CRED_NAME + r"s?"
+    # 前导类**不含** `_` `[` `]`：这三个字符与 `_CRED_NAME` 的前缀字符类重叠，引擎会在
+    # 每个位置重试——1000 个下划线要跑 304 秒（agy 第二十八轮实测，可用性故障）。移出后
+    # 键名前缀照样能吃掉它们：19 个前导符形状语义零差异，N=600 从 1904ms 降到 10.5ms。
+    r"(?i)(?<![A-Za-z0-9%])\s*[\"'`({（【〔［｛〈《「『!/*:~+]*" + _CRED_NAME + r"s?"
     + _ENC_SEP_KV + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
 # 分隔符之后紧跟另一个 URL 且带强键 query（agy 第二十一轮非阻断观察 2）：
@@ -801,6 +850,26 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
         # 文档锚点（`#sections/token:overview`）仍按普通英文词放行。
         m = _ENC_SEP_ASSIGN_RE.search(rest)
     if not m:
+        # 键名带下标（`password[1000]=` / `password["prod"]=`）时 `_CRED_NAME` 的主干
+        # 匹配不上，同样整段被抹、下游失明（codex 第二十八轮阻断 2）。改用线性扫描 +
+        # `_is_sensitive_key_name`，值判定与上面逐字同口径，文档锚点仍按普通词放行。
+        for _k, _vend in _iter_key_assignments(rest):
+            if not _is_sensitive_key_name(_k):
+                continue
+            _v, _ = _value_run(rest, _vend)
+            if _v[:1] and _v[:1] in _ENC_SEP_STOPS:
+                return True
+            if literal and rest[_vend - 1:_vend] in ("=", "＝"):
+                return True
+            # 值要先解 HTML 实体再切段：`&#35;` 解出来才是 `#`，与解码轮同口径。
+            # 不解就按 `#` 切成 `overview&` / `35;details`，两个都不是纯英文词 ⇒
+            # 文档锚点 `#sections%3Btoken:overview&#35;details` 被整条误判（本轮回归 T38-K3）。
+            _vd = _HTML_REF_RE.sub(_html_ref_text, unquote(_v))
+            for _seg in re.split("[" + re.escape(_ENC_SEP_STOPS) + "]", _vd):
+                if not _seg.strip():
+                    continue
+                if any(not _PLAIN_WORD_RE.match(_tok) for _tok in _seg.split()):
+                    return True
         return _enc_sep_tail_hit(rest)
     val = m.group("val")
     if val[:1] and val[:1] in _ENC_SEP_STOPS:
@@ -1118,20 +1187,25 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # （agy 第二十三轮阻断 3：`dbpassword=hunter.` 曾整条放行）。
         # 只看**键名**有没有空白：`m.group(0)` 含分隔符前的排版空白，于是
         # `dbpassword = hunter.` 被当成散文名词短语、给了句号豁免（codex 第二十五轮阻断 6）。
-        prose_key = any(ch.isspace() for ch in
-                        re.split(r"[:=：＝]", m.group(0), maxsplit=1)[0].strip())
+        _kn = re.split(r"[:=：＝]", m.group(0), maxsplit=1)[0].strip()
+        # 安全名单豁免必须在这条老循环里也生效（agy 第二十八轮非阻断 2）：`max_tokens` /
+        # `token_count` 这类统计字段此前只在新扫描循环里被豁免，走到这条就整条隐去。
+        if _kn and not _is_sensitive_key_name(_kn):
+            continue
+        prose_key = any(ch.isspace() for ch in _kn)
         if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=prose_key):
             return True
-    for m in _STRONG_KEY_TAIL_RE.finditer(wl):
-        key = m.group("key")
-        if _strong_tail_key_exempt(key):
+    # 完整键名交给 `_is_sensitive_key_name` 判（与字典路径同一口径）：键名长度不设上限，
+    # `password[1000]` / `password_environment` / `passwords[0]` / `password["prod"]` 一律
+    # 敏感，`token_count` / `max_tokens` / `token_saving_mode` 一律豁免。
+    # 原来那条有界尾部正则两头都错：13 条漏判（codex/agy 第二十八轮），又因无条件
+    # `return True` 架空了上面的散文豁免，把 `token_count: 1200` / `max_tokens: 4096` /
+    # `secrets: overview` 整条隐去。值判定沿用既有散文口径（键名含空白才给句号豁免）。
+    for _kname, _vend in _iter_key_assignments(wl):
+        if not _is_sensitive_key_name(_kname):
             continue
-        # 口径与 `_STRONG_KEY_RE` 完全一致：结构化写法（键名无空白）一律判；
-        # 含空白分隔的（`api key`）按值形态判，散文里的普通名词短语不能整条吃掉。
-        # 只在键名比纯强键**更长**时才走这条——纯强键已由上面两条覆盖，避免重复判定。
-        if not any(ch.isspace() for ch in key):
-            return True
-        if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=True):
+        _prose_k = any(ch.isspace() for ch in _kname)
+        if not _is_prose_value(_value_run(wl, _vend)[0], allow_period=_prose_k):
             return True
     for m in _PASS_KEY_RE.finditer(wl):
         v, _vpos = _value_run(wl, m.end())
@@ -1282,7 +1356,7 @@ def _redact(text: Any, limit: int = 0) -> str:
         # 加守卫：纯 ASCII 单行文本上每一步都是恒等变换，链只会重复已有变体、白翻一倍开销。
         chain = []
         if (_INVISIBLE_RE.search(s) or "\\" in s or "\n" in s
-                or "\r" in s or not s.isascii()):
+                or "\r" in s or conf != s):
             ch_s, ch_p = _strip_invisible_tracked(s, prot)
             if len(ch_p) != len(ch_s):
                 raise ValueError("chain invisible mismatch")
@@ -1293,12 +1367,30 @@ def _redact(text: Any, limit: int = 0) -> str:
             for _flat in (_flat_checked, _flat_bs_checked):
                 _a, _ap = _flat(ch_s, ch_p)
                 _b, _bp = _dec_conv(_a, _ap)
-                _c = _b.translate(_CONFUSABLE)
-                if len(_c) != len(_bp):
-                    raise ValueError("chain refold mismatch")
                 chain.append((_a, _ap))
                 chain.append((_b, _bp))
-                chain.append((_c, _bp))
+                # 解码可能**造出**新的不可见字符（`&lrm;` 解出 U+200E）：解完必须再剥一次
+                # 再折叠（codex 第二十八轮阻断 3）。
+                _c, _cp = _strip_invisible_tracked(_b, _bp)
+                if len(_cp) != len(_c):
+                    raise ValueError("chain restrip mismatch")
+                _c = _c.translate(_CONFUSABLE)
+                if len(_c) != len(_cp):
+                    raise ValueError("chain refold mismatch")
+                chain.append((_c, _cp))
+                # 再走一轮：剥完不可见后可能又拼出新的转义/换行形状。
+                for _flat2 in (_flat_checked, _flat_bs_checked):
+                    _d, _dp = _flat2(_c, _cp)
+                    _e, _ep = _dec_conv(_d, _dp)
+                    _f, _fp = _strip_invisible_tracked(_e, _ep)
+                    if len(_fp) != len(_f):
+                        raise ValueError("chain round2 mismatch")
+                    _f = _f.translate(_CONFUSABLE)
+                    if len(_f) != len(_fp):
+                        raise ValueError("chain round2 fold mismatch")
+                    chain.append((_d, _dp))
+                    chain.append((_e, _ep))
+                    chain.append((_f, _fp))
         return [(s, prot), (flat, flat_prot), (conf, prot), (conf_flat, conf_flat_prot),
                 (masked_flat, masked_flat_prot), (conf_masked_flat, conf_masked_flat_prot),
                 (inv, inv_prot), (inv_flat, inv_flat_prot),

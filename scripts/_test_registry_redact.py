@@ -2312,7 +2312,7 @@ def main():
                    + r"*secret)")
     _OLD_KV = r"\s*[\"'`]?\s*[:=：＝]"
     _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE, pr._PASS_KEY_RE,
-                pr._STRONG_KEY_TAIL_RE)
+                pr._iter_key_assignments)
     pr._STRONG_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9])(?P<key>" + _OLD_STRONG + r")" + _OLD_KV)
     pr._STRONG_KEY_PREFIXED_RE = _re.compile(
@@ -2320,11 +2320,10 @@ def main():
         + r")s?|(?:" + _OLD_STRONG + r")s)" + _OLD_KV)
     pr._PASS_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
-    # 键名口径要**整体**退回旧版才叫忠实变异：本轮新增的 `_STRONG_KEY_TAIL_RE` 与
-    # 上面三条同属一个契约，只退其中三条会让新守卫兜住、判据变绿（假绿）。
-    pr._STRONG_KEY_TAIL_RE = _re.compile(
-        r"(?i)(?<![A-Za-z0-9_%])(?P<key>[A-Za-z0-9_\-]*?(?:" + _OLD_STRONG
-        + r")s?)" + _OLD_KV)
+    # 键名口径要**整体**退回旧版才叫忠实变异：本轮新增的线性扫描器与上面三条同属一个
+    # 契约，只退其中三条会让新守卫兜住、判据变绿（假绿）。扫描器置空 = 完整键名不再参与
+    # 判定（`password[1000]` / `password["prod"]` 这类形状就此放行）。
+    pr._iter_key_assignments = lambda text: ()
     try:
         _m54 = [pr._redact(x) for x in ("**password**: M8kP3qZ9xL",
                                         'cfg["password"]=M8kP3qZ9xL',
@@ -2332,7 +2331,7 @@ def main():
                                         "dbpass1=M8kP3qZ9xL")]
     finally:
         (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
-         pr._PASS_KEY_RE, pr._STRONG_KEY_TAIL_RE) = _save_kv
+         pr._PASS_KEY_RE, pr._iter_key_assignments) = _save_kv
     ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
        all(x != W for x in _m54), [x[:24] for x in _m54])
 
@@ -2727,8 +2726,9 @@ def main():
     ck("T40-H7 未知命名实体原样（通用名字匹配不得误伤散文）",
        pr._redact("Tom &notanentity; Jerry 的笔记") == "Tom &notanentity; Jerry 的笔记",
        repr(pr._redact("Tom &notanentity; Jerry 的笔记")))
-    ck("T40-H8 命名实体表已扩充到 30 个以上", len(pr._HTML_NAMES) >= 30,
-       len(pr._HTML_NAMES))
+    ck("T40-H8 命名实体走标准库 HTML5 全表（不再手写子集）",
+       len(pr._HTML5_ENTITIES) >= 2000 and "Tab;" in pr._HTML5_ENTITIES,
+       len(pr._HTML5_ENTITIES))
 
     # ---- 阻断 3：不可见码点覆盖 ----
     for i, (_v, _why) in enumerate((
@@ -2820,14 +2820,14 @@ def main():
     ck("M70 去掉希腊小写映射时 T40-G0/G1 原样", all(x != W for x in _m70),
        [x[:24] for x in _m70])
 
-    # M71：命名实体表退回旧版 11 个。
-    _orig_names = pr._HTML_NAMES
-    pr._HTML_NAMES = dict(list(_orig_names.items())[:11])
+    # M71：命名实体表退回手写 11 项的旧版（`_html_ref_text` 查的是模块属性，替换即可）。
+    _orig_names = pr._HTML5_ENTITIES
+    pr._HTML5_ENTITIES = dict(list(_orig_names.items())[:11])
     try:
         _m71 = [pr._redact(v) for v in ("password&Tab;=M8kP3qZ9xL",
                                         "pa&ZeroWidthSpace;ssword=M8kP3qZ9xL")]
     finally:
-        pr._HTML_NAMES = _orig_names
+        pr._HTML5_ENTITIES = _orig_names
     ck("M71 实体表退回旧版时 T40-H0/H2 原样", all(x != W for x in _m71),
        [x[:30] for x in _m71])
 
@@ -2909,6 +2909,162 @@ def main():
     _m76 = _raw76[:_cut76]
     ck("M76 截断回退缺 \\xHH 分支时以字面 \\x 结尾（证明该分支必要）",
        _m76.endswith("\\x"), repr(_m76[-12:]))
+
+    # ---------------------------------------------------------------- T41 第二十八轮补遗
+    section("T41 第二十八轮补遗：HTML5 实体全表 / 键名尾部无界 / 下标键 / 前缀键 / "
+            "补充分支组合 / 补充平面 / 锚点 / ReDoS 上限 / 误伤收敛")
+
+    # ---- 阻断 1：HTML 命名实体只列了 38 项手写子集（改用标准库 html5 全表） ----
+    _T41_ENT = ("UnderBar;", "lbrack;", "rbrack;", "Nu;", "pcy;", "vert;",
+                "colon;", "lrm;", "Tab;", "ZeroWidthSpace;")
+    ck("T41-A0 命名实体走标准库 HTML5 全表（>=2000 项，覆盖手写子集漏掉的项）",
+       len(pr._HTML5_ENTITIES) >= 2000
+       and all(_n in pr._HTML5_ENTITIES for _n in _T41_ENT),
+       [len(pr._HTML5_ENTITIES),
+        [_n for _n in _T41_ENT if _n not in pr._HTML5_ENTITIES]])
+    for i, (_v, _why) in enumerate((
+            ("password&UnderBar;prod=M8kP3qZ9xL", "&UnderBar; -> _"),
+            ("password&lbrack;0&rbrack;=M8kP3qZ9xL", "&lbrack;/&rbrack; -> [ ]"),
+            ("TOKE&Nu;=M8kP3qZ9xL", "&Nu; -> 希腊大写同形"),
+            ("pass&colon;word=M8kP3qZ9xL", "&colon; -> :"))):
+        ck("T41-A%d 命名实体漏项仍判（%s）" % (i + 1, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T41-A5 非键名同形实体不误伤散文（&pcy; 是西里尔 pe，形似 n 不是 p）",
+       pr._redact("Tom &pcy; Jerry 的笔记") == "Tom &pcy; Jerry 的笔记",
+       repr(pr._redact("Tom &pcy; Jerry 的笔记")))
+    # 变异：把手写子集塞回去 → A1 必须泄漏。
+    _orig_ent = pr._HTML5_ENTITIES
+    try:
+        pr._HTML5_ENTITIES = {"Tab;": "\t", "NewLine;": "\n",
+                              "ZeroWidthSpace;": "\u200b"}
+        _m77 = pr._redact("password&UnderBar;prod=M8kP3qZ9xL")
+    finally:
+        pr._HTML5_ENTITIES = _orig_ent
+    ck("M77 实体表退回旧子集时 T41-A1 原样（证明全表是唯一守卫）",
+       _m77 != W, repr(_m77)[:60])
+
+    # ---- 阻断 2：键名尾部有界（最多两段 <=10 字符 + 1~3 位数字下标）漏长后缀/下标 ----
+    for i, (_v, _why) in enumerate((
+            ("password_prod_v2_eu=M8kP3qZ9xL", "三段长后缀"),
+            ("passwords[0]=M8kP3qZ9xL", "复数 + 下标"),
+            ("tokens_prod=M8kP3qZ9xL", "复数 token + 后缀"),
+            ("api_keys_v2=M8kP3qZ9xL", "api_keys + 后缀"),
+            ("password[0]_prod=M8kP3qZ9xL", "下标后再接后缀"),
+            ("user[password][0]=M8kP3qZ9xL", "嵌套下标"),
+            ("password[1000]=M8kP3qZ9xL", "四位数字下标"),
+            ("password[prod]=M8kP3qZ9xL", "名字下标"),
+            ('password["prod"]=M8kP3qZ9xL', "引号名字下标"))):
+        ck("T41-B%d 无界键名仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T41-B9 有界尾部那套实现已删除（不留双份，避免改一处漏一处）",
+       all(getattr(pr, _n, None) is None for _n in
+           ("_STRONG_TAIL", "_STRONG_KEY_TAIL_RE", "_strong_tail_key_exempt")),
+       [_n for _n in ("_STRONG_TAIL", "_STRONG_KEY_TAIL_RE", "_strong_tail_key_exempt")
+        if getattr(pr, _n, None) is not None])
+    _k41 = [k for k, _ in pr._iter_key_assignments("password[1000]_prod=x")]
+    ck("T41-B10 键名走线性扫描器（主干与下标可交错，整段键名完整取出）",
+       _k41[:1] == ["password[1000]_prod"], _k41)
+    # 变异：关掉线性扫描器 → B0 必须泄漏。
+    _orig_iter = pr._iter_key_assignments
+    try:
+        pr._iter_key_assignments = lambda text: ()
+        _m78 = pr._redact("password_prod_v2_eu=M8kP3qZ9xL")
+    finally:
+        pr._iter_key_assignments = _orig_iter
+    ck("M78 关掉键名扫描器时 T41-B0 原样（证明扫描器是唯一守卫）",
+       _m78 != W, repr(_m78)[:60])
+
+    # ---- 阻断 3：`%` 前缀键（转义串前缀被当成键名内部字符而漏判） ----
+    for i, _v in enumerate(("%password_prod=M8kP3qZ9xL",
+                            "%25password_prod=M8kP3qZ9xL")):
+        ck("T41-C%d 百分号前缀键仍判" % i, pr._redact(_v) == W,
+           repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 4：链解码后造出新的实体/不可见字符，必须再解一轮再剥再折 ----
+    for i, (_v, _why) in enumerate((
+            ("\uff50%26lrm%3Bassword=M8kP3qZ9xL",
+             "%26 -> & 与 %3B -> ; 同轮解出 &lrm;"),
+            ("\uff50&lrm;assword=M8kP3qZ9xL", "字面 &lrm; 解出 U+200E 后要剥"),
+            ("p%26lrm%3Bassword=M8kP3qZ9xL", "纯解码链（不含全角）"),
+            ("\uff50%26\\\nlrm%3Bassword=M8kP3qZ9xL",
+             "解出 & 后跨续行反斜杠拼回 &lrm;"))):
+        ck("T41-D%d 补充分支组合仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T41-D4 链守卫不因非 ASCII 就启用（中文正文原样，不白翻开销）",
+       pr._redact("部署说明：已完成，密码字段留空") == "部署说明：已完成，密码字段留空",
+       repr(pr._redact("部署说明：已完成，密码字段留空")))
+
+    # ---- 阻断 5：补充平面不可见码点（U+E0100 变体选择符 / U+E0001 语言标签） ----
+    for i, (_v, _why) in enumerate((
+            ("pa\U000e0100ssword=M8kP3qZ9xL", "U+E0100 变体选择符补充区"),
+            ("pa\U000e0001ssword=M8kP3qZ9xL", "U+E0001 语言标签"))):
+        ck("T41-E%d 补充平面不可见仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T41-E2 普通文本里补充平面字符不改变输出",
+       pr._redact("普通文本\U000e0100继续") == "普通文本\U000e0100继续",
+       repr(pr._redact("普通文本\U000e0100继续")))
+    # 变异：把不可见类退回常见 BMP 集合 → E0 必须泄漏。
+    _orig_inv = pr._INVISIBLE_RE
+    try:
+        pr._INVISIBLE_RE = re.compile("[\u200b\u200c\u200d\u00ad\u2060\ufeff]")
+        _m79 = pr._redact("pa\U000e0100ssword=M8kP3qZ9xL")
+    finally:
+        pr._INVISIBLE_RE = _orig_inv
+    ck("M79 不可见类退回 BMP 集合时 T41-E0 原样（证明补充平面范围必要）",
+       _m79 != W, repr(_m79)[:60])
+
+    # ---- 非阻断：弱键 + 数字/文档词的值不得误伤（agy 第二十八轮点名的 5 条） ----
+    for i, _v in enumerate((
+            "token_count:1200", "max_tokens:4096", "secrets: overview",
+            "api_keys: documentation", "dbpassword: none",
+            "token_count: 1200", "max_tokens: 4096")):
+        ck("T41-F%d 弱键 + 非凭据值不误伤（%s）" % (i, _v),
+           pr._redact(_v) == _v, repr(pr._redact(_v))[:70])
+
+    # ---- 阻断 6：ReDoS 上限（修复前 1000 字符 300 秒以上跑不完） ----
+    import time as _t41
+    _T41_LIMIT = 5.0
+    for i, (_why, _big) in enumerate((
+            ("下划线聚簇", "https://h/#" + "_" * 1000 + "x"),
+            ("点号聚簇", "https://h/#" + "a." * 800),
+            ("连字符聚簇", "https://h/#" + "-" * 1000),
+            ("方括号聚簇", "https://h/#" + "[" * 600 + "]" * 600),
+            ("长笔记", "note " + "a" * 4000),
+            ("混合键值", "https://h/#" + "a_b[c]=1;" * 400))):
+        _t0 = _t41.perf_counter()
+        pr._redact(_big)
+        _dt = _t41.perf_counter() - _t0
+        ck("T41-G%d 长串不退化（%s，%d 字符 < %.0fs）"
+           % (i, _why, len(_big), _T41_LIMIT), _dt < _T41_LIMIT, "%.3fs" % _dt)
+
+    # ---- 阻断 7：片段锚点/安全前缀不得因实体、驼峰、前缀而误隐 ----
+    for i, (_v, _why) in enumerate((
+            ("https://docs.example/guide#sections%3Btoken:overview&#35;details",
+             "编码分隔符 + 锚点值 + HTML 实体"),
+            ("https://docs.example/guide#sections%3Btoken:overview%23details",
+             "编码分隔符 + 编码 #"),
+            ("https://docs.example/guide#sections%3Btoken:overview",
+             "编码分隔符 + 纯词值"),
+            ("https://h/#docs%3Btoken=abcdefghijklmnop", "纯字母短值按散文放行"),
+            ("https://h/#docs%3Bdb_api_key=documentation", "弱键 + 文档词"),
+            ("mailto:alice2026@example.com", "标准 URI 前缀 + 纯邮箱"))):
+        ck("T41-H%d 锚点/安全前缀不误隐（%s）" % (i, _why),
+           pr._redact(_v) == _v, repr(pr._redact(_v))[:70])
+    for i, (_v, _why) in enumerate((
+            ("https://h/#docs%3BdbPassword=DemoOnly42", "编码分隔符 + 前缀驼峰强键"),
+            ("deploy:LEAKPW123@10.1.2.3", "裸 userinfo 非安全前缀"))):
+        ck("T41-H%d 同族形状仍判（%s）" % (6 + i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    # 变异：让实体解析变成恒等 → H0 的锚点必然被误隐。
+    _orig_html = pr._html_ref_text
+    try:
+        pr._html_ref_text = lambda m: m.group(0)
+        _m80 = pr._redact("https://docs.example/guide#sections%3Btoken:overview&#35;details")
+    finally:
+        pr._html_ref_text = _orig_html
+    ck("M80 实体解析变恒等时 T41-H0 变红（证明该解码是锚点放行的必要守卫）",
+       _m80 != "https://docs.example/guide#sections%3Btoken:overview&#35;details",
+       repr(_m80)[:70])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
