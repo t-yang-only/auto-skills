@@ -130,6 +130,8 @@ FUNCTION_CASES = [
     ("%0A", "%0A", "无凭据信号的编码换行"),
     ("TASK-2026-12-01T09:14:02", "TASK-2026-12-01T09:14:02", "任务号"),
     ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
+    ("All tests pass: 12/12", "All tests pass: 12/12", "pass 是动词，不是凭据键"),
+    ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
     ("https://host/a%20b?page=2", "https://host/a%20b?page=2", "普通 query 保留"),
@@ -448,12 +450,13 @@ def main():
                              "pid": "aaaaaaaaaa", "note": "x " + SK},
                             ensure_ascii=False)
     evf.write_text(dirty_line + "\n" + dirty_line + "\n", encoding="utf-8")
-    _orig_write = pr._atomic_write
-    pr._atomic_write = lambda p, s: False     # 模拟写失败
+    # 清洗现在「先写临时文件 → 复核哈希 → os.replace」，写失败要从 replace 处注入。
+    _orig_replace = os.replace
+    os.replace = lambda *a, **k: (_ for _ in ()).throw(OSError("simulated replace failure"))
     try:
         got16b = pr._scrub_event_files()
     finally:
-        pr._atomic_write = _orig_write
+        os.replace = _orig_replace
         os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(_TMP)
     ck("写失败时不得按行多报已清洗", got16b == (0, 1), got16b)
     ck("写失败后原文件保持不动", evf.read_text(encoding="utf-8").count("LEAK") == 2)
@@ -505,6 +508,34 @@ def main():
     ck("清洗后行数不减少", len(after17) >= len(before17),
        "%d -> %d" % (len(before17), len(after17)))
     ck("追加的那条仍在", any("concurrent ordinary event" in x for x in after17))
+
+    # ---------------------------------------------------------------- T18 第六轮
+    section("T18 第六轮反例：弱键块标量、弱字段列表、slug 派生、清洗返回值")
+
+    ck("弱键 + YAML 块标量 → 整条隐去",
+       pr._redact("key: |- # generated\n  abc123def456789") == W)
+    ck("弱字段 + 列表里的令牌 → 整条隐去",
+       pr._redact_tree({"auth": ["abc123def456789", "documentation"]})["auth"] == W)
+    ck("弱字段 + 列表里全是普通词 → 保留",
+       pr._redact_tree({"auth": ["documentation", "notes"]})["auth"]
+       == ["documentation", "notes"])
+
+    # slug_source 会被 sanitize_slug 改写形态，必须在改写前脱敏
+    pr.register_event("note", project={"path": "Z:/slugcase",
+                                       "slug_source": "password=DEMO"})
+    case_jsons = [json.loads(p.read_text(encoding="utf-8"))
+                  for p in _TMP.rglob("project.json")]
+    case_jsons = [d for d in case_jsons
+                  if any("slugcase" in str(x) for x in (d.get("paths") or []))]
+    ck("找到 slugcase 项目", len(case_jsons) == 1, len(case_jsons))
+    slugs = [d.get("slug") for d in case_jsons]
+    ck("slug 里不含凭据", all("DEMO" not in str(x) for x in slugs), slugs)
+    ck("slug 回落成可用短名（不是占位符）",
+       all(str(x) and "含凭据" not in str(x) for x in slugs), slugs)
+
+    # 清洗返回值必须是二元组（曾因一处 return 少一个值导致调用方解包崩）
+    got18 = pr._scrub_event_files()
+    ck("清洗返回 (改写数, 失败数)", isinstance(got18, tuple) and len(got18) == 2, got18)
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
