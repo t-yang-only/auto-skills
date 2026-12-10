@@ -104,6 +104,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime
@@ -180,7 +181,11 @@ _STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + _KV)
 _WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 _BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
-_URL_USERINFO_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s\"'?#]*@")
+# userinfo 必须含**冒号**才算凭据：`ssh://git@host/org/repo` 只有用户名，是正常远端；
+# `https://user:pw@host` 才是凭据。以令牌当用户名的写法（`https://ghp_...@host`）
+# 由 `_TOKEN_RE` 单独命中，不会因此漏掉。
+_URL_USERINFO_RE = re.compile(
+    r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s\"'?#:]*:[^/\s\"'?#]*@")
 _QUERY_STRONG_RE = re.compile(
     r"(?i)[?&](?:pass(?:word|wd)?|secret|token|authorization|api[_-]?key"
     r"|access[_-]?token|private[_-]?token|client[_-]?secret)=[^&\s\"'#]+")
@@ -572,6 +577,23 @@ def _is_sensitive_key_name(key: Any) -> bool:
     return any(_STRONG_NAME_RE.match(v.strip()) for v in _key_variants(key))
 
 
+def _value_looks_secret(value: Any) -> bool:
+    """值是否像凭据——按变体判（原文 / 拼行 / 同形折叠 / 解码及组合）。
+
+    `{"key": "abc%31%32%33def%34%35%36%37%38%39"}` 解码后是 `abc123def456789`，
+    只看原文会漏判（PR#9 第五轮）。
+    """
+    s = str(value or "")
+    dec, _ = _decode_all(s)
+    for base in (s, dec):
+        flat = re.sub(r"\r?\n\s*", "", base)
+        for cand in (base, flat, base.translate(_CONFUSABLE),
+                     flat.translate(_CONFUSABLE)):
+            if _has_candidate(cand) or _looks_like_secret_value(cand):
+                return True
+    return False
+
+
 def _is_weak_key_name(key: Any) -> bool:
     """弱凭据语义（`key` / `auth`）：是否遮蔽要看值的形态，不能一律隐去。"""
     if not isinstance(key, str):
@@ -600,8 +622,7 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                 i += 1
             if _is_sensitive_key_name(k):
                 out[nk] = _WHOLE_HIDE
-            elif _is_weak_key_name(k) and (_has_candidate(str(v))
-                                           or _looks_like_secret_value(str(v))):
+            elif _is_weak_key_name(k) and _value_looks_secret(v):
                 # 弱字段名（`key`/`auth`）只有值**像凭据**时才隐去：
                 # `{"key":"documentation"}` 是正常数据，一律隐去会误伤。
                 out[nk] = _WHOLE_HIDE
@@ -643,6 +664,57 @@ def _atomic_write(path: Path, text: str) -> bool:
     except Exception as e:
         _note_error("atomic_write(%s)" % path.name, e)
         return False
+
+
+def _lock_path(path: Path) -> Path:
+    """锁文件放系统临时目录（按目标路径哈希命名），不往私有库里塞 `.lock`。"""
+    h = hashlib.sha1(str(Path(path).resolve()).lower().encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / ("autoskills-reg-%s.lock" % h)
+
+
+class _FileLock:
+    """跨进程互斥（Windows `msvcrt` / POSIX `fcntl`），用于事件文件读—改—写。"""
+
+    def __init__(self, path: Path, timeout: float = 5.0) -> None:
+        self.path = _lock_path(path)
+        self.timeout = timeout
+        self._fh = None
+
+    def __enter__(self) -> "_FileLock":
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = open(self.path, "a+b")
+        deadline = time.time() + self.timeout
+        while True:
+            try:
+                self._fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except OSError:
+                if time.time() >= deadline:
+                    self._fh.close()
+                    self._fh = None
+                    raise TimeoutError("registry lock busy: %s" % self.path)
+                time.sleep(0.02)
+
+    def __exit__(self, *exc: Any) -> None:
+        try:
+            if self._fh is not None:
+                self._fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            if self._fh is not None:
+                self._fh.close()
+            self._fh = None
 
 
 def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
@@ -1319,6 +1391,11 @@ def register_event(
             # 回填/迁移场景：调用方已经知道它是哪个项目，不能再按「路径」重算身份 ——
             # 那条路径可能是另一台机器的（本机不存在 → 会凭空多出一个重复项目）。
             pid, shard = str(force_pid[0]), str(force_pid[1])
+            # pid 会直接变成目录名并写进快照与索引：必须是 10 位小写十六进制，
+            # 且 shard 就是前两位。否则调用方能把任意文本（含凭据）写进库。
+            if not re.fullmatch(r"[0-9a-f]{10}", pid) or shard != pid[:2]:
+                _note_error("register_event", ValueError("非法 force_pid"))
+                return False
         else:
             pid, shard = pid_of(identity)
         slug = slug_of(info, display_name)
@@ -1915,11 +1992,43 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
 # 维护：重建 / 推送回填 / 体检
 # --------------------------------------------------------------------------- #
 
-def _scrub_event_files() -> int:
-    """把历史事件行按同一规则重写，返回 (成功改写的行数, 失败的文件/行数)。
+def _scrub_one_event_file(p: Path) -> Tuple[int, bool]:
+    """清洗单个事件文件（调用方必须已持锁）。返回 (改动行数, 是否成功)。
 
-    事件流是事实源，所以这是**显式迁移**而不是默认行为：逐行解析→清洗→重新序列化，
-    坏行原样保留（解析不了的东西不猜），行数与顺序不变。
+    写前再读一遍并比对哈希：期间有任何追加（包括不持锁的外部工具）就放弃替换，
+    计为失败——宁可这一轮不清，也不能把并发写入的新事件覆盖掉。
+    """
+    text = p.read_text(encoding="utf-8", errors="replace")
+    before = hashlib.sha1(text.encode("utf-8")).hexdigest()
+    # 只按 LF 切：`splitlines()` 会在 U+2028 / U+0085 处断行，把一条记录拆成两半。
+    lines = [ln for ln in text.split("\n") if ln != ""]
+    out: List[str] = []
+    changed = 0
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except Exception:
+            out.append(ln)      # 解析不了不猜，由调用方计入 scrub_failed
+            continue
+        new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
+        if new != ln:
+            changed += 1
+        out.append(new)
+    if not changed:
+        return 0, True
+    now = hashlib.sha1(p.read_text(encoding="utf-8", errors="replace")
+                       .encode("utf-8")).hexdigest()
+    if now != before:
+        return 0, False         # 读完之后被追加过 → 放弃，绝不覆盖
+    return changed, bool(_atomic_write(p, "\n".join(out) + "\n"))
+
+
+def _scrub_event_files() -> Tuple[int, int]:
+    """把历史事件行按同一规则重写，返回 (成功改写的行数, 失败的文件数)。
+
+    事件流是事实源，所以这是**显式迁移**：逐行解析→清洗→重新序列化，解析不了的行
+    原样保留但计入失败；每个文件在跨进程锁内完成「读—改—写」，并在写前复核哈希，
+    期间被追加就放弃。默认不跑，只有 `rebuild(scrub_events=True)` 才调用。
     """
     rewritten = 0
     failed = 0
@@ -1927,33 +2036,15 @@ def _scrub_event_files() -> int:
         root = registry_dir()
         for p in sorted(root.rglob("events-*.jsonl")):
             try:
-                text = p.read_text(encoding="utf-8", errors="replace")
+                with _FileLock(p):
+                    file_changed, ok = _scrub_one_event_file(p)
             except Exception:
                 failed += 1
                 continue
-            # 只按 LF 切：`splitlines()` 还会在 U+2028 / U+0085 处断行，
-            # 而它们可以合法地出现在 JSON 字符串里——那会把一条记录拆成两半。
-            lines = [ln for ln in text.split("\n") if ln != ""]
-            out: List[str] = []
-            file_changed = 0
-            for ln in lines:
-                try:
-                    rec = json.loads(ln)
-                except Exception:
-                    failed += 1          # 无法解析的行不猜，但也必须报出来
-                    out.append(ln)
-                    continue
-                new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
-                if new != ln:
-                    file_changed += 1
-                out.append(new)
-            if file_changed:
-                # 写成功才把本文件的改动并入总数：整文件写失败时不能按行多报
-                # （PR#9 第四轮：两行待清洗 + 写失败曾报成 1 行已清洗）。
-                if _atomic_write(p, "\n".join(out) + "\n"):
-                    rewritten += file_changed
-                else:
-                    failed += 1
+            if ok:
+                rewritten += file_changed
+            else:
+                failed += 1
     except Exception:
         failed += 1
     return rewritten, failed

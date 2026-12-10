@@ -121,6 +121,8 @@ FUNCTION_CASES = [
     ("a+b@example.co.uk", "a+b@example.co.uk", "带 + 的邮箱"),
     ("@alice", "@alice", "裸 @"),
     ("git@example.com:team/repo", "git@example.com:team/repo", "SCP 远端"),
+    ("ssh://git@github.com/org/repo.git", "ssh://git@github.com/org/repo.git",
+     "SSH 远端只有用户名，不是凭据"),
     ("example.com", "example.com", "主机名"),
     ("80%", "80%", "百分号"),
     ("%20", "%20", "编码空格"),
@@ -462,6 +464,47 @@ def main():
     ck("非法 until 不写水位", "password=DEMO" not in
        "".join(p.read_text(encoding="utf-8")
                for p in _TMP.rglob(".push-*.json")), "水位里出现明文")
+
+    # ---------------------------------------------------------------- T17 第五轮
+    section("T17 第五轮反例：编码弱值、force_pid、锁互斥、清洗不吞追加")
+
+    ck("弱字段 + 百分号编码令牌 → 隐去",
+       pr._redact_tree({"key": "abc%31%32%33def%34%35%36%37%38%39"})["key"] == W)
+    ck("弱字段 + 普通词 → 保留",
+       pr._redact_tree({"key": "documentation"})["key"] == "documentation")
+
+    bad = pr.register_event("note", project={"path": "Z:/never"},
+                            force_pid=("ab-password=DEMO", "ab"))
+    ck("非法 force_pid 被拒", bad is False)
+    ck("非法 force_pid 不落盘", "password=DEMO" not in tree_text(_TMP))
+
+    lock_target = _TMP / "lock-probe.jsonl"
+    ok_lock = False
+    try:
+        with pr._FileLock(lock_target):
+            try:
+                with pr._FileLock(lock_target, timeout=0.2):
+                    pass
+            except TimeoutError:
+                ok_lock = True
+    except Exception:
+        ok_lock = False
+    ck("同一文件的跨进程锁互斥", ok_lock)
+
+    # 清洗不得吞掉「清洗前刚追加」的记录
+    pdir17 = next(_TMP.rglob("project.json")).parent
+    ev17 = pdir17 / ("events-%s.jsonl" % pr.host_key())
+    added = json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note",
+                        "pid": pdir17.name, "note": "concurrent ordinary event"},
+                       ensure_ascii=False)
+    with ev17.open("a", encoding="utf-8") as fh:
+        fh.write(added + "\n")
+    before17 = [x for x in ev17.read_text(encoding="utf-8").split("\n") if x]
+    pr.rebuild(scrub_events=True)
+    after17 = [x for x in ev17.read_text(encoding="utf-8").split("\n") if x]
+    ck("清洗后行数不减少", len(after17) >= len(before17),
+       "%d -> %d" % (len(before17), len(after17)))
+    ck("追加的那条仍在", any("concurrent ordinary event" in x for x in after17))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
