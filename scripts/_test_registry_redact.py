@@ -1161,11 +1161,16 @@ def main():
 
     # ---- M 变异自检：守卫被换成恒假时，本节用例必须变红 ----
     _orig_name = pr._is_sensitive_key_name
+    _orig_bare = pr._is_bare_pass_key_name
     pr._is_sensitive_key_name = lambda key: False
+    # `DBPassword` 同时被「强键字段名」与「裸 pass 字段名 + 值形态」两条名字守卫兜着：
+    # 只摘一条变异不会红，两条都摘才算名字守卫整体失效（两条覆盖的形状不同，都要留）。
+    pr._is_bare_pass_key_name = lambda key: False
     try:
         m_name = pr._redact_tree({"nm": {"DBPassword": "abc123def456789"}})
     finally:
         pr._is_sensitive_key_name = _orig_name
+        pr._is_bare_pass_key_name = _orig_bare
     ck("M1 字段名守卫置恒假时 DBPassword 原样落盘（证明 K7 不是自伤判据）",
        m_name == {"nm": {"DBPassword": "abc123def456789"}}, m_name)
     ck("M2 还原后字段名守卫仍生效",
@@ -1679,13 +1684,13 @@ def main():
        _m24 == list(_O13), [x[:28] for x in _m24])
     ck("M25 还原后 K3 仍隐去", all(pr._redact(r) == W for r in _O13))
 
-    # M26/M27：`_ENC_SEP_URL_RE` 换成永不匹配。
-    _orig_url = pr._ENC_SEP_URL_RE
-    pr._ENC_SEP_URL_RE = re.compile(r"(?!x)x")
+    # M26/M27：分隔符守卫整体换成永不命中（URL 守卫已并入尾部强键判定，见源码注释）。
+    _orig_tail = pr._enc_sep_tail_hit
+    pr._enc_sep_tail_hit = lambda rest: False
     try:
         _m26 = pr._redact(_O2)
     finally:
-        pr._ENC_SEP_URL_RE = _orig_url
+        pr._enc_sep_tail_hit = _orig_tail
     ck("M26 URL 守卫失效时 K4 原样（证明 K4 不是自伤判据）", _m26 == _O2, repr(_m26))
     ck("M27 还原后 K4 仍隐去", pr._redact(_O2) == W)
 
@@ -1720,6 +1725,286 @@ def main():
            "purpose": "作用说明 token=LEAKRENDER123",
            "stages": {"token=LEAKSTAGE123": 1},
            "last_at": "2026-01-01T00:00:00+08:00"}]))
+
+    # ---------------------------------------------------------------- T34 第二十四轮
+    section("T34 第二十四轮契约：片段之后第二个 URL 的大小写/前缀强键、非空格编码空白、"
+            "超长前缀强键")
+
+    # ---- L1 codex 阻断一：`_ENC_SEP_URL_RE` 必须大小写不敏感 + 认前缀连写键 ----
+    # 根因：该正则缺 `(?i)` 且前缀位置没有 `[A-Za-z0-9_\-]*?`，`?TOKEN=` 与 `?db_api_key=`
+    # 在「片段之后的第二个 URL」上整体漏判，同一把键单独登记时却会隐去。
+    _L1 = ('{"url":"https://h/#docs;https://other/?TOKEN=DemoOnly42"}',
+           '{"url":"https://h/#docs;https://other/?db_api_key=DemoOnly42"}',
+           '{"url":"https://h/#docs;https://other/?ACCESS_TOKEN=DemoOnly42"}',
+           '{"url":"https://h/#docs;https://other/?github_actions_secret_token=DemoOnly42"}',
+           "https://h/#docs%3Bhttps://other/?TOKEN=DemoOnly42")
+    for i, raw in enumerate(_L1):
+        ck("L1-%d 片段后第二个 URL 的强键 query 整条隐去（%s）" % (i, raw[:46]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- L2 codex 阻断二：值捕获必须跨非空格空白（`%0B` 等），但不得跨行 ----
+    # 根因：`\S+(?:[ \t]+\S+)*` 的续接段只认空格与 Tab，`%0B` 解码出的空白把值截在首段，
+    # 判定只看到 `secret` 就放行。
+    _L2 = ("https://h/#docs%3Bpassword=secret%0BDemoOnly42",
+           "https://h/#docs%3Bpassword=secret%0CDemoOnly42",
+           "https://h/#docs%3Bpassword=secret%1CDemoOnly42",
+           "https://h/#docs%3Btoken=secret%0B1234567890")
+    for i, raw in enumerate(_L2):
+        ck("L2-%d 非空格编码空白不截断强键的值（%s）" % (i, raw[:44]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- L3 codex 阻断三：前缀不设上限 ----
+    # 根因：`{0,64}?` 只是把边界从 22 推到 65，65 个 `x` 就够越界。
+    _x65 = "x" * 65
+    _x200 = "x" * 200
+    _L3 = ("https://h/#docs%%3B%s_password=DemoOnly42" % _x65,
+           "https://h/#docs%%3B%s_password=DemoOnly42" % _x200,
+           '{"url":"https://h/#docs;%s_password=DemoOnly42"}' % _x65)
+    for i, raw in enumerate(_L3):
+        ck("L3-%d 超长前缀强键整条隐去（长度 %d）" % (i, len(raw)),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：短前缀 / 无前缀不受影响。
+    for i, raw in enumerate(("https://h/#docs%3Bmy_password=DemoOnly42",
+                             "https://h/#docs%3Bpassword=DemoOnly42")):
+        ck("L3 对照-%d 短/无前缀强键仍隐去" % i,
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # 对照：跨行不得因放宽空白而并进值；已定案口径全部不变。
+    for i, raw in enumerate(("https://h/#docs%3Btoken:overview",
+                             "https://h/#docs%3Btoken=abcdefghijklmnop",
+                             "https://h/#docs%3Bdb_api_key=documentation",
+                             "https://docs.example/guide#sections%3Btoken:overview%23details",
+                             "https://h/?pass=true&2fa=1",
+                             "https://h/?pass=true&v2=1")):
+        ck("L2/L3 对照-%d 已定案口径仍原样（%s）" % (i, raw[:36]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- 落盘：泄漏类与保留类都要在事件 JSONL 上验 ----
+    _KEEP27 = "https://docs.example/guide#sections%3Btoken:overview%23details"
+    pr.register_event("note", project={"path": str(_WORK / "r24-l1")}, note=_L1[0])
+    pr.register_event("note", project={"path": str(_WORK / "r24-l1b")}, note=_L1[1])
+    pr.register_event("note", project={"path": str(_WORK / "r24-l2")}, note=_L2[0])
+    pr.register_event("note", project={"path": str(_WORK / "r24-l3")}, note=_L3[0])
+    pr.register_event("note", project={"path": str(_WORK / "r24-keep")}, note=_KEEP27)
+    _ev_l1 = _events_for("r24-l1")
+    _ev_l1b = _events_for("r24-l1b")
+    _ev_l2 = _events_for("r24-l2")
+    _ev_l3 = _events_for("r24-l3")
+    _ev_ke = _events_for("r24-keep")
+    ck("落盘：大写强键 query 变成占位",
+       [e.get("note") for e in _ev_l1] == [W], [e.get("note") for e in _ev_l1][:1])
+    ck("落盘：前缀强键 query 变成占位",
+       [e.get("note") for e in _ev_l1b] == [W], [e.get("note") for e in _ev_l1b][:1])
+    ck("落盘：非空格编码空白值变成占位",
+       [e.get("note") for e in _ev_l2] == [W], [e.get("note") for e in _ev_l2][:1])
+    ck("落盘：超长前缀强键变成占位",
+       [e.get("note") for e in _ev_l3] == [W], [e.get("note") for e in _ev_l3][:1])
+    ck("落盘：文档锚点原样",
+       [e.get("note") for e in _ev_ke] == [_KEEP27],
+       [e.get("note") for e in _ev_ke][:1])
+    ck("落盘：本组明文都没进事件",
+       not any("DemoOnly42" in json.dumps(_ev_l1 + _ev_l1b + _ev_l2 + _ev_l3,
+                                         ensure_ascii=False) for _ in (0,)))
+
+    # ---- 变异自检：守卫被换回旧形态时，本节用例必须变红 ----
+    # M32/M33：尾部强键判定换回「区分大小写 + 不认前缀」的旧形态。
+    _orig_tail2 = pr._QUERY_CRED_RE
+    pr._QUERY_CRED_RE = re.compile(
+        r"[?&](?:" + pr._STRONG_KEY + r"|pass(?:word|wd)?)s?=")
+    try:
+        _m32 = [pr._redact(r) for r in _L1]
+    finally:
+        pr._QUERY_CRED_RE = _orig_tail2
+    ck("M32 URL 守卫换回旧形态时 L1 全部原样（证明 L1 不是自伤判据）",
+       _m32 == list(_L1), [x[:34] for x in _m32])
+    ck("M33 还原后 L1 仍隐去", all(pr._redact(r) == W for r in _L1))
+
+    # M34/M35：值捕获的 `[^\S\r\n]` 改回 `[ \t]`。
+    _orig_enc2 = pr._ENC_SEP_ASSIGN_RE
+    pr._ENC_SEP_ASSIGN_RE = re.compile(
+        r"(?i)\s*[\"']?[A-Za-z0-9_\-]*?(?:" + pr._STRONG_KEY + r"|pass)s?"
+        + pr._ENC_SEP_KV + r"\s*(?P<val>\S+(?:[ \t]+\S+)*)")
+    try:
+        _m34 = [pr._redact(r) for r in _L2]
+    finally:
+        pr._ENC_SEP_ASSIGN_RE = _orig_enc2
+    ck("M34 空白类改回 [ \\t] 时 L2 全部原样（证明 L2 不是自伤判据）",
+       _m34 == list(_L2), [x[:30] for x in _m34])
+    ck("M35 还原后 L2 仍隐去", all(pr._redact(r) == W for r in _L2))
+
+    # M36/M37：前缀加回上限 `{0,64}?`。
+    pr._ENC_SEP_ASSIGN_RE = re.compile(
+        r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,64}?(?:" + pr._STRONG_KEY + r"|pass)s?"
+        + pr._ENC_SEP_KV + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
+    try:
+        _m36 = [pr._redact(r) for r in _L3]
+    finally:
+        pr._ENC_SEP_ASSIGN_RE = _orig_enc2
+    ck("M36 前缀加回 {0,64}? 时 L3 全部原样（证明 L3 不是自伤判据）",
+       _m36 == list(_L3), [x[:34] for x in _m36])
+    ck("M37 还原后 L3 仍隐去", all(pr._redact(r) == W for r in _L3))
+
+    # ---------------------------------------------------------------- T35 第二十四轮补遗
+    section("T35 第二十四轮补遗：agy 6 条阻断的原始复现输入（前缀连写键 / 多词值 / "
+            "句末标点 / 超长前缀 / 先普通参数再接强凭据 / 引号转义与字段名）")
+
+    # ---- L4 agy 阻断 1：片段之后的第二个 URL，大小写、驼峰、前缀连写、裸 pass ----
+    _L4 = ('{"next":"https://portal.local/#ref;https://auth.local/cb?dbPassword=M8kP3qZ9xL"}',
+           '{"next":"https://portal.local/#ref;https://auth.local/cb?my_token=M8kP3qZ9xL"}',
+           '{"next":"https://portal.local/#ref;https://auth.local/cb?dbpass=M8kP2xQ8vL"}',
+           '{"next":"https://portal.local/#ref;https://auth.local/cb?Password=M8kP2xQ8vL"}',
+           "https://portal.local/#ref%3Bhttps://auth.local/cb?dbPassword=M8kP3qZ9xL")
+    for i, raw in enumerate(_L4):
+        ck("L4-%d 片段后第二个 URL 的连写/大写强键整条隐去（%s）" % (i, raw[:44]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- L5 agy 阻断 2：多词值与非空格空白（`%20` / `%0B` / `%0C` / `%C2%A0` / U+00A0） ----
+    _L5 = ("https://portal.local/#ref%3Bdbpassword=alpha%20K9mP2xQ8",
+           "https://portal.local/#ref%3Bdbpass=alpha%20K9mP2xQ8",
+           "https://portal.local/#ref%3Bpass=alpha%20K9mP2xQ8",
+           "https://portal.local/#ref%3Bapi%20key=alpha%20K9mP2xQ8",
+           "https://portal.local/#ref%3Bpassword=alpha%0BK9mP2xQ8",
+           "https://portal.local/#ref%3Bpassword=alpha%0CK9mP2xQ8",
+           "https://portal.local/#ref%3Bpassword=alpha%C2%A0K9mP2xQ8",
+           "https://portal.local/#ref%3Bpassword=alpha\u00a0K9mP2xQ8")
+    for i, raw in enumerate(_L5):
+        ck("L5-%d 多词值/非空格空白不替凭据开路（%s）" % (i, raw[:42]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- L6 agy 阻断 3：句末标点不得被 rstrip 成普通词 ----
+    _L6 = ("dbpassword=hunter!", "secrets: hunter!", "api_keys=hunter!",
+           "api key: hunter!",
+           "https://portal.local/#ref%3Bdbpassword=hunter%21",
+           "https://portal.local/#ref%3Bsecrets=hunter%21")
+    for i, raw in enumerate(_L6):
+        ck("L6-%d 带标点的值不被当成散文（%s）" % (i, raw[:40]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：真正的散文值（单词 + 句号）仍然放行。
+    for i, raw in enumerate(("Generate an API key: documentation",
+                             "Generate an API key: documentation.",
+                             "api key: overview")):
+        ck("L6 对照-%d 散文值仍原样（%s）" % (i, raw[:34]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- L7 agy 阻断 4：无下划线的超长前缀键 ----
+    _L7 = ("myverylongapplicationpassword=K9mP2xQ8vL",
+           "MYVERYLONGAPPLICATIONPASSWORD=K9mP2xQ8vL",
+           "https://portal.local/#ref%3Bmyverylongapplicationpassword=K9mP2xQ8vL",
+           "myverylongapplicationpass=K9mP2xQ8vL",
+           "https://portal.local/#ref%3Bmyverylongapplicationpass=K9mP2xQ8vL",
+           "https://portal.local/#ref%3Bmy_extremely_long_company_production_"
+           "environment_github_actions_secret_token=K9mP2xQ8vL")
+    for i, raw in enumerate(_L7):
+        ck("L7-%d 超长前缀键整条隐去（%s）" % (i, raw[:40]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- L8 agy 阻断 5：分隔符后先普通参数、再接强凭据 ----
+    _L8 = ('{"next":"https://portal.local/#ref;page=1&token=M8kP3qZ9xL"}',
+           "https://portal.local/#ref%3Bpage=1&password=M8kP3qZ9xL")
+    for i, raw in enumerate(_L8):
+        ck("L8-%d 先普通参数再接强参数仍整条隐去（%s）" % (i, raw[:42]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    ck("L8 对照：只有普通参数的片段仍按锚点口径原样",
+       pr._redact("https://portal.local/#ref%3Bpage=1&sort=asc")
+       == "https://portal.local/#ref%3Bpage=1&sort=asc",
+       repr(pr._redact("https://portal.local/#ref%3Bpage=1&sort=asc")))
+
+    # ---- L9 agy 阻断 6：字段名以 pass 结尾 / 引号多词值 / 转义引号 ----
+    ck("L9-0 字典里 `dbpass` 的带空白值整条隐去",
+       pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}}) == {"nm": {"dbpass": W}},
+       pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}}))
+    ck("L9-1 带引号的多词值整条隐去",
+       pr._redact('dbpass="alpha K9mP2xQ8"') == W,
+       repr(pr._redact('dbpass="alpha K9mP2xQ8"')))
+    ck("L9-2 转义引号不得把值截成短串",
+       pr._redact('{"pass":"K9\\"mP2xQ8vL"}') == W,
+       repr(pr._redact('{"pass":"K9\\"mP2xQ8vL"}')))
+    # 对照：统计与开关字段一律不动。
+    for i, obj in enumerate(({"nm": {"dbpass": "352/352"}},
+                             {"nm": {"tests_pass": "352/352"}},
+                             {"nm": {"bypass": "0"}},
+                             {"nm": {"pass": True}})):
+        ck("L9 对照-%d 统计/开关字段原样（%s）" % (i, obj),
+           pr._redact_tree(obj) == obj, pr._redact_tree(obj))
+
+    # ---- 落盘：三类泄漏各取一条最直接的 ----
+    pr.register_event("note", project={"path": str(_WORK / "r24-l4")}, note=_L4[2])
+    pr.register_event("note", project={"path": str(_WORK / "r24-l5")}, note=_L5[0])
+    pr.register_event("note", project={"path": str(_WORK / "r24-l8")}, note=_L8[1])
+    pr.register_event("note", project={"path": str(_WORK / "r24-keep2")},
+                      note="Generate an API key: documentation.")
+    _e4 = _events_for("r24-l4")
+    _e5 = _events_for("r24-l5")
+    _e8 = _events_for("r24-l8")
+    _ek2 = _events_for("r24-keep2")
+    ck("落盘：连写 pass 的第二个 URL 变成占位",
+       [e.get("note") for e in _e4] == [W], [e.get("note") for e in _e4][:1])
+    ck("落盘：多词值变成占位",
+       [e.get("note") for e in _e5] == [W], [e.get("note") for e in _e5][:1])
+    ck("落盘：先普通参数再接强参数变成占位",
+       [e.get("note") for e in _e8] == [W], [e.get("note") for e in _e8][:1])
+    ck("落盘：散文值原样",
+       [e.get("note") for e in _ek2] == ["Generate an API key: documentation."],
+       [e.get("note") for e in _ek2][:1])
+    ck("落盘：本组明文都没进事件",
+       not any(s in json.dumps(_e4 + _e5 + _e8, ensure_ascii=False)
+               for s in ("M8kP2xQ8vL", "K9mP2xQ8")))
+
+    # ---- 变异自检 ----
+    # M38/M39：`_STRONG_KEY_PREFIXED_RE` 前缀加回 `{1,20}?`。
+    _orig_pf = pr._STRONG_KEY_PREFIXED_RE
+    pr._STRONG_KEY_PREFIXED_RE = re.compile(
+        r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?(?:" + pr._STRONG_KEY + r")s?"
+        r"|(?:" + pr._STRONG_KEY + r")s)" + pr._KV)
+    try:
+        _m38 = [pr._redact(r) for r in _L7]
+    finally:
+        pr._STRONG_KEY_PREFIXED_RE = _orig_pf
+    ck("M38 前缀加回上限时 L7 有明文残留（证明 L7 不是自伤判据）",
+       _m38 != list(_L7), [x[:20] for x in _m38])
+    ck("M39 还原后 L7 全部隐去", all(pr._redact(r) == W for r in _L7))
+
+    # M40/M41：`_value_run` 退回「只取首个词元」。
+    _orig_vrun = pr._value_run
+    pr._value_run = lambda s, pos: ((s[pos:].lstrip().split() or [""])[0], pos)
+    try:
+        _m40 = [pr._redact(r) for r in _L5]
+    finally:
+        pr._value_run = _orig_vrun
+    ck("M40 只取首个词元时 L5 有明文残留（证明 L5 不是自伤判据）",
+       _m40 != list(_L5), [x[:24] for x in _m40])
+    ck("M41 还原后 L5 全部隐去", all(pr._redact(r) == W for r in _L5))
+
+    # M42/M43：值形态的「剥前后空白」退回旧形态（只剥引号）。
+    _orig_llsv = pr._looks_like_secret_value
+
+    def _llsv_no_strip(v):
+        # 忠实复刻旧口径：**先**判空白（不先剥空白），带前导空白的值直接判「不像凭据」。
+        s = str(v or "").strip("\"'")
+        if re.search(r"\s", s):
+            return False
+        return _orig_llsv(s)
+
+    pr._looks_like_secret_value = _llsv_no_strip
+    try:
+        _m42 = pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}})
+    finally:
+        pr._looks_like_secret_value = _orig_llsv
+    ck("M42 值形态不剥空白时 L9-0 原样（证明 L9-0 不是自伤判据）",
+       _m42 == {"nm": {"dbpass": " K9mP2xQ8vL"}}, _m42)
+    ck("M43 还原后 L9-0 仍隐去",
+       pr._redact_tree({"nm": {"dbpass": " K9mP2xQ8vL"}}) == {"nm": {"dbpass": W}})
+
+    # M44/M45：尾部强键判定置恒假。
+    _orig_tail3 = pr._enc_sep_tail_hit
+    pr._enc_sep_tail_hit = lambda rest: False
+    try:
+        _m44 = [pr._redact(r) for r in _L8]
+    finally:
+        pr._enc_sep_tail_hit = _orig_tail3
+    ck("M44 摘掉尾部判定时 L8 原样（证明 L8 不是自伤判据）",
+       _m44 == list(_L8), [x[:30] for x in _m44])
+    ck("M45 还原后 L8 仍隐去", all(pr._redact(r) == W for r in _L8))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
