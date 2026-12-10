@@ -133,6 +133,11 @@ FUNCTION_CASES = [
     ("All tests pass: 12/12", "All tests pass: 12/12", "pass 是动词，不是凭据键"),
     ("key:\n  abc123def456789", W, "弱键的值在下一行（令牌）"),
     ("key:\n  documentation", "key:\n  documentation", "弱键的值在下一行（普通词）"),
+    ("key: |- # generated\n  documentation", "key: |- # generated\n  documentation",
+     "弱键块 + 普通正文"),
+    ("auth: >-\n  deployment notes", "auth: >-\n  deployment notes",
+     "弱键折叠块 + 普通正文"),
+    ("key: |- # generated\n  abc123def456789", W, "弱键块 + 令牌正文"),
     ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
@@ -516,6 +521,8 @@ def main():
 
     ck("弱键 + YAML 块标量 → 整条隐去",
        pr._redact("key: |- # generated\n  abc123def456789") == W)
+    ck("元组里的敏感字段同样被隐去",
+       pr._redact_tree({"payload": ({"password": "DEMO"},)})["payload"][0]["password"] == W)
     ck("弱字段 + 列表里的令牌 → 整条隐去",
        pr._redact_tree({"auth": ["abc123def456789", "documentation"]})["auth"] == W)
     ck("弱字段 + 列表里全是普通词 → 保留",

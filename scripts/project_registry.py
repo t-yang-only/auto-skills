@@ -219,6 +219,10 @@ _CONFUSABLE = str.maketrans({
 def _looks_like_secret_value(v: str) -> bool:
     """弱键（`key`/`auth`）的值是否**像**凭据：够长、无空白、含数字或符号。"""
     v = re.sub(r"%[0-9A-Fa-f]{2}", "", str(v or "").strip("\"'"))
+    # YAML 块标记不是值：`auth: >-\n  deployment notes` 抹平换行后会变成 `>-deployment`，
+    # 那个 `-` 曾让普通正文被当成令牌（第七轮反例）。
+    if v[:1] in ("|", ">"):
+        return False
     if len(v) < 8 or re.search(r"\s", v):
         return False
     return bool(re.search(r"[0-9]", v) or re.search(r"[._~+/=\-]", v))
@@ -322,9 +326,12 @@ def _has_candidate(s: str) -> bool:
             nxt = rest[1].strip() if len(rest) > 1 else ""
             if nxt and (_looks_like_secret_value(nxt) or _has_candidate(nxt)):
                 return True
-    # 弱键 + 块标量：值在下一行，必须整条隐去（看不到就无法判定）
-    if _WEAK_BLOCK_RE.search(s):
-        return True
+    # 弱键 + 块标量：值在块正文里。按正文形态判——`key: |-\n  documentation` 是
+    # 正常笔记，不能一见到块头就整条隐去；正文里像凭据才隐。
+    for m in _WEAK_BLOCK_RE.finditer(s):
+        body = [ln.strip() for ln in s[m.end():].split("\n")[1:] if ln.strip()][:3]
+        if any(_looks_like_secret_value(x) or _has_candidate(x) for x in body):
+            return True
     # 裸 `pass` 赋值：只有值像凭据才算
     for m in _PASS_KEY_RE.finditer(s):
         if _looks_like_secret_value(m.group(1)):
@@ -656,7 +663,8 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
             else:
                 out[nk] = _redact_tree(v, limits, str(nk))
         return out
-    if isinstance(obj, list):
+    if isinstance(obj, (list, tuple)):
+        # 元组也要递归：JSON 序列化会把元组写成数组，不处理就等于明文直达事件文件。
         return [_redact_tree(v, limits, _key) for v in obj]
     if isinstance(obj, str):
         return _redact(obj, limits.get(_key, 0))
@@ -2112,18 +2120,26 @@ def _scrub_event_files() -> Tuple[int, int]:
     failed = 0
     try:
         root = registry_dir()
-        for p in sorted(root.rglob("events-*.jsonl")):
-            try:
-                with _FileLock(p):
-                    file_changed, bad_lines, ok = _scrub_one_event_file(p)
-            except Exception:
-                failed += 1
-                continue
-            failed += bad_lines
-            if ok:
-                rewritten += file_changed
-            else:
-                failed += 1
+        # 固定点循环：轮转可能在枚举之后把「待清洗的活跃文件」搬进 history 的新文件名，
+        # 那一份不在本轮列表里。再扫一轮就能覆盖，直到某一轮没有任何文件需要清洗。
+        for _pass in range(3):
+            dirty = 0
+            for p in sorted(root.rglob("events-*.jsonl")):
+                try:
+                    with _FileLock(p):
+                        file_changed, bad_lines, ok = _scrub_one_event_file(p)
+                except Exception:
+                    failed += 1
+                    continue
+                failed += bad_lines
+                if not ok:
+                    failed += 1
+                    continue
+                if file_changed:
+                    dirty += 1
+                    rewritten += file_changed
+            if not dirty:
+                break
     except Exception:
         failed += 1
     return rewritten, failed
