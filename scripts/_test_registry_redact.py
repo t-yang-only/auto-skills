@@ -723,9 +723,56 @@ def main():
     ck("落盘：片段后的独立赋值整条隐去",
        any(e.get("note") == W for e in ev12), ev12[-1:] if ev12 else ev12)
     ev12b = _events_for("r12-split")
-    dump12 = json.dumps(ev12b, ensure_ascii=False)
-    ck("落盘：双换行拆键的明文没进事件", "abc123def456789" not in dump12, dump12[:200])
-    ck("落盘：键名已换成占位", "含凭据" in dump12, dump12[:200])
+    keys12 = [list(inner[0].keys()) for e in ev12b
+              for inner in ((e.get("nm") or {}).get("nested") or [])]
+    vals12 = [list(inner[0].values()) for e in ev12b
+              for inner in ((e.get("nm") or {}).get("nested") or [])]
+    ck("落盘：双换行拆键的键名换成键占位", keys12 == [["[键名含凭据，已隐去]"]], keys12)
+    ck("落盘：该条的值仍是普通文本", vals12 == [["ok"]], vals12)
+
+    # ---------------------------------------------------------------- T23 第十三轮
+    section("T23 第十三轮反例：JSON 转义换行、U+00A0 片段边界、CR 块正文、"
+            "别处拆键不得放行、嵌套拼行误伤")
+
+    ck("文本里的 \\n 转义也算换行（拆键）",
+       pr._redact(r"k\ney: abc123def456789") == W,
+       pr._redact(r"k\ney: abc123def456789"))
+    ck("百分号换行与转义换行同口径",
+       pr._redact("k%0Aey: abc123def456789") == W)
+    ck("片段掩码认 U+00A0 空白",
+       pr._redact("https://h/#docs\u00a0key: abc123def456789") == W,
+       pr._redact("https://h/#docs\u00a0key: abc123def456789"))
+    ck("孤立 CR 也是块正文的换行",
+       pr._redact("key: |-%0D  abc123def456789") == W,
+       pr._redact("key: |-%0D  abc123def456789"))
+    s23 = "key: documentation\n2026 release\nA k\ney explains the format"
+    ck("别处的拆键不给完整弱键放行", pr._redact(s23) == s23, pr._redact(s23))
+    ck("嵌套弱字段的两行普通文字保留",
+       pr._redact_tree({"auth": "documentation\n2026"})
+       == {"auth": "documentation\n2026"},
+       pr._redact_tree({"auth": "documentation\n2026"}))
+
+    a1_23 = r"k\ney: abc123def456789"
+    a2_23 = "https://h/#docs\u00a0key: abc123def456789"
+    a3_23 = "key: |-%0D  abc123def456789"
+    ok23 = pr.register_event("note", project={"path": str(_WORK / "r13")},
+                             note=a1_23,
+                             nm={"data": [({a1_23: a2_23},)], "yaml": a3_23})
+    ck("落盘：register_event 成功", ok23 is True)
+    ev23 = _events_for("r13")
+    ck("落盘：note 逐字符变成占位",
+       [e.get("note") for e in ev23] == [W], [e.get("note") for e in ev23][:2])
+    ck("落盘：嵌套键名换成键占位",
+       [list(inner[0].keys()) for e in ev23
+        for inner in ((e.get("nm") or {}).get("data") or [])]
+       == [["[键名含凭据，已隐去]"]],
+       [list(inner[0].keys()) for e in ev23
+        for inner in ((e.get("nm") or {}).get("data") or [])])
+    ck("落盘：嵌套值整条隐去",
+       [list(inner[0].values()) for e in ev23
+        for inner in ((e.get("nm") or {}).get("data") or [])] == [[W]])
+    ck("落盘：块正文那条整条隐去",
+       [(e.get("nm") or {}).get("yaml") for e in ev23] == [W])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))

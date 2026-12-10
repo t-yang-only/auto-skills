@@ -241,9 +241,14 @@ def _looks_like_secret_value(v: str) -> bool:
 
 
 def _decode_round(s: str) -> str:
-    r"""一轮解码：百分号转义 + JSON `\uXXXX`。只用于判定，绝不输出。"""
+    r"""一轮解码：百分号转义 + JSON 转义（`\uXXXX` 与 `\n`/`\r`/`\t`）。只判定，不输出。"""
     out = unquote(s, errors="replace")
-    return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
+    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
+    for esc, ch in (("\\n", "\n"), ("\\r", "\r"), ("\\t", "\t")):
+        out = out.replace(esc, ch)
+    # 行边界统一成 LF：`%0D` 解出来的孤立 CR 也是换行，块正文提取要与 LF 同口径
+    # （PR#9 第十三轮反例）。
+    return out.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
@@ -363,7 +368,9 @@ def _mask_url_fragments(s: str) -> str:
             # 只掩到 URL 记号结束（空白/行尾）：`https://h/#docs key: xxx` 里
             # 空格之后是独立文本，必须继续判定（PR#9 第十二轮反例）。
             end = cut
-            while end < len(line) and line[end] not in " \t":
+            # 空白判定要用 `isspace()`：U+00A0 也是空白，只认 ASCII 空格/Tab
+            # 会把片段后的独立赋值一起掩掉（PR#9 第十三轮反例）。
+            while end < len(line) and not line[end].isspace():
                 end += 1
             line = line[:cut] + " " * (end - cut) + line[end:]
             pos = end + 1
@@ -371,37 +378,36 @@ def _mask_url_fragments(s: str) -> str:
     return "\n".join(out)
 
 
-def _key_text_of(m) -> str:
-    """弱键命中的**键名部分**（去掉 `?`、分隔符与值）。"""
-    head = re.split(r"[:=：＝&]", m.group(0), 1)[0]
-    return re.sub(r"[^A-Za-z0-9]", "", head)
+def _flatten_with_map(s: str) -> Tuple[str, List[int]]:
+    """抹平换行并给出位置映射：`gaps[i]` = 拼行第 i 个字符之前被删掉的换行数。
 
-
-def _key_crossed_lines(key: str, origin: str) -> bool:
-    """键名在原文里是否被换行打断（`k\ney:`）。
-
-    只有这种形态才允许在**拼行**文本上判弱键：`auth: documentation\n2026 release`
-    拼成 `documentation2026` 看着像令牌，但键名本身没被打断（第七轮反例）。
+    有映射才能只放行「**这一处**键名被换行打断」的形态：
+    `key: documentation\n2026 release\nA k\ney explains` 里后面那句 `k\ney`
+    不该给前面完整的 `key:` 放行（PR#9 第十三轮反例）。
     """
-    parts = [c for c in key if c.isalnum()]
-    if len(parts) < 2:
-        return False
-    # 间隙用 `*`：`k\ney` 只有一处换行，`k\n\ney` 有两处——只要命中文本里
-    # 出现过换行即算拆键（由下面的 newline 检查保证「至少一处」）。
-    rx = "".join(re.escape(c) + r"(?:[ \t]*\r?\n[ \t]*)*"
-                 for c in parts[:-1]) + re.escape(parts[-1])
-    for m in re.finditer(rx, origin, re.I):
-        if "\n" in m.group(0) or "\r" in m.group(0):
-            return True
-    return False
+    chars: List[str] = []
+    gaps: List[int] = [0]
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch in "\r\n":
+            i += 1
+            while i < n and s[i] in " \t":
+                i += 1
+            gaps[-1] += 1
+            continue
+        chars.append(ch)
+        gaps.append(0)
+        i += 1
+    return "".join(chars), gaps
 
 
 def _has_candidate(s: str, allow_weak: bool = True,
-                   origin: Optional[str] = None) -> bool:
+                   gaps: Optional[List[int]] = None) -> bool:
     """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。
 
-    `origin` 非空表示 `s` 是 `origin` 的**拼行**变体，此时弱键判定只接受「键名本身
-    被换行打断」的形态（见 `_key_crossed_lines`）。
+    `gaps` 非空表示 `s` 是抹平过换行的文本，此时弱键判定只接受「**这一处**键名
+    本身被换行打断」的形态（见 `_flatten_with_map`）。
     """
     if not s:
         return False
@@ -414,9 +420,12 @@ def _has_candidate(s: str, allow_weak: bool = True,
     wl = _mask_url_fragments(s)
 
     def _weak_ok(m) -> bool:
-        if origin is None:
+        if gaps is None:
             return True
-        return _key_crossed_lines(_key_text_of(m), origin)
+        head = re.split(r"[:=：＝&]", m.group(0), 1)[0]
+        start = m.start()
+        return any(gaps[j] for j in range(start + 1, min(start + len(head),
+                                                         len(gaps))))
 
     for m in (_QUERY_WEAK_RE.finditer(wl) if allow_weak else ()):
         if _weak_ok(m) and _looks_like_secret_value(m.group(1)):
@@ -477,24 +486,25 @@ def _redact(text: Any, limit: int = 0) -> str:
     if not converged:
         return _trim_placeholder(limit)
 
-    def _variants(s: str) -> List[Tuple[str, bool, Optional[str]]]:
-        """判定变体：(文本, 是否允许弱键判定, 拼行来源)。
+    def _variants(s: str) -> List[Tuple[str, bool, Optional[List[int]]]]:
+        """判定变体：(文本, 是否允许弱键判定, 拼行映射)。
 
         必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
         `p\u0410ssword` 折叠后才认得出来。
-        「去换行」变体带来源：弱键判定只放行「键名本身被换行打断」的形态
+        「去换行」变体带映射：弱键判定只放行「**这一处**键名被换行打断」的形态
         （`k%0Aey: …` 算、`auth: documentation\n2026 release` 不算）。
         """
-        flat = re.sub(r"\r?\n\s*", "", s)
+        flat, gaps = _flatten_with_map(s)
         conf = s.translate(_CONFUSABLE)
-        return [(s, True, None), (flat, True, s), (conf, True, None),
-                (re.sub(r"\r?\n\s*", "", conf), True, conf)]
+        fconf, gconf = _flatten_with_map(conf)
+        return [(s, True, None), (flat, True, gaps), (conf, True, None),
+                (fconf, True, gconf)]
 
-    variants: List[Tuple[str, bool, Optional[str]]] = []
+    variants: List[Tuple[str, bool, Optional[List[int]]]] = []
     for base in (raw, dec):
         variants.extend(_variants(base))
-    if any(_has_candidate(v, allow_weak=weak, origin=org)
-           for v, weak, org in variants):
+    if any(_has_candidate(v, allow_weak=weak, gaps=gp)
+           for v, weak, gp in variants):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
@@ -748,14 +758,15 @@ def _value_looks_secret(value: Any) -> bool:
     dec, _ = _decode_all(s)
     for base in (s, dec):
         conf = base.translate(_CONFUSABLE)
-        # 拼行变体必须带来源：否则 `key: documentation\n2026 release` 抹平后
-        # `documentation2026` 会被当成令牌（PR#9 第十二轮反例）。
-        for cand, org in ((base, None),
-                          (re.sub(r"\r?\n\s*", "", base), base),
-                          (conf, None),
-                          (re.sub(r"\r?\n\s*", "", conf), conf)):
-            if (_has_candidate(cand, origin=org)
-                    or _looks_like_secret_value(cand)):
+        flat, gaps = _flatten_with_map(base)
+        fconf, gconf = _flatten_with_map(conf)
+        for cand, gp in ((base, None), (flat, gaps), (conf, None),
+                         (fconf, gconf)):
+            if _has_candidate(cand, gaps=gp):
+                return True
+            # 拼行文本**不**做「像不像令牌」的形状判定：`documentation\n2026`
+            # 拼成 `documentation2026` 只是两行正常文字（PR#9 第十三轮反例）。
+            if gp is None and _looks_like_secret_value(cand):
                 return True
     return False
 
