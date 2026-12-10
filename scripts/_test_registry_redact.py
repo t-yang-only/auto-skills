@@ -639,6 +639,53 @@ def main():
        any(e.get("note") == "shortcut key: Ctrl-Shift-P" for e in ev_hot),
        ev_hot[-1:] if ev_hot else ev_hot)
 
+    # ---------------------------------------------------------------- T21 第十一轮
+    section("T21 第十一轮反例：折叠后驼峰、拆行弱键、分号标量、快捷键/片段误伤、截断")
+
+    ck("编码 + 同形折叠后才出现驼峰边界 → 键名认得",
+       pr._redact_tree({"nm": {"settings": [({"db%5Cu0420assword": "abc123def456789"},)]}})
+       ["nm"]["settings"][0][0]["db%5Cu0420assword"] == W)
+    ck("编码后拆行的弱键仍整条隐去",
+       pr._redact("k%0Aey: abc123def456789") == W,
+       pr._redact("k%0Aey: abc123def456789"))
+    ck("分号是标准量值的一部分（不是分隔符）",
+       pr._redact("key: abc;123def456789") == W, pr._redact("key: abc;123def456789"))
+    ck("Ctrl+Shift+PageDown 不误伤",
+       pr._redact("shortcut key: Ctrl+Shift+PageDown")
+       == "shortcut key: Ctrl+Shift+PageDown")
+    ck("URL 片段里的 query 不是候选",
+       pr._redact("https://example.com/#options&key=section2026")
+       == "https://example.com/#options&key=section2026")
+    cut21 = pr._redact(r"deployment\u0020notes", 14)
+    ck("截断不切断 \\uXXXX 转义",
+       not re.search(r"\\u[0-9A-Fa-f]{0,3}$", cut21), cut21)
+    ck("截断仍幂等", cut21 == pr._redact(cut21, 14), cut21)
+    ck("两行正常文字不会被拼成令牌",
+       pr._redact("auth: documentation\n2026 release")
+       == "auth: documentation\n2026 release")
+
+    pr.register_event("note", project={"path": str(_WORK / "r11-k")},
+                      note="k%0Aey: abc123def456789")
+    pr.register_event("note", project={"path": str(_WORK / "r11-fold")},
+                      nm={"settings": [({"db%5Cu0420assword": "abc123def456789"},)]})
+    pr.register_event("note", project={"path": str(_WORK / "r11-hot")},
+                      note="shortcut key: Ctrl+Shift+PageDown")
+
+    ev11 = _events_for("r11-k")
+    ck("落盘：拆行弱键整条隐去",
+       any(e.get("note") == W for e in ev11), ev11[-1:] if ev11 else ev11)
+    ev11b = _events_for("r11-fold")
+    ck("落盘：折叠驼峰键整条隐去",
+       any(w == W for e in ev11b
+           for inner in ((e.get("nm") or {}).get("settings") or [])
+           for d in inner for w in d.values()), ev11b[-1:] if ev11b else ev11b)
+    ev11c = _events_for("r11-hot")
+    ck("落盘：快捷键说明原样保留",
+       any(e.get("note") == "shortcut key: Ctrl+Shift+PageDown" for e in ev11c),
+       ev11c[-1:] if ev11c else ev11c)
+    ck("落盘：本轮明文一条都没进事件",
+       "abc123def456789" not in json.dumps(ev11 + ev11b, ensure_ascii=False))
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
