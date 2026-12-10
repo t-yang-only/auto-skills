@@ -718,10 +718,25 @@ class _FileLock:
 
 
 def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
-    """单行单次写入：多进程并发追加时靠 O_APPEND 保证整行不撕裂。失败同样要留痕。"""
+    """单行追加：与历史清洗共用同一把跨进程锁。
+
+    为什么要锁：`_scrub_event_files` 是「读全文件 → 改 → 整文件替换」。追加若不同锁，
+    哪怕只落在「复核哈希 → os.replace」这几微秒之间，也会被整文件替换覆盖掉。
+    O_APPEND 只保证单行不撕裂，不保证与替换互斥。
+    """
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(obj, ensure_ascii=False, sort_keys=False) + "\n"
+        with _FileLock(path):
+            return _append_line_locked(path, line)
+    except Exception as e:
+        _note_error("append_jsonl(%s)" % path.name, e)
+        return False
+
+
+def _append_line_locked(path: Path, line: str) -> bool:
+    """真正的写入（调用方必须已持锁）：补齐半行残片，失败同样要留痕。"""
+    try:
         # 上一次崩溃/外部工具可能把文件截成半行。若不管，这一条会**粘在残片后面**，
         # `json.loads` 失败 → 新写入的这条真实事件也一起被跳过：事实源静默丢两条。
         need_nl = False
@@ -1992,7 +2007,7 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
 # 维护：重建 / 推送回填 / 体检
 # --------------------------------------------------------------------------- #
 
-def _scrub_one_event_file(p: Path) -> Tuple[int, bool]:
+def _scrub_one_event_file(p: Path) -> Tuple[int, int, bool]:
     """清洗单个事件文件（调用方必须已持锁）。返回 (改动行数, 是否成功)。
 
     写前再读一遍并比对哈希：期间有任何追加（包括不持锁的外部工具）就放弃替换，
@@ -2004,23 +2019,25 @@ def _scrub_one_event_file(p: Path) -> Tuple[int, bool]:
     lines = [ln for ln in text.split("\n") if ln != ""]
     out: List[str] = []
     changed = 0
+    bad = 0
     for ln in lines:
         try:
             rec = json.loads(ln)
         except Exception:
-            out.append(ln)      # 解析不了不猜，由调用方计入 scrub_failed
+            out.append(ln)      # 解析不了不猜，但必须计入失败
+            bad += 1
             continue
         new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
         if new != ln:
             changed += 1
         out.append(new)
     if not changed:
-        return 0, True
+        return 0, bad, True
     now = hashlib.sha1(p.read_text(encoding="utf-8", errors="replace")
                        .encode("utf-8")).hexdigest()
     if now != before:
         return 0, False         # 读完之后被追加过 → 放弃，绝不覆盖
-    return changed, bool(_atomic_write(p, "\n".join(out) + "\n"))
+    return changed, bad, bool(_atomic_write(p, "\n".join(out) + "\n"))
 
 
 def _scrub_event_files() -> Tuple[int, int]:
@@ -2037,10 +2054,11 @@ def _scrub_event_files() -> Tuple[int, int]:
         for p in sorted(root.rglob("events-*.jsonl")):
             try:
                 with _FileLock(p):
-                    file_changed, ok = _scrub_one_event_file(p)
+                    file_changed, bad_lines, ok = _scrub_one_event_file(p)
             except Exception:
                 failed += 1
                 continue
+            failed += bad_lines
             if ok:
                 rewritten += file_changed
             else:
