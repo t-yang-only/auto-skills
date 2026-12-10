@@ -225,7 +225,16 @@ def _looks_like_secret_value(v: str) -> bool:
         return False
     if len(v) < 8 or re.search(r"\s", v):
         return False
-    return bool(re.search(r"[0-9]", v) or re.search(r"[._~+/=\-]", v))
+    if not (re.search(r"[0-9]", v) or re.search(r"[._~+/=\-]", v)):
+        return False
+    # 不能只看「有数字或符号」：`Ctrl-Shift-P` 也带符号，但它是快捷键说明
+    # （PR#9 第十轮反例）。凭据的共同形状是「数字与字母混在同一段」
+    # （`S3cr3tP@ss` / UUID / 哈希），或者无数字的组合编码串（长度 + `+/=`）。
+    if any(re.search(r"[0-9]", run) and re.search(r"[A-Za-z]", run)
+           for run in re.findall(r"[A-Za-z0-9]+", v)):
+        return True
+    return (len(re.sub(r"[^A-Za-z0-9]", "", v)) >= 16
+            and bool(re.search(r"[+/=]", v)))
 
 
 def _decode_round(s: str) -> str:
@@ -270,9 +279,16 @@ def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
             k += 1
         return i, i, (k >= n)
     j = i
-    # `#` 是 URL 片段分隔符：`?key=language#section-2` 里的 `section-2` 不是值，
-    # 它的数字曾让普通 URL 被当成令牌（PR#9 第九轮）。
-    while j < n and s[j] not in " \t\r\n,;&#":
+    # `#` 的语义取决于上下文：URL 里它是片段分隔符（`?key=language#section-2` 的
+    # `section-2` 不是值，第九轮）；普通/YAML 标量里 `#` 前面没有空白就仍是值的
+    # 一部分（`key: abc#123def456789` 是一个完整标量，第十轮）。
+    tail = s[:i].rsplit("\n", 1)[-1]
+    seg = tail.rsplit(" ", 1)[-1].rsplit("\t", 1)[-1]
+    in_url = "://" in seg
+    while j < n:
+        ch = s[j]
+        if ch in " \t\r\n,;&" or (ch == "#" and in_url):
+            break
         j += 1
     return i, j, True
 
@@ -607,7 +623,10 @@ def machine_block() -> Dict[str, str]:
     return dict(_MACHINE)
 
 
-_STRONG_NAME_RE = re.compile(r"(?i)^(?:" + _STRONG_KEY + r"|pass)$")
+# 字段名里的强语义允许带前缀/后缀：`DB_PASSWORD` / `X-Api-Key` / `githubToken` 都是
+# 最常见写法，全名锚定（`^…$`）会让它们整段漏判（PR#9 第十轮）。
+_STRONG_NAME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:" + _STRONG_KEY + r"|pass)(?![A-Za-z0-9])")
 _WEAK_NAME_RE = re.compile(r"(?i)^" + _WEAK_KEY + r"$")
 
 
@@ -621,8 +640,11 @@ def _key_variants(key: str) -> List[str]:
     out: List[str] = []
     for base in (key, dec):
         flat = re.sub(r"\r?\n\s*", "", base)
-        out.extend([base, flat, base.translate(_CONFUSABLE),
-                    flat.translate(_CONFUSABLE)])
+        # 驼峰也是伪装：`dbPassword` 里 `password` 前面是字母，边界断言看不见它
+        # （PR#9 第十轮）。
+        camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", flat)
+        out.extend([base, flat, camel, base.translate(_CONFUSABLE),
+                    flat.translate(_CONFUSABLE), camel.translate(_CONFUSABLE)])
     return out
 
 
@@ -630,7 +652,7 @@ def _is_sensitive_key_name(key: Any) -> bool:
     """字段名本身是不是**强**凭据语义（`password` / `api_key` / `token` …）。"""
     if not isinstance(key, str):
         return False
-    return any(_STRONG_NAME_RE.match(v.strip()) for v in _key_variants(key))
+    return any(_STRONG_NAME_RE.search(v.strip()) for v in _key_variants(key))
 
 
 def _value_looks_secret(value: Any) -> bool:
