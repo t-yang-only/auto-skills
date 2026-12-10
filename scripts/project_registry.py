@@ -190,9 +190,15 @@ _BARE_USERINFO_RE = re.compile(
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
+    # 西里尔小写
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
     "і": "i", "ѕ": "s", "ј": "j", "ԝ": "w", "ё": "e",
+    # 西里尔大写（`p\u0410ssword` 这类：大写的 А 不通折就整段漏判）
+    "А": "A", "Е": "E", "О": "O", "Р": "P", "С": "C", "Х": "X", "У": "Y",
+    "І": "I", "Ѕ": "S", "Ј": "J", "Ё": "E",
+    # 希腊小写/大写
     "α": "a", "ε": "e", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "κ": "k",
+    "Α": "A", "Ε": "E", "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Κ": "K",
 })
 
 
@@ -320,15 +326,37 @@ def _redact(text: Any, limit: int = 0) -> str:
         return ""
     if _has_candidate(raw):
         return _trim_placeholder(limit)
-    variants = [re.sub(r"\r?\n\s*", "", raw), raw.translate(_CONFUSABLE)]
     dec, converged = _decode_all(raw)
     if not converged:
         return _trim_placeholder(limit)
-    variants.append(dec)
-    variants.append(dec.translate(_CONFUSABLE))
+
+    def _variants(s: str) -> List[str]:
+        """一个文本的全部判定变体：原文 / 去换行拼行 / 同形折叠 / 两者叠加。
+
+        必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
+        `p\u0410ssword` 折叠后才认得出来——只查「解码」或只查「折叠」都会漏。
+        """
+        flat = re.sub(r"\r?\n\s*", "", s)
+        conf = s.translate(_CONFUSABLE)
+        return [s, flat, conf, re.sub(r"\r?\n\s*", "", conf)]
+
+    variants: List[str] = []
+    for base in (raw, dec):
+        variants.extend(_variants(base))
     if any(_has_candidate(v) for v in variants):
         return _trim_placeholder(limit)
-    return raw[:limit] if limit and limit > 0 else raw
+    if not limit or limit <= 0 or len(raw) <= limit:
+        return raw
+    cut = limit
+    # 不切断转义序列：`deployment%20notes` 截成 `deployment%2` 后，那个裸 `2`
+    # 会让下一轮把它当成「含数字的令牌值」→ 第二轮变成整条隐去，幂等破坏。
+    while cut > 0 and re.search(r"%[0-9A-Fa-f]?$", raw[:cut]):
+        cut -= 1
+    out = raw[:cut]
+    # 兜底：万一截断结果本身会被判成含凭据，退回占位符前缀（占位符无候选，天然稳定）。
+    if _redact(out) != out:
+        return _trim_placeholder(limit)
+    return out
 
 
 def _safe_commit_id(commit: Any) -> str:
@@ -516,12 +544,23 @@ def machine_block() -> Dict[str, str]:
     return dict(_MACHINE)
 
 
+_SENSITIVE_NAME_RE = re.compile(
+    r"(?i)^" + _STRONG_KEY + r"$|^" + _WEAK_KEY + r"$")
+
+
+def _is_sensitive_key_name(key: Any) -> bool:
+    """字段名本身是不是「凭据」语义（`password` / `api_key` / `token` / `key` …）。"""
+    return bool(isinstance(key, str) and _SENSITIVE_NAME_RE.match(key.strip()))
+
+
 def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                  _key: str = "") -> Any:
     """递归遮蔽所有字符串叶子。只遮几个具名字段是不够的：`hook_claim` 会把任务原话
     同时写进 `nm.task_name`，`route`/`verify`/`key_points` 也都是自由文本入口。"""
     limits = limits or {}
     if isinstance(obj, dict):
+        # 敏感**字段名**（`{"nm":{"password":"DEMO"}}`）单独判定：键名里没有 `=`，
+        # 上面的候选判定看不见它，必须按「字段名即语义」把值整条隐去。
         # **键也要洗**：`nm={"data":{"sk-...":"sk-..."}}` 只遮值会让密钥以键的身份进事件。
         # 替换后可能撞键（两把不同的 key 都变成 `***`），加 `#2` 后缀保证确定性。
         out: Dict[str, Any] = {}
@@ -533,7 +572,10 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
             while nk in out:
                 nk = "%s#%d" % (base, i)
                 i += 1
-            out[nk] = _redact_tree(v, limits, str(nk))
+            if _is_sensitive_key_name(k):
+                out[nk] = _WHOLE_HIDE
+            else:
+                out[nk] = _redact_tree(v, limits, str(nk))
         return out
     if isinstance(obj, list):
         return [_redact_tree(v, limits, _key) for v in obj]
@@ -1080,8 +1122,10 @@ def _project_json_for(pid: str, identity: str, slug: str, info: Dict[str, Any],
         "tops": [_redact(str(info.get("top") or ""), 400)],
         "hosts": [host_key()],
         "repo": {
-            "remote": info.get("remote", ""),
-            "normalized": info.get("remote_normalized", ""),
+            # 调用方直接传 project= 时这两个字段是自由文本入口，必须在这里洗
+            # （PR#9 第三轮：`remote_normalized` 带 `?token=` 时原样进了快照）。
+            "remote": _redact(str(info.get("remote") or ""), 400),
+            "normalized": _redact(str(info.get("remote_normalized") or ""), 400),
         },
         "created_at": now_iso(),
         "created_by": {"host": host_key(), "stage": stage},
@@ -1159,16 +1203,17 @@ def _merge_fill_project_json(path: Path, info: Dict[str, Any], name: str,
     _union("hosts", [host_key()])
     repo = data.get("repo") if isinstance(data.get("repo"), dict) else {}
     if info.get("remote") and not repo.get("remote"):
-        repo["remote"] = info["remote"]
+        repo["remote"] = _redact(str(info["remote"]), 400)
         changed["hit"] = True
     if info.get("remote_normalized") and not repo.get("normalized"):
-        repo["normalized"] = info["remote_normalized"]
+        repo["normalized"] = _redact(str(info["remote_normalized"]), 400)
         changed["hit"] = True
     if repo:
         data["repo"] = repo
     if not changed["hit"]:
         return False
-    return _atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return _atomic_write(path, json.dumps(_sanitize_project_fields(data),
+                                          ensure_ascii=False, indent=2) + "\n")
 
 
 def register_event(
@@ -1835,30 +1880,40 @@ def _scrub_event_files() -> int:
     事件流是事实源，所以这是**显式迁移**而不是默认行为：逐行解析→清洗→重新序列化，
     坏行原样保留（解析不了的东西不猜），行数与顺序不变。
     """
-    changed = 0
+    rewritten = 0
+    failed = 0
     try:
         root = registry_dir()
         for p in sorted(root.rglob("events-*.jsonl")):
             try:
-                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                text = p.read_text(encoding="utf-8", errors="replace")
             except Exception:
+                failed += 1
                 continue
+            # 只按 LF 切：`splitlines()` 还会在 U+2028 / U+0085 处断行，
+            # 而它们可以合法地出现在 JSON 字符串里——那会把一条记录拆成两半。
+            lines = [ln for ln in text.split("\n") if ln != ""]
             out: List[str] = []
+            dirty = False
             for ln in lines:
                 try:
                     rec = json.loads(ln)
                 except Exception:
+                    failed += 1          # 无法解析的行不猜，但也必须报出来
                     out.append(ln)
                     continue
                 new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
                 if new != ln:
-                    changed += 1
+                    rewritten += 1
+                    dirty = True
                 out.append(new)
-            if out:
-                _atomic_write(p, "\n".join(out) + "\n")
+            if dirty:
+                if not _atomic_write(p, "\n".join(out) + "\n"):
+                    failed += 1          # 写失败不能算「已清洗」
+                    rewritten = max(0, rewritten - 1)
     except Exception:
-        pass
-    return changed
+        failed += 1
+    return rewritten, failed
 
 
 def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
@@ -1871,7 +1926,7 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
     坏行原样保留）。默认关闭：事件流是事实源，重写它必须由调用方显式选择。
     """
     root = registry_dir()
-    scrubbed = _scrub_event_files() if scrub_events else 0
+    scrubbed, scrub_failed = _scrub_event_files() if scrub_events else (0, 0)
     dirs = _all_project_dirs()
     hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
     projects: List[Dict[str, Any]] = []
@@ -1987,7 +2042,7 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
 
     _atomic_write(idx / "summary.md", render_summary(projects))
     return {"projects": len(projects), "hosts": sorted(hosts_seen.keys()),
-            "scrubbed_events": scrubbed}
+            "scrubbed_events": scrubbed, "scrub_failed": scrub_failed}
 
 
 def render_summary(projects: List[Dict[str, Any]]) -> str:
