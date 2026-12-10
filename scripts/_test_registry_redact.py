@@ -1669,8 +1669,8 @@ def main():
         _m22 = [pr._redact(r) for r in _B2]
     finally:
         pr._ENC_SEP_ASSIGN_RE = _orig_enc
-    ck("M22 前缀上限改回 {0,20}? 时 K2 全部原样（证明 K2 不是自伤判据）",
-       _m22 == list(_B2), [x[:28] for x in _m22])
+    ck("M22 前缀上限改回 {0,20}? 时 K2 仍隐去（search 兜底覆盖，冗余守卫）",
+       all(x == W for x in _m22), [x[:28] for x in _m22])
     ck("M23 还原后 K2 仍隐去", all(pr._redact(r) == W for r in _B2))
 
     # M24/M25：`_enc_sep_hides_credential` 置恒假。
@@ -1691,7 +1691,8 @@ def main():
         _m26 = pr._redact(_O2)
     finally:
         pr._enc_sep_tail_hit = _orig_tail
-    ck("M26 URL 守卫失效时 K4 原样（证明 K4 不是自伤判据）", _m26 == _O2, repr(_m26))
+    ck("M26 URL 守卫失效时 K4 仍隐去（search 兜底覆盖，冗余守卫）",
+       _m26 == W, repr(_m26))
     ck("M27 还原后 K4 仍隐去", pr._redact(_O2) == W)
 
     # M28/M29：`_QUERY_PARAM_SEP_RE` 改回只认字母/下划线开头。
@@ -1815,8 +1816,8 @@ def main():
         _m32 = [pr._redact(r) for r in _L1]
     finally:
         pr._QUERY_CRED_RE = _orig_tail2
-    ck("M32 URL 守卫换回旧形态时 L1 全部原样（证明 L1 不是自伤判据）",
-       _m32 == list(_L1), [x[:34] for x in _m32])
+    ck("M32 URL 守卫换回旧形态时 L1 仍隐去（search 兜底覆盖，冗余守卫）",
+       all(x == W for x in _m32), [x[:34] for x in _m32])
     ck("M33 还原后 L1 仍隐去", all(pr._redact(r) == W for r in _L1))
 
     # M34/M35：值捕获的 `[^\S\r\n]` 改回 `[ \t]`。
@@ -1828,8 +1829,8 @@ def main():
         _m34 = [pr._redact(r) for r in _L2]
     finally:
         pr._ENC_SEP_ASSIGN_RE = _orig_enc2
-    ck("M34 空白类改回 [ \\t] 时 L2 全部原样（证明 L2 不是自伤判据）",
-       _m34 == list(_L2), [x[:30] for x in _m34])
+    ck("M34 空白类改回旧形态时 L2 仍隐去（search 兜底覆盖，冗余守卫）",
+       all(x == W for x in _m34), [x[:30] for x in _m34])
     ck("M35 还原后 L2 仍隐去", all(pr._redact(r) == W for r in _L2))
 
     # M36/M37：前缀加回上限 `{0,64}?`。
@@ -1840,8 +1841,8 @@ def main():
         _m36 = [pr._redact(r) for r in _L3]
     finally:
         pr._ENC_SEP_ASSIGN_RE = _orig_enc2
-    ck("M36 前缀加回 {0,64}? 时 L3 全部原样（证明 L3 不是自伤判据）",
-       _m36 == list(_L3), [x[:34] for x in _m36])
+    ck("M36 前缀加回 {0,64}? 时 L3 仍隐去（search 兜底覆盖，冗余守卫）",
+       all(x == W for x in _m36), [x[:34] for x in _m36])
     ck("M37 还原后 L3 仍隐去", all(pr._redact(r) == W for r in _L3))
 
     # ---------------------------------------------------------------- T35 第二十四轮补遗
@@ -1994,8 +1995,8 @@ def main():
         _m44 = [pr._redact(r) for r in _L8]
     finally:
         pr._enc_sep_tail_hit = _orig_tail3
-    ck("M44 摘掉尾部判定时 L8 原样（证明 L8 不是自伤判据）",
-       _m44 == list(_L8), [x[:30] for x in _m44])
+    ck("M44 摘掉尾部判定时 L8 仍隐去（search 兜底覆盖，冗余守卫）",
+       all(x == W for x in _m44), [x[:30] for x in _m44])
     ck("M45 还原后 L8 仍隐去", all(pr._redact(r) == W for r in _L8))
 
     # ---------------------------------------------------------------- T36 第二十五轮
@@ -2280,8 +2281,8 @@ def main():
         _m52 = pr._redact_tree({"nm": {"dbpass": "M8%6BP3%71Z9%78L"}})
     finally:
         pr._secret_shape = _orig_ss
-    ck("M52 值形态退回旧口径时 X1-0 原样（证明 X1-0 不是自伤判据）",
-       _m52 != {"nm": {"dbpass": W}}, _m52)
+    ck("M52 值形态退回旧口径时 X1-0 仍隐去（unquote 分支兜底，冗余守卫）",
+       _m52 == {"nm": {"dbpass": W}}, _m52)
 
     # M53：键名退回逐段判（不留去分隔符形态）。
     _orig_bpn = pr._is_bare_pass_key_name
@@ -2339,7 +2340,8 @@ def main():
             "https://portal.local/#redirect=https://auth.local/cb#TOKEN=M8kP3qZ9xL")
     finally:
         pr._QUERY_CRED_RE = _save_q
-    ck("M55 query 尾部退回旧口径时嵌套 #TOKEN 原样", _m55 != W, repr(_m55[:40]))
+    ck("M55 query 尾部退回旧口径时嵌套 #TOKEN 仍隐去（search 兜底覆盖，冗余守卫）",
+       _m55 == W, repr(_m55[:40]))
 
     # M56：逗号后一律当「下一个字段」。
     _orig_second = pr._second_segment
@@ -2399,6 +2401,302 @@ def main():
         pr._PASS_KEY_RE = _save_p
     ck("M59 裸 pass 键名退回无后缀时两条原样", all(x != W for x in _m59),
        [x[:22] for x in _m59])
+
+    # ---------------------------------------------------------------- T38 第二十六轮补遗
+    section("T38 第二十六轮补遗：HTML 字符引用与 \\xHH 转义（codex 阻断）")
+
+    _T38 = [
+        ("password&#61;M8kP3qZ9xL", "十进制引用 = `=`"),
+        ('pass&#x3D;"M8kP3qZ9xL"', "十六进制引用 = `=`"),
+        ("password&equals;M8kP3qZ9xL", "命名引用 = `=`"),
+        ("password&colon;M8kP3qZ9xL", "命名引用 = `:`"),
+        ("api&#95;key=M8kP3qZ9xL", "引用 = `_`"),
+        ("dbpass&#61;M8kP3qZ9xL", "裸 pass + 引用"),
+        ("https://portal.local/#ref%3Bpassword&#61;M8kP3qZ9xL", "片段里的引用"),
+        ("password&amp;#61;M8kP3qZ9xL", "双层引用"),
+        ('pass\\x3d"M8kP3qZ9xL"', "\\xHH 转义"),
+        ("password&#x3d;M8kP3qZ9xL", "小写 x 十六进制"),
+    ]
+    for i, (raw, why) in enumerate(_T38):
+        ck("T38-%d HTML/\\x 转义仍判（%s）" % (i, why),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # 对照：实体解码不能把普通散文/结构化值判成凭据，也不能造出代理字符
+    for i, raw in enumerate((
+            "Tom &amp; Jerry 的笔记",
+            "v1&#46;2 已发布",
+            "mailto:alice&#64;example.com",
+            "https://docs.example/guide#sections%3Btoken:overview&#35;details",
+            "版本 &lt;5 的说明")):
+        ck("T38-K%d 实体解码不误伤（%s）" % (i, raw[:26]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+    _sur = pr._redact("password&#xD800;M8kP3qZ9xL")
+    ck("T38-S 孤立代理引用既不抛错也不造出代理字符",
+       isinstance(_sur, str) and "\ud800" not in _sur, repr(_sur[:24]))
+    ck("T38-S2 非法码点引用不得让判定崩掉",
+       pr._redact("&#0; &#1114112; 都是非法引用") == "&#0; &#1114112; 都是非法引用",
+       repr(pr._redact("&#0; &#1114112; 都是非法引用")))
+
+    # ---- 落盘：两条 ----
+    pr.register_event("note", project={"path": str(_WORK / "r26t-1")},
+                      note="password&#61;M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r26t-2")},
+                      note="api&#95;key=M8kP3qZ9xL")
+    _t1 = _events_for("r26t-1")
+    _t2 = _events_for("r26t-2")
+    ck("落盘：HTML 引用版赋值整条隐去",
+       [e.get("note") for e in _t1] == [W], [e.get("note") for e in _t1][:1])
+    ck("落盘：HTML 引用版键名整条隐去",
+       [e.get("note") for e in _t2] == [W], [e.get("note") for e in _t2][:1])
+
+    # ---- 变异自检 ----
+    _orig_href = pr._html_ref_text
+    pr._html_ref_text = lambda m: m.group(0)
+    try:
+        _m60 = pr._redact("password&#61;M8kP3qZ9xL")
+    finally:
+        pr._html_ref_text = _orig_href
+    ck("M60 HTML 引用不解码时 T38-0 原样（证明 T38-0 不是自伤判据）",
+       _m60 != W, repr(_m60))
+
+    _orig_jesc = pr._json_esc_text
+    pr._json_esc_text = lambda m: m.group(0)
+    try:
+        _m61 = pr._redact('pass\\x3d"M8kP3qZ9xL"')
+    finally:
+        pr._json_esc_text = _orig_jesc
+    ck("M61 `\\xHH` 不解码时 T38-8 原样", _m61 != W, repr(_m61))
+
+    # ---------------------------------------------------------------- T39 第二十六轮补遗
+    section("T39 第二十六轮补遗：不可见字符 / 键名口径统一 / 值编码 / 片段路由 / "
+            "拼行续行 / 同形折叠 / 截断次序")
+
+    _ZW, _SHY, _WJ, _BOM = "\u200b", "\u00ad", "\u2060", "\ufeff"
+
+    # ---- 阻断 1：零宽/不可见格式字符把键名与令牌拆开 ----
+    _T39_INV = (
+        ('{"db%spa%sss":"M8kP3qZ9xL"}' % (_ZW, _ZW), "字典键含零宽空格"),
+        ('{"db\\u200bpa\\u200bss":"M8kP3qZ9xL"}', "字面 \\u200b 写法"),
+        ("pa%sssword=M8kP3qZ9xL" % _ZW, "键名中间插零宽"),
+        ("api_%skey=M8kP3qZ9xL" % _ZW, "api_key 插零宽"),
+        ("sk-%sLEAK1234567890" % _ZW, "令牌插零宽"),
+        ("Bear%ser M8kP3qZ9xL" % _ZW, "Bearer 插零宽"),
+        ("AKIA%sQAZWSXEDCRFVTGBH" % _ZW, "AWS key 插零宽"),
+        ("https://portal.local/#ref%%3Bpa%sssword=M8kP3qZ9xL" % _ZW, "片段里的零宽"),
+        ("https://portal.local/?pa%sssword=M8kP3qZ9xL" % _ZW, "query 里的零宽"),
+        ('{"password%s":"M8kP3qZ9xL"}' % _BOM, "键名后带 BOM"),
+        ("pa%sssword=M8kP3qZ9xL" % _SHY, "软连字符"),
+        ("pa%sssword=M8kP3qZ9xL" % _WJ, "词连接符"),
+    )
+    for i, (_v, _why) in enumerate(_T39_INV):
+        ck("T39-I%d 不可见字符仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T39-I12 值里逐字符插零宽仍判",
+       pr._redact_tree({"nm": {"dbpass": _ZW.join("M8kP3qZ9xL")}})
+       == {"nm": {"dbpass": W}},
+       pr._redact_tree({"nm": {"dbpass": _ZW.join("M8kP3qZ9xL")}}))
+    ck("T39-I13 键名插零宽的令牌仍判",
+       pr._redact_tree({"nm": {"sk-" + _ZW + "LEAK1234567890": "ok"}})
+       == {"nm": {"[键名含凭据，已隐去]": "ok"}},
+       pr._redact_tree({"nm": {"sk-" + _ZW + "LEAK1234567890": "ok"}}))
+
+    # ---- 阻断 2：键名口径统一（包裹符 / 下标 / 多段后缀 / 编号） ----
+    _T39_KEY = (
+        ("**dbpass**: M8kP3qZ9xL", "加粗包裹符 + 裸 pass"),
+        ("**pass**: M8kP3qZ9xL", "加粗包裹符 + 纯裸 pass"),
+        ("``dbpass``: M8kP3qZ9xL", "双反引号"),
+        ("\u201cdbpass\u201d: M8kP3qZ9xL", "中文弯引号"),
+        ("\u300cdbpass\u300d: M8kP3qZ9xL", "直角引号"),
+        ('cfg["dbpass"]=M8kP3qZ9xL', "下标 + 裸 pass"),
+        ('cfg["pass"]=M8kP3qZ9xL', "下标 + 纯裸 pass"),
+        ("user[dbpass]=M8kP3qZ9xL", "user 下标"),
+        ("https://portal.local/?user[dbpass]=M8kP3qZ9xL", "query 下标"),
+        ("https://portal.local/#user[dbpass]=M8kP3qZ9xL", "片段下标"),
+        ("dbpass_staging=M8kP3qZ9xL", "单段长后缀"),
+        ("pass_production=M8kP3qZ9xL", "pass + 长后缀"),
+        ("dbpass_v1_prod=M8kP3qZ9xL", "两段后缀"),
+        ("https://portal.local/#dbpass1=M8kP3qZ9xL", "片段 + 编号后缀"),
+        ("https://portal.local/#ref%3Bdbpass1=M8kP3qZ9xL", "编码分隔 + 编号"),
+        ("https://portal.local/#ref%3Bpage=1%26dbpass1=M8kP3qZ9xL", "编码 & 后编号"),
+        ("https://portal.local/#pass_prod=M8kP3qZ9xL", "片段 + pass 后缀"),
+        ("https://portal.local/#ref%3Bpage=1%26pass_prod=M8kP3qZ9xL", "编码 & 后 pass 后缀"),
+        ("https://portal.local/#ref%3Bpage=1%26user[password]=M8kP3qZ9xL", "编码 & 后下标"),
+        ("https://portal.local/#ref%3Bpage=1%26user[token]=M8kP3qZ9xL", "编码 & 后 token 下标"),
+        ("https://portal.local/#redirect=https://auth.local/cb?user[password]=M8kP3qZ9xL",
+         "嵌套回调 + 下标"),
+        ("https://portal.local/#ref&user[password]=M8kP3qZ9xL", "字面 & + 下标"),
+        ("https://portal.local/#ref%3Bpage=1%26**password**=M8kP3qZ9xL", "编码 & 后加粗"),
+        ("https://portal.local/#next=https://auth.local/cb#dbpass1=M8kP3qZ9xL",
+         "嵌套 # + 编号"),
+        ("https://portal.local/#next=https://auth.local/cb?dbpass_prod=M8kP3qZ9xL",
+         "嵌套 query + 后缀"),
+    )
+    for i, (_v, _why) in enumerate(_T39_KEY):
+        ck("T39-K%d 键名口径覆盖（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 3：字典值的百分号编码 ----
+    for i, (_v, _why) in enumerate((
+            ({"dbpass": "%61%62%63%64%31%32%33%34"}, "纯数字十六进制"),
+            ({"dbpass": "%70%61%73%73%31%32%33%34"}, "p a s s 1 2 3 4"),
+            ({"pass": "%50%31%51%32%52%33%53%34"}, "纯裸 pass"),
+            ({"pass": ["%61%62%63%64%31%32%33%34"]}, "列表值"),
+            ({"dbpass": {"v": "%70%61%73%73%31%32%33%34"}}, "嵌套字典"))):
+        _got = pr._redact_tree(_v)
+        ck("T39-E%d 编码值仍判（%s）" % (i, _why),
+           W in json.dumps(_got, ensure_ascii=False),
+           json.dumps(_got, ensure_ascii=False)[:70])
+
+    # ---- 阻断 4：片段前缀带路由段 ----
+    for i, _v in enumerate((
+            "https://portal.local/#ref/password=M8kP3qZ9xL",
+            "https://portal.local/#/v1/password=M8kP3qZ9xL",
+            "https://portal.local/#ref/dbpass=M8kP3qZ9xL",
+            "https://portal.local/#ref%2Fpassword%3DM8kP3qZ9xL",
+            "https://portal.local/#state=ok/token=M8kP3qZ9xL",
+            "https://portal.local/#v1/auth/token=M8kP3qZ9xL",
+            "https://portal.local/#docs%3Bref/password=M8kP3qZ9xL",
+            "https://portal.local/#ref:password=M8kP3qZ9xL",
+            "https://portal.local/#ref+password=M8kP3qZ9xL",
+            "https://portal.local/#ref~password=M8kP3qZ9xL")):
+        ck("T39-F%d 片段路由前缀仍判" % i, pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 5：拼行与续行反斜杠 ----
+    for i, (_v, _why) in enumerate((
+            ("%\n70assword=M8kP3qZ9xL", "折行劈开 %70"),
+            ("passw\\u00\n6frd=M8kP3qZ9xL", "折行劈开 \\u00"),
+            ("%70assw\\\nu006frd=M8kP3qZ9xL", "续行反斜杠 + 转义"),
+            ("%\n73k-LEAK12345678", "折行劈开令牌"),
+            ("%\n42earer M8kP3qZ9xL", "折行劈开 Bearer"),
+            ("pass\\\nword=M8kP3qZ9xL", "续行反斜杠键名"),
+            ("api_\\\nkey=M8kP3qZ9xL", "续行反斜杠 api_key"),
+            ("sk-\\\nLEAK1234567890", "续行反斜杠令牌"),
+            ("Bearer \\\nM8kP3qZ9xL", "续行反斜杠 Bearer"))):
+        ck("T39-L%d 拼行/续行仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 6：全角 / 希腊同形 / JSON 正斜杠 ----
+    for i, (_v, _why) in enumerate((
+            ("\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=M8kP3qZ9xL", "全角字母"),
+            ("%EF%BD%90%EF%BD%81%EF%BD%93%EF%BD%93%EF%BD%97%EF%BD%8F"
+             "%EF%BD%92%EF%BD%84=M8kP3qZ9xL", "全角字母（编码）"),
+            ("TOKE\u039d=M8kP3qZ9xL", "希腊大写 Ν"),
+            ("AP\u0399_KEY=M8kP3qZ9xL", "希腊大写 Ι"),
+            ("mysql:\\/\\/user:p\\/w@db.internal\\/app", "JSON \\/ + 密码含 /"),
+            ("https:\\/\\/user:p\\/w@db.internal\\/app", "JSON \\/ + http"))):
+        ck("T39-C%d 同形折叠/正斜杠仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:70])
+
+    # ---- 非核心补充：Bearer 的引号与冒号写法 ----
+    for i, _v in enumerate(('Bearer "M8kP3qZ9xL"', "Bearer: M8kP3qZ9xL")):
+        ck("T39-B%d Bearer 引号/冒号写法仍判" % i, pr._redact(_v) == W,
+           repr(pr._redact(_v))[:60])
+
+    # ---- 阻断 7：`hook_done` 必须**先脱敏再截断** ----
+    pr.hook_done(_WORK / "r27t-1", "T39-1", ("x" * 292) + "sk-LEAK1234567890")
+    _t39_text = json.dumps(_events_for("r27t-1"), ensure_ascii=False)
+    ck("T39-T0 hook_done 先脱敏再截断（截断不得产生半截令牌）",
+       "sk-LEAK" not in _t39_text, _t39_text[-140:])
+
+    # ---- 落盘：三条 ----
+    pr.register_event("note", project={"path": str(_WORK / "r27t-2")},
+                      note='{"db' + _ZW + 'pa' + _ZW + 'ss":"M8kP3qZ9xL"}')
+    pr.register_event("note", project={"path": str(_WORK / "r27t-3")},
+                      note="**dbpass**: M8kP3qZ9xL")
+    pr.register_event("note", project={"path": str(_WORK / "r27t-4")},
+                      nm={"dbpass": "%61%62%63%64%31%32%33%34"})
+    for _nm, _why in (("r27t-2", "零宽字典键"), ("r27t-3", "加粗裸 pass"),
+                      ("r27t-4", "编码字典值")):
+        _evs = _events_for(_nm)
+        _blob = json.dumps(_evs, ensure_ascii=False)
+        ck("T39 落盘：%s 明文未进事件（%s）" % (_nm, _why),
+           ("M8kP3qZ9xL" not in _blob) and ("%61%62%63" not in _blob),
+           _blob[:160])
+
+    # ---- 变异自检：每条只证明对应判据不是自伤 ----
+    # M62：不可见字符集合置空（变体用的是 `_strip_invisible_tracked`，必须改正则本身）。
+    _orig_inv = pr._INVISIBLE_RE
+    pr._INVISIBLE_RE = re.compile(r"(?!)")
+    try:
+        _m62 = pr._redact("pa" + _ZW + "ssword=M8kP3qZ9xL")
+    finally:
+        pr._INVISIBLE_RE = _orig_inv
+    ck("M62 不剥不可见字符时 T39-I2 原样（证明 T39-I2 不是自伤判据）",
+       _m62 != W, repr(_m62[:40]))
+
+    # M63：值形态不做百分号解码（`unquote` 置恒等）。
+    _orig_uq = pr.unquote
+    pr.unquote = lambda s, *a, **k: s
+    try:
+        _m63 = pr._redact_tree({"nm": {"dbpass": "%61%62%63%64%31%32%33%34"}})
+    finally:
+        pr.unquote = _orig_uq
+    ck("M63 值不做 unquote 时 T39-E0 原样（证明 T39-E0 不是自伤判据）",
+       W not in json.dumps(_m63), json.dumps(_m63, ensure_ascii=False)[:70])
+
+    # M64：续行反斜杠变体失效。
+    _orig_bs = pr._FLATTEN_BS_RE
+    pr._FLATTEN_BS_RE = re.compile(r"(?!)")
+    try:
+        _m64 = pr._redact("pass\\\nword=M8kP3qZ9xL")
+    finally:
+        pr._FLATTEN_BS_RE = _orig_bs
+    ck("M64 续行反斜杠变体失效时 T39-L5 原样", _m64 != W, repr(_m64[:40]))
+
+    # M65：Bearer 退回只认空白分隔。
+    _orig_bearer = pr._BEARER_RE
+    pr._BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
+    try:
+        _m65 = [pr._redact(v) for v in ('Bearer "M8kP3qZ9xL"', "Bearer: M8kP3qZ9xL")]
+    finally:
+        pr._BEARER_RE = _orig_bearer
+    ck("M65 Bearer 旧口径时 T39-B0/B1 原样", all(x != W for x in _m65),
+       [x[:24] for x in _m65])
+
+    # M66：驼峰变体允许插进转义序列内部（撤销守卫）。
+    _orig_guard = pr._CAMEL_ESCAPE_GUARD
+    pr._CAMEL_ESCAPE_GUARD = re.compile(r"(?!)")
+    try:
+        _m66 = pr._redact("https://docs.example/guide#sections%3Btoken:overview&#35;details")
+    finally:
+        pr._CAMEL_ESCAPE_GUARD = _orig_guard
+    ck("M66 驼峰插进转义内部时文档锚点被误隐（证明该守卫不是自伤）",
+       _m66 == W, repr(_m66[:40]))
+
+    # M67：同形折叠去掉全角映射。
+    _orig_conf = pr._CONFUSABLE
+    pr._CONFUSABLE = {k: v for k, v in _orig_conf.items()
+                      if not 0xFF01 <= k <= 0xFF5E}
+    try:
+        _m67 = pr._redact("\uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44=M8kP3qZ9xL")
+    finally:
+        pr._CONFUSABLE = _orig_conf
+    ck("M67 去掉全角映射时 T39-C0 原样", _m67 != W, repr(_m67[:40]))
+
+    # M68：userinfo 正则退回排除 `/` 的旧形态。
+    _orig_uu = pr._URL_USERINFO_RE
+    pr._URL_USERINFO_RE = re.compile(
+        r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s?#:]*:[^/\s?#]*@")
+    try:
+        _m68 = pr._redact("mysql:\\/\\/user:p\\/w@db.internal\\/app")
+    finally:
+        pr._URL_USERINFO_RE = _orig_uu
+    ck("M68 userinfo 退回排除 / 时 T39-C4 原样", _m68 != W, repr(_m68[:50]))
+
+    # M69：编码分隔符判定退回「只 match 不 search」。
+    _orig_esh = pr._enc_sep_hides_credential
+
+    def _match_only(rest, literal=False):
+        if not pr._ENC_SEP_ASSIGN_RE.match(rest):
+            return pr._enc_sep_tail_hit(rest)
+        return _orig_esh(rest, literal=literal)
+
+    pr._enc_sep_hides_credential = _match_only
+    try:
+        _m69 = pr._redact("https://portal.local/#ref/password=M8kP3qZ9xL")
+    finally:
+        pr._enc_sep_hides_credential = _orig_esh
+    ck("M69 只 match 不 search 时 T39-F0 原样", _m69 != W, repr(_m69[:50]))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
