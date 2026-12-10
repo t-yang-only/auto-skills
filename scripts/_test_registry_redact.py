@@ -686,6 +686,47 @@ def main():
     ck("落盘：本轮明文一条都没进事件",
        "abc123def456789" not in json.dumps(ev11 + ev11b, ensure_ascii=False))
 
+    # ---------------------------------------------------------------- T22 第十二轮
+    section("T22 第十二轮反例：片段掩码范围、双换行拆键、嵌套弱字段多行文本、截断回退")
+
+    ck("片段只掩到记号结束，之后独立赋值仍判",
+       pr._redact("https://h/#docs key: abc123def456789") == W,
+       pr._redact("https://h/#docs key: abc123def456789"))
+    ck("双换行拆开的键名整条隐去",
+       pr._redact("k%0A%0Aey: abc123def456789") == W,
+       pr._redact("k%0A%0Aey: abc123def456789"))
+    nest22 = pr._redact_tree({"nested": [({"k%0A%0Aey: abc123def456789": "ok"},)]})
+    ck("嵌套里的拆行键名换成键占位",
+       list(nest22["nested"][0][0].keys()) == ["[键名含凭据，已隐去]"], nest22)
+    s22 = "key: documentation\n2026 release"
+    ck("嵌套弱字段的多行正常文字保留", pr._redact_tree({"auth": s22}) == {"auth": s22},
+       pr._redact_tree({"auth": s22}))
+
+    esc22 = r"deployment\u0020notes"
+    ck("截断回退到转义起点", pr._redact(esc22, 14) == "deployment",
+       repr(pr._redact(esc22, 14)))
+    bad22 = []
+    for lim in range(1, len(esc22) + 1):
+        a22 = pr._redact(esc22, lim)
+        odd_tail = a22.endswith("\\") and (len(a22) - len(a22.rstrip("\\"))) % 2 == 1
+        if (odd_tail or re.search(r"%[0-9A-Fa-f]?$", a22)
+                or re.search(r"\\u[0-9A-Fa-f]{0,3}$", a22)
+                or pr._redact(a22, lim) != a22):
+            bad22.append((lim, a22))
+    ck("逐个切点都不留半个转义且幂等", not bad22, bad22[:4])
+
+    pr.register_event("note", project={"path": str(_WORK / "r12-frag")},
+                      note="https://h/#docs key: abc123def456789")
+    pr.register_event("note", project={"path": str(_WORK / "r12-split")},
+                      nm={"nested": [({"k%0A%0Aey: abc123def456789": "ok"},)]})
+    ev12 = _events_for("r12-frag")
+    ck("落盘：片段后的独立赋值整条隐去",
+       any(e.get("note") == W for e in ev12), ev12[-1:] if ev12 else ev12)
+    ev12b = _events_for("r12-split")
+    dump12 = json.dumps(ev12b, ensure_ascii=False)
+    ck("落盘：双换行拆键的明文没进事件", "abc123def456789" not in dump12, dump12[:200])
+    ck("落盘：键名已换成占位", "含凭据" in dump12, dump12[:200])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
