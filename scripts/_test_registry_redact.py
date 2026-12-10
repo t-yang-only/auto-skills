@@ -1330,6 +1330,199 @@ def main():
     ck("M10 还原后分隔符守卫仍生效",
        pr._redact('{"url":"https://h/#docs;api_key=myplainsecretkey"}') == W)
 
+    # ---------------------------------------------------------------- T31 第二十一轮
+    section("T31 第二十一轮契约：标点值 / 值中段结构符 / 字段名多命中与前缀收紧 / "
+            "query 参数切分")
+
+    # ---- K1 codex 阻断：值全是标点（`!!!` / `...`）不得被 rstrip 裁成「无值」 ----
+    k1 = ('{"url":"https://h/#docs;password=!!!"}',
+          '{"url":"https://h/#docs;password=..."}',
+          'https://h/#docs%3Bpassword=!!!',
+          'https://h/#docs%3Bpassword=...')
+    for i, raw in enumerate(k1):
+        ck("K1-%d 标点值整条隐去" % i, pr._redact(raw) == W, repr(pr._redact(raw)))
+    for i, raw in enumerate(("password=!!!", "password=...")):
+        ck("K1 对照-%d 自由文本标点值隐去" % i,
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- K2 agy 阻断二：值中段含结构符时必须整段判，不能只看前半段 ----
+    k2 = ('https://h/#docs%3Bpassword=secret#DemoOnly42',
+          'https://h/#docs%3Bpassword=abc#123',
+          'https://h/#docs%3Bpassword=secret|DemoOnly42',
+          'https://h/#docs%3Bpassword=secret`DemoOnly42`',
+          'https://h/#docs%3Bpassword=secret<DemoOnly42>',
+          'https://h/#docs%3Bpassword=secret,DemoOnly42')
+    for i, raw in enumerate(k2):
+        ck("K2-%d 值中段结构符整条隐去" % i, pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：每一段都是普通英文单词的文档锚点仍然原样（PR#9 第十六轮 B）。
+    for i, raw in enumerate(('https://docs.example/guide#sections%3Btoken:overview%23details',
+                             '"https://docs.example/guide#sections;token:overview%23details"',
+                             '"https://docs.example/guide#sections;token:overview"')):
+        ck("K2 对照-%d 文档锚点原样（%s）" % (i, raw[:34]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- K3 agy 阻断一：两处强键命中一律判；前缀豁免只认复数 tokens ----
+    for k in ("token_count_secret", "token_limit_secret", "token_used_password",
+              "cached_token", "cached_secret", "cached_password", "cached_api_key",
+              "used_token", "input_secret", "output_secret", "max_password"):
+        ck("K3 真凭据字段名 %s 整条隐去" % k,
+           pr._redact_tree({"nm": {k: "abc123def456789"}}) == {"nm": {k: W}},
+           pr._redact_tree({"nm": {k: "abc123def456789"}}))
+    k3_keep = ({"route": {"max_tokens": 4096, "total_tokens": 1200}},
+               {"route": {"input_tokens": 10, "prompt_tokens": 20}},
+               {"nm": {"token_id": "abc"}},
+               {"nm": {"token_count": 1200}},
+               {"route": {"token_saving_mode": "true"}},
+               {"nm": {"keyboard": "us"}})
+    for i, obj in enumerate(k3_keep):
+        ck("K3-%d 统计字段原样" % i, pr._redact_tree(obj) == obj, pr._redact_tree(obj))
+
+    # ---- K4 agy 非阻断观察二：query 参数 `&` 不得并进裸 pass 的值 ----
+    ck("K4 query 参数切分：?pass=true&v2=1 原样",
+       pr._redact("https://h/?pass=true&v2=1") == "https://h/?pass=true&v2=1",
+       repr(pr._redact("https://h/?pass=true&v2=1")))
+    ck("K4 含 & 的真凭据仍整段判",
+       pr._redact("pass=aB3&xY9zQ2wR") == W, repr(pr._redact("pass=aB3&xY9zQ2wR")))
+    ck("K4 & 后是参数赋值时截断后仍判",
+       pr._redact("pass=S3cr3tP@ss&x=1") == W, repr(pr._redact("pass=S3cr3tP@ss&x=1")))
+
+    # ---- 落盘：泄漏类与保留类都要有 JSONL 断言 ----
+    pr.register_event("note", project={"path": str(_WORK / "r21-leak")},
+                      note='https://h/#docs%3Bpassword=secret#DemoOnly42')
+    pr.register_event("note", project={"path": str(_WORK / "r21-keep")},
+                      note='"https://docs.example/guide#sections;token:overview%23details"')
+    pr.register_event("note", project={"path": str(_WORK / "r21-name")},
+                      nm={"token_count_secret": "abc123def456789"})
+    ev_leak = _events_for("r21-leak")
+    ck("落盘：值中段结构符的 note 变成占位",
+       [e.get("note") for e in ev_leak] == [W], [e.get("note") for e in ev_leak][:1])
+    ck("落盘：明文没进事件",
+       "DemoOnly42" not in json.dumps(ev_leak, ensure_ascii=False))
+    ev_keep = _events_for("r21-keep")
+    ck("落盘：字面分号 + 编码子锚点原样",
+       [e.get("note") for e in ev_keep]
+       == ['"https://docs.example/guide#sections;token:overview%23details"'],
+       [e.get("note") for e in ev_keep][:1])
+    ev_name = _events_for("r21-name")
+    ck("落盘：token_count_secret 整棵子树与期望逐字相等",
+       [(e.get("nm") or {}) for e in ev_name] == [{"token_count_secret": W}],
+       [(e.get("nm") or {}) for e in ev_name])
+
+    # ---- R 已定案残余：必须仍然不判（不能被后续补丁顺手改掉） ----
+    for i, raw in enumerate(('https://h/#docs%3Btoken=abcdefghijklmnop',
+                             'mailto:LEAKPW123@10.1.2.3',
+                             'https://h/#docs%3Bdb_api_key=documentation',
+                             'my_AKIAQAZWSXEDCRFVTGBH',
+                             'aws_AKIAQAZWSXEDCRFVTGBH')):
+        ck("R%d 已定案残余仍不判（%s）" % (i, raw[:30]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- G 回归锚点：上一轮已绿的形状不许退化 ----
+    for i, raw in enumerate(('https://docs.example/guide#token:overview',
+                             'https://docs.example/guide#sections%3Btoken:overview',
+                             'shortcut key: Ctrl-Shift-P',
+                             'key: abc123def456789',
+                             'inASIAPACIFICREGION001',
+                             'mailto:alice2026@example.com',
+                             'tests_pass: 352/352',
+                             'bypass: 0')):
+        ck("G%d 保留锚点不退化（%s）" % (i, raw[:30]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+    for i, raw in enumerate(('https://h/#docs;password=LEAKSEMI1',
+                             'https://h/#docs%3Bpassword="DemoOnly42"',
+                             'https://h/#docs%3BdbPassword=DemoOnly42',
+                             '{"url":"https://h/#docs;password=DemoOnly42"}',
+                             '{"url":"https://h/#docs;api_key=myplainsecretkey"}',
+                             "pass: |-" + chr(10) + "  S3cr3tP@ss",
+                             'AKIAQAZWSXEDCRFVTGBH')):
+        ck("G%d 隐去锚点不退化（%s）" % (i, raw[:30]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- M 变异自检：守卫被换成恒假时，本节用例必须变红 ----
+    _orig_name3 = pr._is_sensitive_key_name
+    pr._is_sensitive_key_name = lambda key: False
+    try:
+        m_name3 = pr._redact_tree({"nm": {"token_count_secret": "abc123def456789"}})
+    finally:
+        pr._is_sensitive_key_name = _orig_name3
+    ck("M11 字段名守卫置恒假时 token_count_secret 原样落盘（证明 K3 不是自伤判据）",
+       m_name3 == {"nm": {"token_count_secret": "abc123def456789"}}, m_name3)
+    ck("M12 还原后多命中守卫仍生效",
+       pr._redact_tree({"nm": {"token_count_secret": "abc123def456789"}})
+       == {"nm": {"token_count_secret": W}})
+
+    _orig_enc3 = pr._enc_sep_hides_credential
+    pr._enc_sep_hides_credential = lambda rest, literal=False: False
+    try:
+        m_enc3 = pr._redact('https://h/#docs%3Bpassword=secret#DemoOnly42')
+    finally:
+        pr._enc_sep_hides_credential = _orig_enc3
+    ck("M13 分隔符守卫置恒假时值中段结构符原样落盘（证明 K2 不是自伤判据）",
+       m_enc3 == 'https://h/#docs%3Bpassword=secret#DemoOnly42', repr(m_enc3))
+    ck("M14 还原后整段判定仍生效",
+       pr._redact('https://h/#docs%3Bpassword=secret#DemoOnly42') == W)
+
+    # ---------------------------------------------------------------- T32 第二十二轮
+    section("T32 第二十二轮台账：字面分号 + 强键锚点的既有口径（误伤，非泄漏）")
+
+    # 根因（已 A/B 定性：HEAD=R19 与 R21 行为逐字一致，不是本轮回归）：
+    # 字面 `;` 是片段终止符，掩码在它处结束，剩下的 `token:overview…` 落在自由文本里，
+    # 属「结构化强键 + 值」——按契约必判。带引号时引号内的 `;` 仍属片段内容；编码分隔符
+    # `%3B` 不终止片段，故这两种形态原样保留。
+    # 修法方向（待评审裁决，本轮不改契约）：把「字面终止符之后紧跟的强键**锚点**」与
+    # 片段内容同等对待，需同时满足「值是纯字母普通词」且「键是锚点型（`token:` 而非
+    # `token=`）」——该改动会牵动 T31 K2 与既有 G/R 锚点，必须由评审方拍板。
+    _N1 = "https://docs.example/guide#sections;token:overview%23details"
+    _N2 = '"https://docs.example/guide#sections;token:overview%23details"'
+    _N3 = "https://docs.example/guide#sections%3Btoken:overview%23details"
+    ck("N1 未加引号 + 字面分号 + 强键锚点：当前隐去（既有口径误伤，台账）",
+       pr._redact(_N1) == W, repr(pr._redact(_N1)))
+    ck("N2 引号内字面分号 + 强键锚点：原样",
+       pr._redact(_N2) == _N2, repr(pr._redact(_N2)))
+    ck("N3 编码分隔符 + 强键锚点：原样",
+       pr._redact(_N3) == _N3, repr(pr._redact(_N3)))
+
+    # ---- 落盘：三条口径都要在事件 JSONL 上验 ----
+    pr.register_event("note", project={"path": str(_WORK / "r22-n1")}, note=_N1)
+    pr.register_event("note", project={"path": str(_WORK / "r22-n2")}, note=_N2)
+    pr.register_event("note", project={"path": str(_WORK / "r22-n3")}, note=_N3)
+    ev_n1 = _events_for("r22-n1")
+    ev_n2 = _events_for("r22-n2")
+    ev_n3 = _events_for("r22-n3")
+    ck("落盘：N1 变成占位",
+       [e.get("note") for e in ev_n1] == [W], [e.get("note") for e in ev_n1][:1])
+    ck("落盘：N1 明文没进事件",
+       "token:overview" not in json.dumps(ev_n1, ensure_ascii=False))
+    ck("落盘：N2 原样",
+       [e.get("note") for e in ev_n2] == [_N2], [e.get("note") for e in ev_n2][:1])
+    ck("落盘：N3 原样",
+       [e.get("note") for e in ev_n3] == [_N3], [e.get("note") for e in ev_n3][:1])
+
+    # ---- M 变异自检：守卫被换掉时，本节台账必须变红 ----
+    _orig_scan4 = pr._scan_candidates
+    pr._scan_candidates = lambda s, prot="": []
+    try:
+        m_scan4 = pr._redact(_N1)
+    finally:
+        pr._scan_candidates = _orig_scan4
+    ck("M15 自由文本强键扫描置空时 N1 原样落盘（证明 N1 不是自伤判据）",
+       m_scan4 == _N1, repr(m_scan4))
+    ck("M16 还原后 N1 仍隐去", pr._redact(_N1) == W)
+
+    _orig_mask4 = pr._mask_url_line
+    pr._mask_url_line = lambda line, prot: line
+    try:
+        m_mask4 = pr._redact(_N2)
+        m_mask4b = pr._redact(_N3)
+    finally:
+        pr._mask_url_line = _orig_mask4
+    ck("M17 片段切分失效时 N2 被隐去（证明 N2 不是自伤判据）",
+       m_mask4 == W, repr(m_mask4))
+    ck("M18 片段切分失效时 N3 被隐去（证明 N3 不是自伤判据）",
+       m_mask4b == W, repr(m_mask4b))
+    ck("M19 还原后 N2/N3 仍原样",
+       pr._redact(_N2) == _N2 and pr._redact(_N3) == _N3)
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
