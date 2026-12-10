@@ -112,6 +112,8 @@ FUNCTION_CASES = [
     ("https://host/a%20b?token=LEAKQ", "https://host/a%20b?token=***",
      "解码不触发整条"),
     ("key: abc123def456789", "key: ***", "弱键 + 真令牌"),
+    ("password\uff1aLEAKFW1", "password\uff1a***", "全角冒号（中文写法）"),
+    ("password\uff1dLEAKFW2", "password\uff1d***", "全角等号"),
     # 正常文本必须原样
     ("alice@example.com", "alice@example.com", "普通邮箱"),
     ("a+b@example.co.uk", "a+b@example.co.uk", "带 + 的邮箱（曾因 JWT 判据过松被遮）"),
