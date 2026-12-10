@@ -354,10 +354,19 @@ def _mask_url_fragments(s: str) -> str:
     """
     out = []
     for line in s.split("\n"):
-        m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*#", line)
-        if m:
-            cut = m.end() - 1
-            line = line[:cut] + " " * (len(line) - cut)
+        pos = 0
+        while pos < len(line):
+            m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*#", line[pos:])
+            if not m:
+                break
+            cut = pos + m.end() - 1                 # `#` 的位置
+            # 只掩到 URL 记号结束（空白/行尾）：`https://h/#docs key: xxx` 里
+            # 空格之后是独立文本，必须继续判定（PR#9 第十二轮反例）。
+            end = cut
+            while end < len(line) and line[end] not in " \t":
+                end += 1
+            line = line[:cut] + " " * (end - cut) + line[end:]
+            pos = end + 1
         out.append(line)
     return "\n".join(out)
 
@@ -377,7 +386,9 @@ def _key_crossed_lines(key: str, origin: str) -> bool:
     parts = [c for c in key if c.isalnum()]
     if len(parts) < 2:
         return False
-    rx = "".join(re.escape(c) + r"(?:[ \t]*\r?\n[ \t]*)?"
+    # 间隙用 `*`：`k\ney` 只有一处换行，`k\n\ney` 有两处——只要命中文本里
+    # 出现过换行即算拆键（由下面的 newline 检查保证「至少一处」）。
+    rx = "".join(re.escape(c) + r"(?:[ \t]*\r?\n[ \t]*)*"
                  for c in parts[:-1]) + re.escape(parts[-1])
     for m in re.finditer(rx, origin, re.I):
         if "\n" in m.group(0) or "\r" in m.group(0):
@@ -491,7 +502,9 @@ def _redact(text: Any, limit: int = 0) -> str:
     # 不切断转义序列：`deployment%20notes` 截成 `deployment%2` 后，那个裸 `2`
     # 会让下一轮把它当成「含数字的令牌值」→ 第二轮变成整条隐去，幂等破坏。
     while cut > 0 and (re.search(r"%[0-9A-Fa-f]?$", raw[:cut])
-                       or re.search(r"\\u[0-9A-Fa-f]{0,3}$", raw[:cut])):
+                       or re.search(r"\\u[0-9A-Fa-f]{0,3}$", raw[:cut])
+                       # 孤立反斜杠（奇数个）同样是半个转义：回退到 `\\` 起点。
+                       or re.search(r"(?<!\\)(?:\\\\)*\\$", raw[:cut])):
         cut -= 1
     out = raw[:cut]
     # 兜底：万一截断结果本身会被判成含凭据，退回占位符前缀（占位符无候选，天然稳定）。
@@ -734,10 +747,15 @@ def _value_looks_secret(value: Any) -> bool:
     s = str(value or "")
     dec, _ = _decode_all(s)
     for base in (s, dec):
-        flat = re.sub(r"\r?\n\s*", "", base)
-        for cand in (base, flat, base.translate(_CONFUSABLE),
-                     flat.translate(_CONFUSABLE)):
-            if _has_candidate(cand) or _looks_like_secret_value(cand):
+        conf = base.translate(_CONFUSABLE)
+        # 拼行变体必须带来源：否则 `key: documentation\n2026 release` 抹平后
+        # `documentation2026` 会被当成令牌（PR#9 第十二轮反例）。
+        for cand, org in ((base, None),
+                          (re.sub(r"\r?\n\s*", "", base), base),
+                          (conf, None),
+                          (re.sub(r"\r?\n\s*", "", conf), conf)):
+            if (_has_candidate(cand, origin=org)
+                    or _looks_like_secret_value(cand)):
                 return True
     return False
 
