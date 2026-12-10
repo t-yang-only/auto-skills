@@ -293,6 +293,11 @@ def _jwt_spans(text: str) -> List[Tuple[int, int]]:
 
 
 
+# URL 片段在结构化文本里的终止符：紧凑 JSON / 列表 / 括号 / 参数串的后缀字符。
+# 少一个就会把「片段之后的独立字段」一起掩进片段里，等于放弃那段文本的判定。
+_FRAG_ENDS = "\"',;)]}><|`"
+
+
 def _mask_url_fragments(s: str) -> str:
     """把 URL 片段（`scheme://…` 之后第一个 `#` 起）抹成空格。
 
@@ -303,16 +308,19 @@ def _mask_url_fragments(s: str) -> str:
     for line in s.split("\n"):
         pos = 0
         while pos < len(line):
-            m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*#", line[pos:])
+            # `\S*?#` **非贪婪**：`#token:overview%23details` 解码后有两个 `#`，
+            # 贪婪匹配会从最后一个开始掩，把片段里的 `token:` 露给强键扫描
+            # （PR#9 第十五轮反例）。
+            m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*?#", line[pos:])
             if not m:
                 break
-            cut = pos + m.end() - 1                 # `#` 的位置
-            # 只掩到 URL 记号结束（空白/行尾）：`https://h/#docs key: xxx` 里
-            # 空格之后是独立文本，必须继续判定（PR#9 第十二轮反例）。
+            cut = pos + m.end() - 1                 # 第一个 `#` 的位置
+            # 掩到「URL 记号结束」为止。空白（含 U+00A0）与结构化文本的记号
+            # 终止符都算结束：紧凑 JSON `{"url":"https://h/#docs","password":"x"}`
+            # 里没有空白，只看空白会把后面的独立字段一起掩掉（PR#9 第十五轮反例）。
             end = cut
-            # 空白判定要用 `isspace()`：U+00A0 也是空白，只认 ASCII 空格/Tab
-            # 会把片段后的独立赋值一起掩掉（PR#9 第十三轮反例）。
-            while end < len(line) and not line[end].isspace():
+            while end < len(line) and not (line[end].isspace()
+                                           or line[end] in _FRAG_ENDS):
                 end += 1
             line = line[:cut] + " " * (end - cut) + line[end:]
             pos = end + 1

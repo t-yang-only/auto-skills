@@ -817,6 +817,35 @@ def main():
        pr._redact("shortcut key: Ctrl+F12") == "shortcut key: Ctrl+F12")
 
 
+    # ---------------------------------------------------------------- T25 第十六轮
+    section("T25 第十六轮反例：紧凑 JSON 的片段边界、编码井号的锚点")
+
+    compact = '{"url":"https://h/#docs","password":"DemoOnly42"}'
+    ck("紧凑 JSON：片段后的 password 仍整条隐去",
+       pr._redact(compact) == W, pr._redact(compact))
+    spaced = '{"url":"https://h/#docs", "password":"DemoOnly42"}'
+    ck("带空白的对照输入同样隐去", pr._redact(spaced) == W, pr._redact(spaced))
+    ck("编码井号的锚点保留",
+       pr._redact("https://docs.example/guide#token:overview%23details")
+       == "https://docs.example/guide#token:overview%23details",
+       pr._redact("https://docs.example/guide#token:overview%23details"))
+    ck("片段后紧跟引号的赋值仍判",
+       pr._redact('"https://h/#docs" token=LEAKAFTERQ1') == W,
+       pr._redact('"https://h/#docs" token=LEAKAFTERQ1'))
+    ck("片段后紧跟右括号的赋值仍判",
+       pr._redact("(https://h/#docs) password=LEAKAFTERQ2") == W,
+       pr._redact("(https://h/#docs) password=LEAKAFTERQ2"))
+    ck("片段后紧跟逗号的赋值仍判",
+       pr._redact("https://h/#docs,password=LEAKAFTERQ3") == W,
+       pr._redact("https://h/#docs,password=LEAKAFTERQ3"))
+
+    pr.register_event("note", project={"path": str(_WORK / "r16-compact")},
+                      note=compact)
+    ev16 = _events_for("r16-compact")
+    ck("落盘：紧凑 JSON 用例恰好一条事件", len(ev16) == 1, len(ev16))
+    ck("落盘：note 逐字符变成占位",
+       [e.get("note") for e in ev16] == [W], [e.get("note") for e in ev16][:1])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
