@@ -156,61 +156,48 @@ _SLUG_KEEP = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
 # `80%`、`%20` 一起吃掉，登记库直接不可用（`redact_for_notify` 就误杀这几类）；
 # 而纯正则遮蔽会漏 PEM / AWS / JWT / 编码后显形 / 敏感赋值五类形态，明文照样进私有库历史。
 _REDACTED = "***"
-# 整条隐去的固定占位。措辞去掉"诊断"：登记库不是诊断上下文，但语义与
-# sync_evolution._AMBIG_PLACEHOLDER 一致——不猜、不部分遮蔽、不输出解码结果。
+# 整条隐去的固定占位（与 sync_evolution._AMBIG_PLACEHOLDER 同义）。
 _WHOLE_HIDE = "[含凭据或编码边界不确定，已整条隐去]"
 
-# --------------------------------------------------------------------------- #
-# 形态判据
-# --------------------------------------------------------------------------- #
-# 键名允许 `[\s_-]*` 分隔：`password` / `pass word` / `api_key` / `api key`
-# 都是同一个键（拆行由 `_needs_whole` 单独判，不靠这里）。
-_STRONG_KEY = (r"(?:pass[ \t_-]*(?:word|wd)?|secret|token|authorization"
-               r"|api[ \t_-]*key|access[ \t_-]*token|private[ \t_-]*token"
-               r"|client[ \t_-]*secret)")
+# 键名内部允许的分隔（不含换行）：换行拆键属于「不可判」，由拼行判定处理。
+_KEY_SEP = r"[ \t_\-]"
+_STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd)?|secret|token|authorization"
+               r"|api" + _KEY_SEP + r"*key|access" + _KEY_SEP + r"*token"
+               r"|private" + _KEY_SEP + r"*token|client" + _KEY_SEP + r"*secret)")
 _WEAK_KEY = r"(?:auth|key)"
+# 键名后的分隔符：ASCII 与全角都认（中文输入下 `password：xxx` 是最自然的写法）。
+_KV = r"\s*[\"']?\s*[:=：＝]"
 
-# 边界可完整判定的供应商令牌（局部遮蔽）。前导边界必须保留：否则
-# `TASK-2026-12-01T09:14:02` 里的 `SK-` 会被当成 sk- 凭据，把任务号遮成 `TA***`。
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
     r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,}|xoxo-[A-Za-z0-9\-]{8,}"
     r"|glpat-[A-Za-z0-9_\-]{8,}|(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16})",
     re.I,
 )
-# 点分三段以上的 base64url 串（JWT/JWE）。真伪由 `_looks_like_jwt` 解头段确认。
-_DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
-_STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + r"(\s*[\"']?\s*[:=：＝])")
-_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + r"(\s*[\"']?\s*[:=：＝])")
+_STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + _KV)
+_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 _BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
-# URL 里能完整解析的两段：authority 的 userinfo、敏感 query 参数值。
-# 只改这两段，host / path / 其余参数原样保留。
-_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/\s\"'?#]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)\b[a-z][a-z0-9+.\-]*://[^/\s\"'?#]*@")
 _QUERY_STRONG_RE = re.compile(
-    r"(?i)([?&]" + _STRONG_KEY.replace(r"[ \t_-]*", "") + r"=)([^&\s\"'#]+)")
-_QUERY_WEAK_RE = re.compile(r"(?i)([?&]" + _WEAK_KEY + r"=)([^&\s\"'#]+)")
-# 裸 `user:password@host`（没有 scheme）：凭据形态明确，但值域无法局部界定 → 整条隐去。
+    r"(?i)[?&](?:pass(?:word|wd)?|secret|token|authorization|api[_-]?key"
+    r"|access[_-]?token|private[_-]?token|client[_-]?secret)=[^&\s\"'#]+")
+_QUERY_WEAK_RE = re.compile(r"(?i)[?&]" + _WEAK_KEY + r"=([^&\s\"'#]+)")
 _BARE_USERINFO_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+:[^\s/\"'@:]+@"
     r"[A-Za-z0-9](?:[A-Za-z0-9\-.]*[A-Za-z0-9])?"
 )
-# 块值 / 反斜杠续行：值不在同一行，局部遮蔽只能遮到首行 → 整条隐去。
-_BLOCK_VALUE_RE = re.compile(
-    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=：＝]\s*[|>][+-]?\s*$")
-_CONT_VALUE_RE = re.compile(
-    r"(?im)(?<![A-Za-z0-9])" + _STRONG_KEY + r"\s*[\"']?\s*[:=：＝][^\n]*\\\s*$")
-# 跨行 userinfo：局部遮蔽只能吃掉第一段，第二段会以明文留在后面 → 整条隐去。
-_CROSSLINE_USERINFO_RE = re.compile(r"(?i)[a-z][a-z0-9+.\-]*://[^\s]*\*{3}@[^\n]*\n[^\s]*@")
+_DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
+# 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
+_CONFUSABLE = str.maketrans({
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "х": "x", "у": "y",
+    "і": "i", "ѕ": "s", "ј": "j", "ԝ": "w", "ё": "e",
+    "α": "a", "ε": "e", "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "κ": "k",
+})
 
 
 def _looks_like_secret_value(v: str) -> bool:
-    """弱键（`key` / `auth`）的值是否**像**凭据：够长、无空白、含数字或符号。
-
-    为什么需要它：`key: documentation`、`key: language` 是正常英文笔记，
-    按「有值就遮」会把它们吃掉；而真正的 key 一定带数字或 `-_/+=` 这类符号。
-    """
-    # 先剥掉百分号转义：`deployment%20notes` 里的 `20` 是编码不是令牌数字。
+    """弱键（`key`/`auth`）的值是否**像**凭据：够长、无空白、含数字或符号。"""
     v = re.sub(r"%[0-9A-Fa-f]{2}", "", str(v or "").strip("\"'"))
     if len(v) < 8 or re.search(r"\s", v):
         return False
@@ -218,13 +205,13 @@ def _looks_like_secret_value(v: str) -> bool:
 
 
 def _decode_round(s: str) -> str:
-    """一轮解码：百分号转义 + JSON `\\uXXXX` 转义。只用于**判定**，绝不输出结果。"""
+    r"""一轮解码：百分号转义 + JSON `\uXXXX`。只用于判定，绝不输出。"""
     out = unquote(s, errors="replace")
     return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
 
 
 def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
-    """反复解码直到收敛，返回 (结果, 是否收敛)。未收敛说明边界不确定。"""
+    """反复解码到收敛，返回 (结果, 是否收敛)。未收敛说明边界不确定。"""
     cur = s
     for _ in range(rounds):
         nxt = _decode_round(cur)
@@ -235,13 +222,7 @@ def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
 
 
 def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
-    """从 `pos` 起找敏感赋值的值域，返回 (start, end, 是否可完整界定)。
-
-    可界定：同一行内、以空白/行尾/**结构化分隔符**结束；或成对引号闭合在同一行。
-    不可界定：引号未闭合；或值是空的但下一行还有内容。
-    `, ; &` 处必须断开：`password=one,stage=prod` 里 `stage=prod` 是**另一个字段**，
-    整段吞掉会把结构化数据毁掉（codex 第 1 条阻断项）。
-    """
+    """从 `pos` 起找敏感赋值的值域（只用于弱键「像不像令牌」的判定）。"""
     n = len(s)
     i = pos
     while i < n and s[i] in " \t":
@@ -270,149 +251,50 @@ def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
     return i, j, True
 
 
-def _looks_like_jwt(text: str) -> bool:
-    """点分串里有没有「首段能解出完整 JSON 对象」的（JWT/JWE）。
+def _jwt_spans(text: str) -> List[Tuple[int, int]]:
+    """已验证的 JWT/JWE 候选区间（首段必须解出完整 JSON 对象）。
 
-    判据必须严于「解出 `{` 开头」：base64 里以 `ex` 开头的串（`example`）首字节
-    恰好是 `{`，只判首字符会把 `a+b@example.co.uk` 当成 JWT 遮掉（实测踩过）。
+    返回**精确区间**而不是「全文里有没有 JWT」：后者会让同字段里的普通点分串
+    （邮箱域名）一起被当成 JWT 遮掉。
     """
     import base64
     import json as _json
 
+    spans: List[Tuple[int, int]] = []
     for m in _DOTTED_RUN.finditer(text):
-        parts = m.group(0).strip(".").split(".")
+        raw_run = m.group(0)
+        core = raw_run.strip(".")
+        parts = core.split(".")
         if len(parts) < 3 or len(parts[0]) < 8:
             continue
         try:
             pad = parts[0] + "=" * (-len(parts[0]) % 4)
-            raw = base64.urlsafe_b64decode(pad.encode())
-        except Exception:
-            continue
-        try:
-            head = _json.loads(raw.decode("utf-8", "replace"))
+            head = _json.loads(base64.urlsafe_b64decode(pad.encode()).decode("utf-8", "replace"))
         except Exception:
             continue
         if isinstance(head, dict) and head:
-            return True
-    return False
+            lead = len(raw_run) - len(raw_run.lstrip("."))
+            start = m.start() + lead
+            spans.append((start, start + len(core)))
+    return spans
 
 
-def _shape_kinds(s: str) -> set:
-    """一句话里出现了哪些**凭据形态**（只看形态，不看 @ / % / 换行这类结构信号）。"""
-    kinds = set()
-    if _TOKEN_RE.search(s):
-        kinds.add("token")
-    if _PEM_HDR_RE.search(s):
-        kinds.add("pem")
-    if _BEARER_RE.search(s):
-        kinds.add("bearer")
-    if _STRONG_KEY_RE.search(s):
-        kinds.add("assign")
-    if _WEAK_KEY_RE.search(s):
-        kinds.add("weak")
-    if _BARE_USERINFO_RE.search(s):
-        kinds.add("userinfo")
-    if _URL_USERINFO_RE.search(s):
-        kinds.add("urluserinfo")
-    if _QUERY_STRONG_RE.search(s):
-        kinds.add("query")
-    if _looks_like_jwt(s):
-        kinds.add("jwt")
-    if _BLOCK_VALUE_RE.search(s) or _CONT_VALUE_RE.search(s):
-        kinds.add("block")
-    return kinds
-
-
-def _mask_spans(s: str) -> Tuple[str, bool]:
-    """收集所有**值域**，合并重叠后一次替换。返回 (结果, 是否遇到不可界定的值域)。
-
-    为什么必须「合并后一次替换」：逐条 sub 会让相邻规则互相吞并
-    （`password=token=DEMO` 会产出重叠替换），也会出现「已遮片段再被判一次」，
-    于是 `password=***DEMO` 这类值被当成已处理而漏掉后半截。
-    """
-    spans: List[Tuple[int, int]] = []
-    ambiguous = False
-
-    def _add(a: int, b: int) -> None:
-        if b > a:
-            spans.append((a, b))
-
-    for m in _TOKEN_RE.finditer(s):
-        _add(m.start(), m.end())
-    if _looks_like_jwt(s):
-        for m in _DOTTED_RUN.finditer(s):
-            parts = m.group(0).strip(".").split(".")
-            if len(parts) >= 3 and len(parts[0]) >= 4:
-                _add(m.start(), m.start() + len(m.group(0).strip(".")))
-    for m in _URL_USERINFO_RE.finditer(s):
-        _add(m.start(2), m.end(2))
-    for m in _BEARER_RE.finditer(s):
-        _add(m.start(3), m.end(3))
-    for m in _QUERY_STRONG_RE.finditer(s):
-        _add(m.start(2), m.end(2))
+def _has_candidate(s: str) -> bool:
+    """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。"""
+    if not s:
+        return False
+    if (_TOKEN_RE.search(s) or _PEM_HDR_RE.search(s) or _BEARER_RE.search(s)
+            or _URL_USERINFO_RE.search(s) or _BARE_USERINFO_RE.search(s)
+            or _QUERY_STRONG_RE.search(s) or _STRONG_KEY_RE.search(s)):
+        return True
     for m in _QUERY_WEAK_RE.finditer(s):
-        if _looks_like_secret_value(m.group(2)):
-            _add(m.start(2), m.end(2))
-
-    for rx, weak in ((_STRONG_KEY_RE, False), (_WEAK_KEY_RE, True)):
-        for m in rx.finditer(s):
-            vs, ve, ok = _bounded_value(s, m.end())
-            if ve <= vs:
-                if not ok:
-                    ambiguous = True
-                continue
-            if weak and not _looks_like_secret_value(s[vs:ve]):
-                continue
-            _add(vs, ve)
-
-    spans.sort()
-    merged: List[Tuple[int, int]] = []
-    for a, b in spans:
-        if merged and a < merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-
-    out: List[str] = []
-    last = 0
-    for a, b in merged:
-        out.append(s[last:a])
-        out.append(_REDACTED)
-        last = b
-    out.append(s[last:])
-    return "".join(out), ambiguous
-
-
-def _needs_whole_hide(s: str) -> bool:
-    """是否必须**整条隐去**。这一步必须在任何局部替换之前跑。
-
-    判据按「局部遮蔽做不到」来选：
-      · 值不在同一行（块值 / 反斜杠续行）→ 只能遮到首行；
-      · 键名被换行拆开（`passw\\nord=`）→ 局部规则认不出这是敏感键；
-      · 跨行 userinfo（`://u:pw@A\\nB@host`）→ 只能吃掉第一段；
-      · 解码后才显形、且解出的形态原文里没有（`%74oken%3D...`）→ 原文已无从下手；
-      · 六轮后仍在变 → 边界不确定，不猜。
-    """
-    if (_PEM_HDR_RE.search(s) or _BLOCK_VALUE_RE.search(s)
-            or _CONT_VALUE_RE.search(s)):
-        return True
-    # 键名被换行拆开：把换行抹平后才认得出来，而原文认不出。
-    flat = re.sub(r"\r?\n\s*", "", s)
-    if _STRONG_KEY_RE.search(flat) and not _STRONG_KEY_RE.search(s):
-        return True
-    # userinfo 类：先用局部规则遮一遍再看剩下的。
-    # · 跨行：只是吃掉第一段，第二段会以明文留在后面；
-    # · 裸 `user:pw@host`：没有 scheme，值域无法局部界定（带 scheme 的已变成 `***@`）。
-    masked, _ = _mask_spans(s)
-    if _CROSSLINE_USERINFO_RE.search(masked) or _BARE_USERINFO_RE.search(masked):
-        return True
-    # 解码后才显形：只认「新出现的形态」，已经能在原文遮的不算。
-    dec, converged = _decode_all(s)
-    if not converged:
-        return True
-    if dec != s and (_shape_kinds(dec) - _shape_kinds(s)):
-        return True
-    return False
+        if _looks_like_secret_value(m.group(1)):
+            return True
+    for m in _WEAK_KEY_RE.finditer(s):
+        vs, ve, _ = _bounded_value(s, m.end())
+        if ve > vs and _looks_like_secret_value(s[vs:ve]):
+            return True
+    return bool(_jwt_spans(s))
 
 
 def _trim_placeholder(limit: int) -> str:
@@ -420,53 +302,55 @@ def _trim_placeholder(limit: int) -> str:
 
 
 def _redact(text: Any, limit: int = 0) -> str:
-    """遮蔽自由文本里的凭据并按需截断（`limit=0` 表示不截断）。
+    """字段级 fail-closed：发现任何凭据候选就整条隐去，否则原样返回。
 
-    契约（codex 第 29 轮裁决 C + PR#9 第 1/2 条阻断项）：
-      1. **先判整条**：局部遮蔽做不到的形态一律整条隐去，绝不做「遮一半」；
-      2. **再局部遮蔽**：值域合并后一次替换，结构化字段分隔符原样保留；
-      3. **完整识别先于截断**，且截断后仍然幂等
-         （`_redact(_redact(x, n), n) == _redact(x, n)`）——截断若切在引号或占位符中间，
-         第二轮会被判成「引号未闭合」而整条隐去，两条路径必须收敛到同一结果。
+    为什么不做「只遮命中的那一段」：PR#9 两轮评审证明局部遮蔽不可收敛——多候选、
+    块头带参数、跨行 authority、JWT 与邮箱同字段、重叠值域、编码/同形字母，每一类
+    都能让「已遮蔽第一处」掩盖掉第二处。判据改成「有没有候选」，结构上不存在
+    「第二个候选漏掉」；代价是含凭据的笔记整条不可读。
+
+    判定要看四个变体（都不输出）：
+      原文 / 去掉换行后的拼行 / 百分号与 JSON 转义解码 / 同形字母折叠。
+    解码未收敛（六轮后仍在变）同样整条隐去。
+
+    幂等：占位符里没有任何候选，二次处理必然原样返回。
     """
     raw = str(text or "")
     if not raw:
         return ""
-    if _needs_whole_hide(raw):
+    if _has_candidate(raw):
         return _trim_placeholder(limit)
-    masked, ambiguous = _mask_spans(raw)
-    if ambiguous:
+    variants = [re.sub(r"\r?\n\s*", "", raw), raw.translate(_CONFUSABLE)]
+    dec, converged = _decode_all(raw)
+    if not converged:
         return _trim_placeholder(limit)
-    if not limit or limit <= 0 or len(masked) <= limit:
-        return masked
-    out = masked[:limit]
-    # 截断可能破坏可重复性：第二轮会把半截引号/半截占位符判成「不可界定」
-    # （`password="123456789"` 在 limit=11 时首轮截成 `password="*`，次轮整条隐去）。
-    # 所以三个条件都要查：整条判定、值域是否不可界定、再遮一遍是否还会变。
-    m2, amb2 = _mask_spans(out)
-    if _needs_whole_hide(out) or amb2 or m2 != out:
+    variants.append(dec)
+    variants.append(dec.translate(_CONFUSABLE))
+    if any(_has_candidate(v) for v in variants):
         return _trim_placeholder(limit)
-    return out
+    return raw[:limit] if limit and limit > 0 else raw
 
 
-# 事件/快照里会被渲染或转发的自由文本键及其长度上限。写与读共用同一份，
-# 免得出现「写 400 / 读 4000」这类两套口径。
+def _safe_commit_id(commit: Any) -> str:
+    """提交标识只认 hex（7~64 位）；不合形状的值不进回执、也不写水位。"""
+    s = str(commit or "").strip()
+    if not s:
+        return ""
+    return s if re.fullmatch(r"[0-9a-fA-F]{7,64}", s) else _REDACTED
+
+
+# 事件/快照里会被渲染或转发的自由文本键及其长度上限。写与读共用同一份。
 _REDACT_LIMITS = {"task": 400, "note": 4000, "result": 400, "purpose": 400,
                   "task_name": 400, "changes": 400, "name": 120,
                   "alias": 120, "key_points": 2000}
 
 
 def _sanitize_project_fields(d: Dict[str, Any]) -> Dict[str, Any]:
-    """清洗盘上读到的 project.json 自由文本与路径字段。
+    """清洗 project.json 的自由文本与**派生字段**（身份、slug、路径、远端）。
 
-    为什么**读**这一侧也要做：写入侧只保证「补丁之后」干净，历史 project.json 里
-    可能仍有明文。`rebuild` 是文档承诺的修复入口——如果它只是把旧值原样搬一遍，
-    明文就永久留在私有库、索引与派生档案里（实测 rebuild / 合并 / profile / summary
-    都会把旧明文带下去）。
-
-    **不碰 identity 与 repo.normalized**：它们参与 pid 派生，遮成同一个占位符会让
-    两个不同仓库塌成同一个项目（codex PR#9 第 4 条阻断项）。`normalize_remote`
-    本来就已经剥掉 userinfo，没有可遮的凭据。
+    为什么连 identity/slug 也要洗：它们是「由原始身份/名称派生」的持久化文本，
+    无远端项目的 identity 就是 `path:<绝对路径>`，目录名里的令牌会原样落盘
+    （PR#9 第二轮 O 的反例）。pid 仍由**内存里的原始身份**算，不受影响。
     """
     if not isinstance(d, dict):
         return {}
@@ -474,15 +358,18 @@ def _sanitize_project_fields(d: Dict[str, Any]) -> Dict[str, Any]:
         vals = d.get(key)
         if isinstance(vals, list):
             d[key] = [_redact(str(x), lim) for x in vals if str(x).strip()]
-    if d.get("purpose"):
-        d["purpose"] = _redact(str(d["purpose"]), 400)
+    for key, lim in (("purpose", 400), ("slug", 120), ("identity", 400)):
+        if d.get(key):
+            d[key] = _redact(str(d[key]), lim)
     for key in ("paths", "tops"):
         vals = d.get(key)
         if isinstance(vals, list):
             d[key] = [_redact(str(x), 400) for x in vals if str(x).strip()]
     repo = d.get("repo")
-    if isinstance(repo, dict) and repo.get("remote"):
-        repo["remote"] = _redact(str(repo["remote"]), 400)
+    if isinstance(repo, dict):
+        for key in ("remote", "normalized"):
+            if repo.get(key):
+                repo[key] = _redact(str(repo[key]), 400)
     return d
 
 
@@ -635,7 +522,19 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
     同时写进 `nm.task_name`，`route`/`verify`/`key_points` 也都是自由文本入口。"""
     limits = limits or {}
     if isinstance(obj, dict):
-        return {k: _redact_tree(v, limits, k) for k, v in obj.items()}
+        # **键也要洗**：`nm={"data":{"sk-...":"sk-..."}}` 只遮值会让密钥以键的身份进事件。
+        # 替换后可能撞键（两把不同的 key 都变成 `***`），加 `#2` 后缀保证确定性。
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            nk = _redact(str(k), 200) if isinstance(k, str) else k
+            if nk == _WHOLE_HIDE:
+                nk = "[键名含凭据，已隐去]"
+            base, i = nk, 2
+            while nk in out:
+                nk = "%s#%d" % (base, i)
+                i += 1
+            out[nk] = _redact_tree(v, limits, str(nk))
+        return out
     if isinstance(obj, list):
         return [_redact_tree(v, limits, _key) for v in obj]
     if isinstance(obj, str):
@@ -942,6 +841,9 @@ def normalize_remote(url: str) -> str:
     u = str(url or "").strip()
     if not u:
         return ""
+    # query / fragment 不属于仓库身份，而且 `?token=...` 会把凭据带进身份键
+    # （PR#9 第二轮：`host/o/r.git?token=demo` 直接落进 project.json.repo.normalized）。
+    u = u.split("#", 1)[0].split("?", 1)[0]
     u = u.replace("\\", "/")
     m = re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://([^/]+)/(.+)$", u)  # scheme://host/path
     if m:
@@ -1165,8 +1067,8 @@ def _project_json_for(pid: str, identity: str, slug: str, info: Dict[str, Any],
     return {
         "v": SCHEMA_VERSION,
         "pid": pid,
-        "identity": identity,
-        "slug": slug,
+        "identity": _redact(identity, 400),
+        "slug": _redact(slug, 120),
         "names": [name] if name else [],
         "aliases": aliases,
         "purpose": purpose,
@@ -1211,6 +1113,12 @@ def _merge_fill_project_json(path: Path, info: Dict[str, Any], name: str,
         return False
 
     changed = {"hit": False}
+    # 读入的历史快照可能仍是旧版明文：先按同一规则清洗，清洗本身有变化就算「有改动」，
+    # 否则这次合并会静默把旧明文原样写回去（PR#9 第二轮第 5 条）。
+    _pre = json.dumps(data, ensure_ascii=False, sort_keys=True)
+    data = _sanitize_project_fields(data)
+    if json.dumps(data, ensure_ascii=False, sort_keys=True) != _pre:
+        changed["hit"] = True
 
     def _union(key: str, values: Iterable[str]) -> None:
         cur = data.get(key)
@@ -1919,13 +1827,49 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
 # 维护：重建 / 推送回填 / 体检
 # --------------------------------------------------------------------------- #
 
-def rebuild() -> Dict[str, Any]:
+def _scrub_event_files() -> int:
+    """把历史事件行按同一规则重写，返回被改动的行数。
+
+    事件流是事实源，所以这是**显式迁移**而不是默认行为：逐行解析→清洗→重新序列化，
+    坏行原样保留（解析不了的东西不猜），行数与顺序不变。
+    """
+    changed = 0
+    try:
+        root = registry_dir()
+        for p in sorted(root.rglob("events-*.jsonl")):
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            out: List[str] = []
+            for ln in lines:
+                try:
+                    rec = json.loads(ln)
+                except Exception:
+                    out.append(ln)
+                    continue
+                new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
+                if new != ln:
+                    changed += 1
+                out.append(new)
+            if out:
+                _atomic_write(p, "\n".join(out) + "\n")
+    except Exception:
+        pass
+    return changed
+
+
+def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
     """从事件流重算全部派生物：project.json / profile.md / 索引 / 总览。
 
     这是「冲突善后」与「事实回填」的唯一入口：任何被 git 合并搞乱的视图，
     跑一次 rebuild 就与事实流对齐。
+
+    `scrub_events=True` 额外把**历史事件行**按同一脱敏规则就地重写（保持行数与顺序、
+    坏行原样保留）。默认关闭：事件流是事实源，重写它必须由调用方显式选择。
     """
     root = registry_dir()
+    scrubbed = _scrub_event_files() if scrub_events else 0
     dirs = _all_project_dirs()
     hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
     projects: List[Dict[str, Any]] = []
@@ -1987,6 +1931,7 @@ def rebuild() -> Dict[str, Any]:
             _prev_body = {}
         _now_body = {k: v for k, v in pj.items() if k != "rebuilt_at"}
         pj["rebuilt_at"] = _prev_built if (_prev_body and _prev_body == _now_body) else now_iso()
+        pj = _sanitize_project_fields(pj)
         _atomic_write(pdir / "project.json", json.dumps(pj, ensure_ascii=False, indent=2) + "\n")
         _atomic_write(pdir / "profile.md", render_profile(pid, pdir, full=True))
         projects.append(pj)
@@ -2039,7 +1984,8 @@ def rebuild() -> Dict[str, Any]:
                       "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in al))
 
     _atomic_write(idx / "summary.md", render_summary(projects))
-    return {"projects": len(projects), "hosts": sorted(hosts_seen.keys())}
+    return {"projects": len(projects), "hosts": sorted(hosts_seen.keys()),
+            "scrubbed_events": scrubbed}
 
 
 def render_summary(projects: List[Dict[str, Any]]) -> str:
@@ -2055,14 +2001,16 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
     lines.append("| --- | --- | --- | --- | --- |")
     rows = sorted(projects, key=lambda p: _ts_key(p.get("last_at")), reverse=True)
     for pj in rows[:300]:
-        name = (pj.get("names") or [pj.get("pid", "")])[0]
+        # 渲染入口也复用同一清洗：本函数是公开 API，不能假定调用方已经洗过。
+        name = _redact(str((pj.get("names") or [pj.get("pid", "")])[0]), 120)
         purpose = _shorten((pj.get("purpose") or "").replace("|", "\\|"), 60)
         stages = pj.get("stages") or {}
         last_stage = ""
         if stages:
             last_stage = sorted(stages.items(), key=lambda kv: -kv[1])[0][0]
         lines.append("| %s | `%s` | %s | `%s` | %s |" % (
-            name, (pj.get("paths") or [""])[0], purpose, last_stage, pj.get("last_at", "")))
+            name, _redact(str((pj.get("paths") or [""])[0]), 400), purpose, last_stage,
+            pj.get("last_at", "")))
     if len(rows) > 300:
         lines.append("")
         lines.append("（仅列最近 300 个，共 %d 个）" % len(rows))
@@ -2089,7 +2037,8 @@ def flush_push(repo: str = "", branch: str = "", commit: str = "",
     # 就已存在」的事件盖已推送回执：否则 git add 之后并发写进来的事件会被错误地标成
     # 「已推送」——那比漏记更坏，它让云端事实看起来比实际更完整。
     t0 = until or now_iso()
-    repo = _scrub_url(repo)      # 私有库 URL 自己也可能带 userinfo，不能写进回执
+    repo = _redact(_scrub_url(repo), 400)   # URL 自己也可能带 userinfo/query 凭据
+    commit = _safe_commit_id(commit)        # 只认 hex，杜绝把任意文本写进回执
     touched: List[str] = []
     failed = False
     for pdir in _all_project_dirs():
@@ -2432,7 +2381,7 @@ def selftest() -> int:
 
         print("[4] 重建不丢事实")
         before = _merge_facts(pdir)
-        st = rebuild()
+        st = rebuild()   # 自检不走 CLI，args 不在作用域；事件清洗是显式迁移，默认关
         ck("rebuild 报 1 个项目", st.get("projects") == 1, st)
         after = _merge_facts(pdir)
         ck("名字与别名集合不变",
@@ -2513,7 +2462,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
 
-    sub.add_parser("rebuild", help="从事件流重建全部派生物")
+    p_rb = sub.add_parser("rebuild", help="从事件流重建全部派生物")
+    p_rb.add_argument("--scrub-events", action="store_true",
+                      help="同时把历史事件行按脱敏规则就地重写（显式迁移）")
     sub.add_parser("doctor", help="体检")
     sub.add_parser("selftest", help="端到端自检（临时目录，不碰真实登记库）")
 
@@ -2576,7 +2527,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.cmd == "rebuild":
-        st = rebuild()
+        st = rebuild(scrub_events=getattr(args, "scrub_events", False))
         print(json.dumps(st, ensure_ascii=False))
         return 0
 

@@ -670,11 +670,12 @@ def main():
            pr._redact("TASK-2026-12-01T09:14:02"))
         # 假令牌同样在运行时拼出来（理由见 T15）。
         fake_sk = "sk-" + "abcdefgh12345678"
+        # 契约（PR#9 第二轮后）：字段级 fail-closed——含凭据的字段整条隐去。
         ck("真实 sk- 凭据仍被遮蔽",
-           pr._redact("key=" + fake_sk) == "key=***",
+           pr._redact("key=" + fake_sk) == pr._WHOLE_HIDE,
            pr._redact("key=" + fake_sk))
         ck("行首的 sk- 凭据也被遮蔽",
-           pr._redact(fake_sk) == "***",
+           pr._redact(fake_sk) == pr._WHOLE_HIDE,
            pr._redact(fake_sk))
 
     finally:

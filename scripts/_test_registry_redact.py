@@ -78,45 +78,47 @@ ASSIGN_Q = 'api_key="LEAKAPIKEY789"'
 REMOTE = "https://oauth2:LEAKGITTOKEN@github.com/o/r.git"
 
 FUNCTION_CASES = [
-    # (输入, 期望, 说明)
-    (SK, "***", "sk 令牌"),
-    (GL, "***", "glpat 令牌"),
-    (AWS, "***", "AWS Access Key ID"),
-    ("xoxo-1234567890-abcdef", "***", "Slack xoxo"),
-    (BEARER, "Bearer ***", "单行 Bearer"),
-    (URLUI, "mysql://***@db.internal:3306/app", "URL userinfo 局部"),
-    (QUERY, "https://api.example.com/v1?page=2&token=***", "敏感 query 参数值"),
-    (ASSIGN, "password: ***", "敏感赋值单行值"),
-    (ASSIGN_Q, 'api_key="***"', "带引号敏感赋值"),
-    (PEM, W, "PEM 头 → 整条"),
-    ("password:\n  LEAKPWD001", W, "跨行赋值 → 整条"),
-    ("pass\nword = LEAKPWD002", W, "键名被换行拆开 → 整条"),
-    (ENC, W, "解码后才显形 → 整条"),
-    (BARE, W, "裸 user:pw@host → 整条"),
-    ('password: "unclosed', W, "引号未闭合 → 整条"),
-    # codex PR#9 第 1 条：局部遮蔽做不到的形态必须整条隐去
-    ("password: |\n  LEAKBLOCK", W, "YAML 块值 → 整条"),
-    ("password: abc\\", W, "反斜杠续行 → 整条"),
-    ("passw\nord=LEAKSPLIT", W, "任意位置拆开的键名 → 整条"),
-    ("%42earer LEAKBEARER1234567890", W, "编码后的 Bearer 关键词 → 整条"),
-    ("https://u:pw@PART1\nPART2@host/a", W, "跨行 userinfo → 整条"),
-    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "***", "独立 JWT"),
-    # codex PR#9 第 2 条：局部替换必须按完整值域、一次替换
-    ("password=***LEAKTAIL", "password=***", "已有星号也要整段替换"),
-    ("password=token=LEAKA abc token=LEAKB", "password=*** abc token=***",
-     "重叠值域只替换一次"),
-    ("password=one,stage=prod", "password=***,stage=prod", "结构化分隔符保留"),
-    ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
-    ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
-    ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
-    ("https://host/a%20b?token=LEAKQ", "https://host/a%20b?token=***",
-     "解码不触发整条"),
-    ("key: abc123def456789", "key: ***", "弱键 + 真令牌"),
-    ("password\uff1aLEAKFW1", "password\uff1a***", "全角冒号（中文写法）"),
-    ("password\uff1dLEAKFW2", "password\uff1d***", "全角等号"),
-    # 正常文本必须原样
+    # 字段级 fail-closed：只要字段里有**任何**凭据候选，整条隐去。
+    # 局部遮蔽已被两轮评审证明不可收敛（多候选 / 块头 / 跨行 / 同形 / 编码）。
+    (SK, W, "sk 令牌"),
+    (GL, W, "glpat 令牌"),
+    (AWS, W, "AWS Access Key ID"),
+    ("xoxo-1234567890-abcdef", W, "Slack xoxo"),
+    (BEARER, W, "单行 Bearer"),
+    ("Bearer ABCDEFGH %42earer LEAKBEARER2", W, "两个 Bearer 候选（含编码）"),
+    (URLUI, W, "URL userinfo"),
+    (QUERY, W, "敏感 query 参数值"),
+    ("https://host/?token=LEAKQ#fragment", W, "query + fragment"),
+    (ASSIGN, W, "敏感赋值单行值"),
+    (ASSIGN_Q, W, "带引号敏感赋值"),
+    ("password=***LEAKTAIL", W, "值以星号开头"),
+    ("password=token=LEAKA abc token=LEAKB", W, "多个重叠候选"),
+    ("password=one,stage=prod", W, "结构化分隔符"),
+    ("password=one\npassw\nord=LEAKS", W, "第二处是拆行键"),
+    ("key: abc123def456789", W, "弱键 + 真令牌"),
+    ("password\uff1aLEAKFW1", W, "全角冒号"),
+    ("password\uff1dLEAKFW2", W, "全角等号"),
+    ("p\u0430ssword=LEAKHOMO", W, "西里尔同形字母"),
+    ("password: |2- # comment\n  LEAKBLOCK", W, "YAML 块头带参数与注释"),
+    ("password: >- # comment\n  LEAKBLOCK2", W, "YAML 折叠块头"),
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIE", W, "PEM"),
+    ("password:\n  hunter2", W, "值在下一行"),
+    ('password: "unclosed', W, "引号未闭合"),
+    ('password: "line1\nline2"', W, "多行引号"),
+    ("password: abc\\", W, "反斜杠续行"),
+    ("passw\nord=LEAKSPLIT", W, "任意位置拆开的键名"),
+    ("%42earer LEAKBEARER1234567890", W, "编码后的 Bearer"),
+    ("https://u:pw@PART1\nPART2@host/a", W, "跨行 userinfo"),
+    ("https://u:pw@PART1\n  PART2@host/a", W, "带缩进的跨行 userinfo"),
+    ("https://u:PA\nRT@host/a", W, "换行落在 userinfo 值内部"),
+    (BARE, W, "裸 user:pw@host"),
+    (ENC, W, "解码后才显形"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", W, "独立 JWT"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln a+b@example.co.uk", W,
+     "JWT 与邮箱同字段"),
+    # 正常文本必须逐字符不变
     ("alice@example.com", "alice@example.com", "普通邮箱"),
-    ("a+b@example.co.uk", "a+b@example.co.uk", "带 + 的邮箱（曾因 JWT 判据过松被遮）"),
+    ("a+b@example.co.uk", "a+b@example.co.uk", "带 + 的邮箱"),
     ("@alice", "@alice", "裸 @"),
     ("git@example.com:team/repo", "git@example.com:team/repo", "SCP 远端"),
     ("example.com", "example.com", "主机名"),
@@ -125,8 +127,10 @@ FUNCTION_CASES = [
     ("%FF", "%FF", "非法编码"),
     ("%0A", "%0A", "无凭据信号的编码换行"),
     ("TASK-2026-12-01T09:14:02", "TASK-2026-12-01T09:14:02", "任务号"),
-    ("key: 路由与缓存", "key: 路由与缓存", "弱键 + 中文正常笔记"),
-    ("auth: 无需鉴权", "auth: 无需鉴权", "弱键 + 中文正常笔记 2"),
+    ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
+    ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
+    ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
+    ("https://host/a%20b?page=2", "https://host/a%20b?page=2", "普通 query 保留"),
 ]
 
 
@@ -164,8 +168,9 @@ def main():
     long_tok = "ghp_" + "A" * 40
     got = pr._redact("前" * 40 + long_tok, 20)
     ck("截断结果不含凭据片段", long_tok[:10] not in got and "ghp_" not in got, got)
+    ck("整条隐去时按 limit 截断占位符", got == W[:20], got)
     got = pr._redact(SK, 3)
-    ck("limit 短于占位符时不回吐原文", got == "***"[:3] or got == "***", got)
+    ck("limit 短于占位符时不回吐原文", got == W[:3], got)
 
     # ---------------------------------------------------------------- T4 写入级：project= 绕行
     section("T4 写入级：project= 提供的字段不得绕过脱敏")
@@ -184,13 +189,20 @@ def main():
                            nm={"task_name": "任务 " + BARE},
                            aliases=["别名 " + GL], key_points=["参数要点 " + AWS])
     ck("register_event 返回成功", ok is True)
+    # 干净字段（无任何凭据候选）必须原样保留——这是 fail-closed 的对照组，
+    # 否则「全都隐去」也能让上面那条「LEAK 零命中」通过。
+    pr.register_event("note",
+                      project={"path": str(work), "top": str(work),
+                               "remote_normalized": "github.com/plain/repo"},
+                      name="干净项目名", result="纯文本结果")
 
     text = tree_text(_TMP)
     ck("写入结果不含任何合成凭据（LEAK 零命中）", "LEAK" not in text,
        "命中位置见下：%s" % [str(p) for p in _TMP.rglob("*")
                         if p.is_file() and "LEAK" in p.read_text(encoding="utf-8", errors="replace")])
-    ck("普通文本仍然保留（正常描述ABC）", "正常描述ABC" in text)
-    ck("普通名称仍然保留（正常项目名）", "正常项目名" in text)
+    ck("无凭据字段的正文原样保留", "纯文本结果" in text)
+    ck("无凭据字段的名称原样保留", "干净项目名" in text)
+    ck("含凭据的字段整条隐去（连同一字段里的正常词）", "正常描述ABC" not in text)
 
     pj = list(_TMP.rglob("project.json"))
     ck("project.json 已生成", len(pj) >= 1)
@@ -232,7 +244,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         ck("rebuild 未抛异常", False, "%s: %s" % (type(e).__name__, e))
     ck("rebuild 后仍无凭据", "LEAK" not in tree_text(_TMP))
-    ck("rebuild 后普通文本仍在", "正常描述ABC" in tree_text(_TMP))
+    ck("rebuild 后无凭据字段仍在", "纯文本结果" in tree_text(_TMP))
 
     # ---------------------------------------------------------------- T8 遗留明文
     section("T8 历史遗留明文：读入即清洗（rebuild 必须能当修复入口）")
@@ -271,15 +283,21 @@ def main():
             ck("事件里的遗留明文不进派生视图", "LEGACYLEAK" not in derived)
 
     # ---------------------------------------------------------------- T9 路径落盘
-    section("T9 写入级：路径与顶层路径落盘时必须脱敏")
-    tok_dir = _WORK / ("sk-LEAKPATH1234567890")
+    section("T9 写入级：无远端项目的路径身份也不得把令牌落盘")
+    # 无远端时 identity = "path:<绝对路径>"，目录名里的令牌曾以**小写**形式进快照
+    # （PR#9 第二轮 O）。这里用小写令牌 + 大小写不敏感扫描，两道都覆盖。
+    tok_dir = _WORK / ("sk-LOWERCASEPATH1234567890")
     tok_dir.mkdir(parents=True, exist_ok=True)
     ok9 = pr.register_event("note",
-                            project={"path": str(tok_dir), "top": str(tok_dir),
-                                     "remote_normalized": "github.com/plain/pathcase"},
+                            project={"path": str(tok_dir), "top": str(tok_dir)},
                             note="路径用例")
-    ck("路径用例登记成功", ok9 is True)
-    ck("路径里的令牌不进任何文件（tree 零命中）", "LEAKPATH" not in tree_text(_TMP))
+    ck("无远端路径用例登记成功", ok9 is True)
+    low = tree_text(_TMP).lower()
+    ck("路径里的令牌（小写比对）不进任何文件", "lowercasepath" not in low)
+    ck("project.json 的 identity 已清洗",
+       "lowercasepath" not in (json.dumps(
+           [json.loads(p.read_text(encoding="utf-8"))
+            for p in _TMP.rglob("project.json")], ensure_ascii=False).lower()))
 
     # ---------------------------------------------------------------- T10 身份
     section("T10 身份：pid 必须由原始身份派生，不能被脱敏塌成同一个")
@@ -290,6 +308,48 @@ def main():
     ck("同一身份 → 稳定 pid", pr.pid_of(id_a) == pr.pid_of(id_a))
     ck("路径身份不被脱敏影响",
        pr.identity_of({"top": "D:/x/one"}) == pr.identity_of({"top": "D:/x/one"}))
+
+    # ---------------------------------------------------------------- T11 嵌套字典键
+    section("T11 嵌套字典的键也要清洗（值被遮、键漏出）")
+    tree = pr._redact_tree({"nm": {"data": {SK: SK}}})
+    ck("字典键不含令牌", "LEAK" not in json.dumps(tree, ensure_ascii=False))
+    ck("字典值被整条隐去", W in json.dumps(tree, ensure_ascii=False))
+    tree2 = pr._redact_tree({SK: "a", "sk-LEAKKEY2": "b"})
+    ck("两个键撞成同一占位时加后缀", len(tree2) == 2, list(tree2))
+
+    # ---------------------------------------------------------------- T12 push 回执
+    section("T12 flush_push 回执与水位文件不得带凭据")
+    res = pr.flush_push(repo="https://host/o/r.git?token=" + "LEAKTOKEN",
+                        commit=SK)
+    ck("返回值 repo 已清洗", "LEAKTOKEN" not in str(res.get("repo")), res.get("repo"))
+    ck("返回值 commit 只认 hex（非 hex 被隐去）", res.get("commit") in ("", "***"),
+       res.get("commit"))
+    states = list(_TMP.rglob(".push-*.json"))
+    ck("有水位文件", bool(states))
+    if states:
+        txt = states[0].read_text(encoding="utf-8")
+        ck("水位文件无令牌", "LEAK" not in txt, txt[:120])
+
+    # ---------------------------------------------------------------- T13 事件清洗
+    section("T13 rebuild(scrub_events=True)：历史事件行可显式清洗")
+    evs = sorted(_TMP.rglob("events-*.jsonl"))
+    ck("有事件文件", bool(evs))
+    if evs:
+        dirty = json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note",
+                            "pid": "x", "note": "历史明文 " + SK},
+                           ensure_ascii=False)
+        with evs[0].open("a", encoding="utf-8") as fh:
+            fh.write(dirty + "\n")
+        ck("注入成功（否则本用例不具判别力）", "LEAK" in evs[0].read_text(encoding="utf-8"))
+        st = pr.rebuild(scrub_events=True)
+        ck("rebuild 报告清洗行数", int(st.get("scrubbed_events") or 0) >= 1, st)
+        ck("事件文件已无令牌", "LEAK" not in evs[0].read_text(encoding="utf-8"))
+
+    # ---------------------------------------------------------------- T14 normalize_remote
+    section("T14 远端归一化不得把 query 凭据带进身份")
+    norm = pr.normalize_remote("https://host/o/r.git?token=LEAKNORM")
+    ck("normalized 无 query", "LEAKNORM" not in norm and "token" not in norm, norm)
+    ck("normalized 保留仓库身份", norm == "host/o/r", norm)
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
