@@ -94,8 +94,27 @@ FUNCTION_CASES = [
     (ENC, W, "解码后才显形 → 整条"),
     (BARE, W, "裸 user:pw@host → 整条"),
     ('password: "unclosed', W, "引号未闭合 → 整条"),
+    # codex PR#9 第 1 条：局部遮蔽做不到的形态必须整条隐去
+    ("password: |\n  LEAKBLOCK", W, "YAML 块值 → 整条"),
+    ("password: abc\\", W, "反斜杠续行 → 整条"),
+    ("passw\nord=LEAKSPLIT", W, "任意位置拆开的键名 → 整条"),
+    ("%42earer LEAKBEARER1234567890", W, "编码后的 Bearer 关键词 → 整条"),
+    ("https://u:pw@PART1\nPART2@host/a", W, "跨行 userinfo → 整条"),
+    ("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln", "***", "独立 JWT"),
+    # codex PR#9 第 2 条：局部替换必须按完整值域、一次替换
+    ("password=***LEAKTAIL", "password=***", "已有星号也要整段替换"),
+    ("password=token=LEAKA abc token=LEAKB", "password=*** abc token=***",
+     "重叠值域只替换一次"),
+    ("password=one,stage=prod", "password=***,stage=prod", "结构化分隔符保留"),
+    ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
+    ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
+    ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
+    ("https://host/a%20b?token=LEAKQ", "https://host/a%20b?token=***",
+     "解码不触发整条"),
+    ("key: abc123def456789", "key: ***", "弱键 + 真令牌"),
     # 正常文本必须原样
     ("alice@example.com", "alice@example.com", "普通邮箱"),
+    ("a+b@example.co.uk", "a+b@example.co.uk", "带 + 的邮箱（曾因 JWT 判据过松被遮）"),
     ("@alice", "@alice", "裸 @"),
     ("git@example.com:team/repo", "git@example.com:team/repo", "SCP 远端"),
     ("example.com", "example.com", "主机名"),
@@ -130,6 +149,7 @@ def main():
     # ---------------------------------------------------------------- T2 幂等
     section("T2 幂等（_redact 会被事件流二次处理）")
     for raw in (SK, ASSIGN, QUERY, "alice@example.com", PEM, BARE, "%20",
+                'password="123456789"', "password=one,stage=prod",
                 "x" * 300 + " " + SK):
         for lim in (0, 12, 40, 400):
             a = pr._redact(raw, lim)
@@ -211,6 +231,63 @@ def main():
         ck("rebuild 未抛异常", False, "%s: %s" % (type(e).__name__, e))
     ck("rebuild 后仍无凭据", "LEAK" not in tree_text(_TMP))
     ck("rebuild 后普通文本仍在", "正常描述ABC" in tree_text(_TMP))
+
+    # ---------------------------------------------------------------- T8 遗留明文
+    section("T8 历史遗留明文：读入即清洗（rebuild 必须能当修复入口）")
+    pj_paths = list(_TMP.rglob("project.json"))
+    ck("有 project.json 可供注入", bool(pj_paths))
+    legacy = "sk-LEGACYLEAK12345678"
+    if pj_paths:
+        p = pj_paths[0]
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["purpose"] = "旧版作用 " + legacy
+        d["key_points"] = ["旧版要点 " + legacy]
+        d["names"] = ["旧版名 " + legacy]
+        d["aliases"] = ["旧版别名 " + legacy]
+        p.write_text(json.dumps(d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        ck("注入后磁盘上确有明文（否则本用例不具判别力）",
+           "LEGACYLEAK" in p.read_text(encoding="utf-8"))
+        pr.rebuild()
+        ck("rebuild 后全树无遗留明文", "LEGACYLEAK" not in tree_text(_TMP))
+        pr.register_event("note", project=info, note="第三条")
+        ck("合并路径后全树无遗留明文", "LEGACYLEAK" not in tree_text(_TMP))
+
+        # 事件行本身是历史事实，不重写；但派生视图（project.json/索引/profile/summary）
+        # 绝不能把事件里的旧明文带出来。
+        evs = sorted(_TMP.rglob("events-*.jsonl"))
+        ck("有事件文件可供注入", bool(evs))
+        if evs:
+            with evs[0].open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note",
+                                     "pid": d["pid"], "note": "事件里的旧明文 " + legacy},
+                                    ensure_ascii=False) + "\n")
+            pr.rebuild()
+            derived = "\n".join(
+                q.read_text(encoding="utf-8", errors="replace")
+                for q in _TMP.rglob("*")
+                if q.is_file() and not q.name.startswith("events-"))
+            ck("事件里的遗留明文不进派生视图", "LEGACYLEAK" not in derived)
+
+    # ---------------------------------------------------------------- T9 路径落盘
+    section("T9 写入级：路径与顶层路径落盘时必须脱敏")
+    tok_dir = _WORK / ("sk-LEAKPATH1234567890")
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    ok9 = pr.register_event("note",
+                            project={"path": str(tok_dir), "top": str(tok_dir),
+                                     "remote_normalized": "github.com/plain/pathcase"},
+                            note="路径用例")
+    ck("路径用例登记成功", ok9 is True)
+    ck("路径里的令牌不进任何文件（tree 零命中）", "LEAKPATH" not in tree_text(_TMP))
+
+    # ---------------------------------------------------------------- T10 身份
+    section("T10 身份：pid 必须由原始身份派生，不能被脱敏塌成同一个")
+    id_a = pr.identity_of({"remote_normalized": "github.com/o/one"})
+    id_b = pr.identity_of({"remote_normalized": "github.com/o/two"})
+    ck("不同远端 → 不同身份", id_a != id_b)
+    ck("不同远端 → 不同 pid", pr.pid_of(id_a)[0] != pr.pid_of(id_b)[0])
+    ck("同一身份 → 稳定 pid", pr.pid_of(id_a) == pr.pid_of(id_a))
+    ck("路径身份不被脱敏影响",
+       pr.identity_of({"top": "D:/x/one"}) == pr.identity_of({"top": "D:/x/one"}))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
