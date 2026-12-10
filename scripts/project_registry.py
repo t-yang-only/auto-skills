@@ -109,6 +109,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import unquote
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -146,24 +147,195 @@ _SLUG_KEEP = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._-]+")
 # 自由文本里的凭据：`route` 的任务原话是**用户顺手打出来的**（「把 sk-xxx 换掉」
 # 「连 mysql://root:pw@host 那个库」），不经确认就会被写进登记库并跨端同步。
 # 这不是"用户主动提交"，所以必须在出口做一次最小化遮蔽，而不是指望用户不写。
-_SECRET_RE = re.compile(
-    # 前面必须是"词的开始"：否则 `TASK-2026-12-01T09:14:02` 里从 `SK-` 开始就被当成
-    # sk- 凭据整段遮成 `TA***`（实测把 66 条事件的任务号吃掉了，可追溯性全丢）。
-    # 凭据总是独立出现（空格/引号/括号之后），给它加个前导边界不会漏掉真凭据。
+#
+# 契约（codex 第 29 轮裁决 C：混合）
+# ---------------------------------
+#   · 边界明确、能完整识别的凭据做**局部遮蔽**：只改命中的那一段，其余文本保留；
+#   · 已识别出凭据、但值域无法可靠界定的字段**整条隐去**（字段级占位），事件照常登记。
+# 为什么不是二选一：整条 fail-closed 会把普通邮箱、`@alice`、`git@host:org/repo`、
+# `80%`、`%20` 一起吃掉，登记库直接不可用（`redact_for_notify` 就误杀这几类）；
+# 而纯正则遮蔽会漏 PEM / AWS / JWT / 编码后显形 / 敏感赋值五类形态，明文照样进私有库历史。
+_REDACTED = "***"
+# 整条隐去的固定占位。措辞去掉"诊断"：登记库不是诊断上下文，但语义与
+# sync_evolution._AMBIG_PLACEHOLDER 一致——不猜、不部分遮蔽、不输出解码结果。
+_WHOLE_HIDE = "[含凭据或编码边界不确定，已整条隐去]"
+
+# 边界可完整判定的供应商令牌（局部遮蔽）。前导边界必须保留：否则
+# `TASK-2026-12-01T09:14:02` 里的 `SK-` 会被当成 sk- 凭据，把任务号遮成 `TA***`
+# （历史上真发生过，66 条事件的任务号被吃掉，可追溯性全丢）。
+_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_\-])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}"
-    r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,})"
-    # 凭据段可能含 `@`（如 `https://user:p@ss@host/...`），也可能只有一段 token
-    # 而没有冒号（`https://glpat-xxx@gitlab.com/...`）——都要按「authority 里最后
-    # 一个 @ 之前」整段吃掉，否则会在首个 @ 处截断，把密码后半截留在明文里。
-    r"|(?<=://)[^/\s\"']+@",
+    r"|sk-[A-Za-z0-9_\-]{8,}|xox[abprs]-[A-Za-z0-9\-]{8,}|xoxo-[A-Za-z0-9\-]{8,}"
+    r"|glpat-[A-Za-z0-9_\-]{8,}|(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16})",
     re.I,
 )
+# 强敏感键：值一律遮蔽（它们只有凭据语义，出现在笔记里基本就是在写凭据）。
+# 键名分隔用 `[\s_-]*` 同时覆盖 `password` / `pass word` / `api_key` / `api key`：
+# 这些形态的**值**照样能界定，走局部遮蔽即可，不必整条丢掉（见下方 SPLIT 注释）。
+_STRONG_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:pass[\s_-]*(?:word|wd)?|secret|token|authorization"
+    r"|api[\s_-]*key|access[\s_-]*token|private[\s_-]*token|client[\s_-]*secret)"
+    r"(\s*[\"']?\s*[:=])"
+)
+# 弱敏感键：只有值**看起来像令牌**时才遮（`key: 路由`、`auth: 无需` 是正常笔记）。
+_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])(?:auth|key)(\s*[\"']?\s*[:=])")
+# 键名被**换行**拆开（`pass\nword = x`）：正常文本不会这么写。
+# 注意 `\s*` 在这里是错的——它允许零空格，会把正常的 `token=` 也判成拆行，
+# 于是一个 query 参数就让整条笔记消失。只在真有换行时触发。
+_SPLIT_KEY_RE = re.compile(
+    r"(?is)(?:pass\s*\n\s*word|pass\s*\n\s*wd|to\s*\n\s*ken"
+    r"|se\s*\n\s*cret|api\s*\n\s*key|access\s*\n\s*token"
+    r"|private\s*\n\s*token|client\s*\n\s*secret)\s*[\"']?\s*[:=]"
+)
+_PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
+_BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
+# URL 里能完整解析的两段：authority 的 userinfo、敏感 query 参数值。
+# 只改这两段，host / path / 其余参数原样保留——`mysql://root:pw@host/db` 这类诊断串
+# 才不会因为一个密码整条消失。
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^/\s\"'?#]+)@")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?token"
+    r"|private[_-]?token|client[_-]?secret|auth|key)=)([^&\s\"'#]+)"
+)
+# 裸 `user:password@host`（没有 scheme）：凭据形态明确，但值域无法局部界定 → 整条隐去。
+_BARE_USERINFO_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+:[^\s/\"'@:]+@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9\-.]*[A-Za-z0-9])?"
+)
+# 「值像令牌」的判据：够长、无空白、字符集像 key（`路由`、`无需` 这类中文词不命中）。
+_TOKENISH_RE = re.compile(r"^[A-Za-z0-9._~+/=\-]{12,}$")
+
+
+def _decode_round(s: str) -> str:
+    """一轮解码：百分号转义 + JSON `\\uXXXX` 转义。只用于**判定**，绝不输出结果。"""
+    out = unquote(s, errors="replace")
+    return re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), out)
+
+
+def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
+    """反复解码直到收敛，返回 (结果, 是否收敛)。
+
+    未收敛（六轮后仍在变）说明边界不确定——调用方必须整条隐去，不能猜。
+    """
+    cur = s
+    for _ in range(rounds):
+        nxt = _decode_round(cur)
+        if nxt == cur:
+            return cur, True
+        cur = nxt
+    return cur, _decode_round(cur) == cur
+
+
+def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
+    """从 `pos` 起找敏感赋值的值域，返回 (start, end, 是否可完整界定)。
+
+    可界定：同一行内、以空白/行尾结束；或成对引号闭合在同一行。
+    不可界定：引号未闭合；或值是空的但下一行还有内容（`password:\\n  hunter2`）。
+    """
+    n = len(s)
+    i = pos
+    while i < n and s[i] in " \t":
+        i += 1
+    if i >= n:
+        return i, i, True
+    if s[i] in "\"'":
+        q = s[i]
+        j = i + 1
+        while j < n and s[j] not in "\r\n":
+            if s[j] == "\\":
+                j += 2
+                continue
+            if s[j] == q:
+                return i + 1, j, True
+            j += 1
+        return i, i, False
+    if s[i] in "\r\n":
+        k = i
+        while k < n and s[k] in "\r\n":
+            k += 1
+        return i, i, (k >= n)
+    j = i
+    while j < n and s[j] not in " \t\r\n":
+        j += 1
+    return i, j, True
+
+
+def _mask_assignments(s: str) -> Tuple[str, bool]:
+    """遮蔽敏感赋值，返回 (结果, 是否遇到不可界定的值域)。"""
+    ambiguous = False
+
+    def _apply(text: str, rx: "re.Pattern[str]", weak: bool) -> str:
+        nonlocal ambiguous
+        out = []
+        last = 0
+        for m in rx.finditer(text):
+            vs, ve, ok = _bounded_value(text, m.end())
+            if ve <= vs:
+                if not ok:
+                    ambiguous = True
+                continue
+            value = text[vs:ve]
+            if value.startswith(_REDACTED):
+                # 已经被前一条规则遮过的值（`token=***&page=2`）不能再吞并后续文本，
+                # 否则 query 里的 `&page=2` 会被当成值的一部分一起吃掉。
+                continue
+            if weak and not _TOKENISH_RE.match(value):
+                continue
+            out.append(text[last:vs])
+            out.append(_REDACTED)
+            last = ve
+        out.append(text[last:])
+        return "".join(out)
+
+    s = _apply(s, _STRONG_KEY_RE, False)
+    s = _apply(s, _WEAK_KEY_RE, True)
+    return s, ambiguous
+
+
+def _mask_local(s: str) -> Tuple[str, bool]:
+    """局部遮蔽：只改命中的跨度，其余文本一字不动。返回 (结果, 是否不可判)。"""
+    s = _TOKEN_RE.sub(_REDACTED, s)
+    s = _BEARER_RE.sub(lambda m: m.group(1) + m.group(2) + _REDACTED, s)
+    s = _URL_USERINFO_RE.sub(lambda m: m.group(1) + _REDACTED + "@", s)
+    s = _QUERY_SECRET_RE.sub(lambda m: m.group(1) + _REDACTED, s)
+    return _mask_assignments(s)
+
+
+def _has_credential_shape(s: str) -> bool:
+    """只看「凭据形态」本身，不看 `@` / `%` / 换行这类结构信号。"""
+    return bool(_TOKEN_RE.search(s) or _PEM_HDR_RE.search(s)
+                or _BARE_USERINFO_RE.search(s) or _SPLIT_KEY_RE.search(s)
+                or _STRONG_KEY_RE.search(s) or _WEAK_KEY_RE.search(s))
 
 
 def _redact(text: Any, limit: int = 0) -> str:
-    """遮蔽自由文本里的凭据并按需截断（`limit=0` 表示不截断）。"""
-    s = _SECRET_RE.sub("***", str(text or ""))
-    return s[:limit] if limit and limit > 0 else s
+    """遮蔽自由文本里的凭据并按需截断（`limit=0` 表示不截断）。
+
+    契约见本节开头（codex 第 29 轮裁决 C）。两个不变量：
+      · **完整识别先于截断**：先判整条、再遮、最后才截，截断不会把凭据切成半截漏出；
+      · **幂等**：`_redact(_redact(x, limit), limit) == _redact(x, limit)`，
+        因为事件流会二次处理（`_redact_tree` 在具名遮蔽之后又跑一遍）。
+    """
+    raw = str(text or "")
+    if not raw:
+        return ""
+    masked, ambiguous = _mask_local(raw)
+    if not ambiguous:
+        # 整条隐去的三类：PEM（即使缺尾标记）、键名被拆开、裸 `user:pw@host`。
+        if (_PEM_HDR_RE.search(masked) or _SPLIT_KEY_RE.search(masked)
+                or _BARE_USERINFO_RE.search(masked)):
+            ambiguous = True
+    if not ambiguous:
+        # 只有「解码后才显形」才整条隐去：解码结果参与判定，绝不出现在输出里。
+        dec, converged = _decode_all(raw)
+        if not converged:
+            ambiguous = True
+        elif dec != raw and _has_credential_shape(dec):
+            ambiguous = True
+    if ambiguous:
+        # 极限保护：占位符本身超过 limit 时按 limit 截断（占位符不含原文，截断不泄漏）。
+        return _WHOLE_HIDE[:limit] if limit and limit > 0 else _WHOLE_HIDE
+    return masked[:limit] if limit and limit > 0 else masked
 
 
 def _shorten(text: Any, limit: int, mark: str = "…") -> str:
@@ -982,8 +1154,20 @@ def register_event(
         root.mkdir(parents=True, exist_ok=True)
 
         info = project if isinstance(project, dict) else detect_project(project_dir)
+        # 调用方传 project= 时，name / purpose / key_points / remote 都是自由文本入口，
+        # 会绕过 detect_project 的入口脱敏直接进 project.json、两种索引与 profile.md
+        # （codex 第 29 轮点到的独立写入绕行）。先做一份脱敏副本再派生任何东西——
+        # 只在 _redact_tree 那一层加强，会让事件文件看着干净，快照与索引仍是原值。
+        info = dict(info) if isinstance(info, dict) else {}
+        for _k, _lim in (("name", 120), ("purpose", 400),
+                         ("remote", 400), ("remote_normalized", 400)):
+            if info.get(_k):
+                info[_k] = _redact(str(info[_k]), _lim)
+        if info.get("key_points"):
+            info["key_points"] = [_redact(str(x), 2000)
+                                  for x in info["key_points"] if str(x).strip()][:12]
         identity = identity_of(info)
-        display_name = (name or info.get("name") or "").strip()
+        display_name = _redact((name or info.get("name") or "").strip(), 120)
         if force_pid:
             # 回填/迁移场景：调用方已经知道它是哪个项目，不能再按「路径」重算身份 ——
             # 那条路径可能是另一台机器的（本机不存在 → 会凭空多出一个重复项目）。
@@ -1002,7 +1186,8 @@ def register_event(
         # 当成别名写进索引（真实数据里出现过，且每次事件都重复追加一次）。
         _top = str(info.get("top") or info.get("path") or "")
         _base = Path(_top).name if _top else ""
-        seen_name = [x for x in (display_name, _base) if x]
+        # 目录名也是别名来源，同样会进别名索引——一样要过脱敏。
+        seen_name = [x for x in (display_name, _redact(_base, 120)) if x]
 
         pj = pdir / "project.json"
         # 注意：`_load_project_json()` 收的是**项目目录**，不是 project.json 路径。

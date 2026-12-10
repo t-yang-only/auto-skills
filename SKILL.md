@@ -85,6 +85,7 @@ auto-skills/
 │   ├── _test_agent_memory.py # 回归：私有记忆层（落点隔离 / 条目格式 / 导入白名单与幂等 / 导出 / 九类快照 / 五轨注入与分支过滤 / 项目 id 不合规拒绝落盘 / 落点跨轨与链接改道 / 严格读与编码 / 归档并集 / 未闭合备注头 / 归档增量隔离 / 归档剔除落盘与 dry-run 无副作用 / search 作用域别名与路径段边界 / 读失败不冒充「空」的退出码 / 安全文件名与设备名 / 搜索枚举与作用域失败的退出码 / 落点被拒不静默 / junction 锁与悬空 junction / 目录位悬空链接与非链接重解析点 / 较旧快照只做删除对齐（不抹本地新增）/ 悬空项目目录枚举失败与自环记忆根不崩，262 项）
 │   ├── _test_auto_sync_lock.py # 回归：撞锁不丢数据（有界等锁、上传锁只由 --auto 子进程持有且环境 token 不得绕过）/ 回执补轮只认前缀 / 关闭记忆同步时 pathspec 双闸
 │   ├── _test_project_registry.py # 回归：项目登记库（真实 CLI 自动登记 / stdout 契约 / 身份合并 / 钩子不外抛 / 真实库零污染 / 重建 / 链接形态目录不被认作项目）
+│   ├── _test_registry_redact.py  # 回归：登记库脱敏契约（局部遮蔽 vs 字段级整条隐去 / 正常文本零误杀 / 幂等 / 完整识别先于截断 / project= 与 basename 写入绕行）
 │   ├── _test_silent_failures.py # 回归：静默失败守卫（失败必须出声且保持 best-effort；正常路径不得有噪音）
 │   ├── _test_obsidian_import.py # 回归：知识库导入技能（模块可用 / frontmatter 引号安全 / 撞名点名 / 全失败必报 FAIL）
 │   ├── _test_check_surface.py # 回归：no-negative-echo 路径守卫（重解析标签只认 symlink·mount point / 云端占位是普通目录 / 标签缺失 fail-closed / 入口与祖先校验方向不反）
