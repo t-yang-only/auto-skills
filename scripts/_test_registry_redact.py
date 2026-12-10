@@ -408,6 +408,61 @@ def main():
         ck("清洗计数与失败数都上报",
            "scrubbed_events" in st15 and "scrub_failed" in st15, st15)
 
+    # ---------------------------------------------------------------- T16 第四轮
+    section("T16 第四轮反例：字段名变体、弱键、LF 读取、清洗计数、until")
+
+    # 弱键/强键/伪装字段名
+    ck("弱字段名 + 普通值不误伤",
+       pr._redact_tree({"nm": {"key": "documentation"}})["nm"]["key"] == "documentation")
+    ck("弱字段名 + 令牌值隐去",
+       pr._redact_tree({"nm": {"key": "abc123def456789"}})["nm"]["key"] == W)
+    ck("强字段名一律隐去",
+       pr._redact_tree({"nm": {"password": "x"}})["nm"]["password"] == W)
+    ck("编码过的字段名也认得",
+       pr._redact_tree({"nm": {"%70assword": "DEMO"}})["nm"]["%70assword"] == W)
+    ck("同形字段名也认得",
+       pr._redact_tree({"nm": {"p\u0410ssword": "DEMO"}})["nm"]["p\u0410ssword"] == W)
+
+    # U+2028 是合法 JSON 字符：读取入口必须与清洗入口一样只按 LF 切
+    pj16 = next(_TMP.rglob("project.json")).parent
+    ev16 = pj16 / ("events-%s.jsonl" % pr.host_key())
+    with ev16.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note",
+                             "pid": pj16.name, "note": "ordinary\u2028text"},
+                            ensure_ascii=False) + "\n")
+    got16 = pr._events_of(pj16, full=True)
+    ck("含 U+2028 的事件能被读到", any("u2028" in str(e.get("note")) or
+                                    "\u2028" in str(e.get("note")) for e in got16),
+       len(got16))
+    ck("事件没有被拆成两条", all("ordinary" not in str(e.get("note")) or
+                              "text" in str(e.get("note")) for e in got16))
+
+    # 清洗计数：两行待清洗 + 整文件写失败 → 必须报 (0, 1)
+    os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(_WORK / "scrub-fail-reg")
+    sf = _WORK / "scrub-fail-reg"
+    (sf / "projects" / "aa" / "aaaaaaaaaa").mkdir(parents=True, exist_ok=True)
+    evf = sf / "projects" / "aa" / "aaaaaaaaaa" / ("events-%s.jsonl" % pr.host_key())
+    dirty_line = json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note",
+                             "pid": "aaaaaaaaaa", "note": "x " + SK},
+                            ensure_ascii=False)
+    evf.write_text(dirty_line + "\n" + dirty_line + "\n", encoding="utf-8")
+    _orig_write = pr._atomic_write
+    pr._atomic_write = lambda p, s: False     # 模拟写失败
+    try:
+        got16b = pr._scrub_event_files()
+    finally:
+        pr._atomic_write = _orig_write
+        os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(_TMP)
+    ck("写失败时不得按行多报已清洗", got16b == (0, 1), got16b)
+    ck("写失败后原文件保持不动", evf.read_text(encoding="utf-8").count("LEAK") == 2)
+
+    # until 必须是时间戳
+    st16 = pr.flush_push(until="password=DEMO")
+    ck("非法 until 被拒", st16.get("error") == "invalid until", st16)
+    ck("非法 until 不写水位", "password=DEMO" not in
+       "".join(p.read_text(encoding="utf-8")
+               for p in _TMP.rglob(".push-*.json")), "水位里出现明文")
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
