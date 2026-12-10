@@ -233,8 +233,11 @@ def _looks_like_secret_value(v: str) -> bool:
     if any(re.search(r"[0-9]", run) and re.search(r"[A-Za-z]", run)
            for run in re.findall(r"[A-Za-z0-9]+", v)):
         return True
-    return (len(re.sub(r"[^A-Za-z0-9]", "", v)) >= 16
-            and bool(re.search(r"[+/=]", v)))
+    # 无数字的组合编码串要更像 base64：`Ctrl+Shift+PageDown` 有 17 个字母和一个 `+`，
+    # 但它只是快捷键（PR#9 第十一轮反例）——还要求带填充或带数字。
+    if len(re.sub(r"[^A-Za-z0-9]", "", v)) < 16 or not re.search(r"[+/]", v):
+        return False
+    return bool(re.search(r"[0-9]", v)) or v.rstrip().endswith("=")
 
 
 def _decode_round(s: str) -> str:
@@ -285,10 +288,10 @@ def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
     tail = s[:i].rsplit("\n", 1)[-1]
     seg = tail.rsplit(" ", 1)[-1].rsplit("\t", 1)[-1]
     in_url = "://" in seg
-    while j < n:
-        ch = s[j]
-        if ch in " \t\r\n,;&" or (ch == "#" and in_url):
-            break
+    # 普通/YAML 标量里 `,` `;` 都是值的一部分（`key: abc;123def456789` 是一个标量，
+    # 第十一轮反例）；只有 URL 里的 `&`（查询分隔）与 `#`（片段）才截断值域。
+    stops = " \t\r\n" + ("&#" if in_url else "")
+    while j < n and s[j] not in stops:
         j += 1
     return i, j, True
 
@@ -343,38 +346,95 @@ def _block_body(s: str, header_end: int) -> List[str]:
     return body
 
 
-def _has_candidate(s: str, allow_weak: bool = True) -> bool:
-    """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。"""
+def _mask_url_fragments(s: str) -> str:
+    """把 URL 片段（`scheme://…` 之后第一个 `#` 起）抹成空格。
+
+    片段里的 `&key=…` 是片段内容，不是查询参数；抹掉后弱键扫描不再把它当候选
+    （PR#9 第十一轮反例）。
+    """
+    out = []
+    for line in s.split("\n"):
+        m = re.search(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*#", line)
+        if m:
+            cut = m.end() - 1
+            line = line[:cut] + " " * (len(line) - cut)
+        out.append(line)
+    return "\n".join(out)
+
+
+def _key_text_of(m) -> str:
+    """弱键命中的**键名部分**（去掉 `?`、分隔符与值）。"""
+    head = re.split(r"[:=：＝&]", m.group(0), 1)[0]
+    return re.sub(r"[^A-Za-z0-9]", "", head)
+
+
+def _key_crossed_lines(key: str, origin: str) -> bool:
+    """键名在原文里是否被换行打断（`k\ney:`）。
+
+    只有这种形态才允许在**拼行**文本上判弱键：`auth: documentation\n2026 release`
+    拼成 `documentation2026` 看着像令牌，但键名本身没被打断（第七轮反例）。
+    """
+    parts = [c for c in key if c.isalnum()]
+    if len(parts) < 2:
+        return False
+    rx = "".join(re.escape(c) + r"(?:[ \t]*\r?\n[ \t]*)?"
+                 for c in parts[:-1]) + re.escape(parts[-1])
+    for m in re.finditer(rx, origin, re.I):
+        if "\n" in m.group(0) or "\r" in m.group(0):
+            return True
+    return False
+
+
+def _has_candidate(s: str, allow_weak: bool = True,
+                   origin: Optional[str] = None) -> bool:
+    """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。
+
+    `origin` 非空表示 `s` 是 `origin` 的**拼行**变体，此时弱键判定只接受「键名本身
+    被换行打断」的形态（见 `_key_crossed_lines`）。
+    """
     if not s:
         return False
     if (_TOKEN_RE.search(s) or _PEM_HDR_RE.search(s) or _BEARER_RE.search(s)
             or _URL_USERINFO_RE.search(s) or _BARE_USERINFO_RE.search(s)
             or _QUERY_STRONG_RE.search(s) or _STRONG_KEY_RE.search(s)):
         return True
-    for m in (_QUERY_WEAK_RE.finditer(s) if allow_weak else ()):
-        if _looks_like_secret_value(m.group(1)):
+    # 弱键只扫「URL 片段已抹掉」的副本：`https://h/#opt&key=section2026` 里的
+    # `&key=` 属于片段，不是查询参数（PR#9 第十一轮反例）。
+    wl = _mask_url_fragments(s)
+
+    def _weak_ok(m) -> bool:
+        if origin is None:
             return True
-    for m in (_WEAK_KEY_RE.finditer(s) if allow_weak else ()):
-        vs, ve, ok = _bounded_value(s, m.end())
+        return _key_crossed_lines(_key_text_of(m), origin)
+
+    for m in (_QUERY_WEAK_RE.finditer(wl) if allow_weak else ()):
+        if _weak_ok(m) and _looks_like_secret_value(m.group(1)):
+            return True
+    for m in (_WEAK_KEY_RE.finditer(wl) if allow_weak else ()):
+        if not _weak_ok(m):
+            continue
+        vs, ve, ok = _bounded_value(wl, m.end())
         if ve > vs:
-            if _looks_like_secret_value(s[vs:ve]):
+            if _looks_like_secret_value(wl[vs:ve]):
                 return True
         elif not ok:
             # 值是空的、下一行还有内容（`key:\n  abc123def456789`）：按**下一行**的形态判，
             # 不能只看「有下一行」就隐去——`key:\n  documentation` 是正常笔记。
-            rest = s[m.end():].split("\n", 1)
+            rest = wl[m.end():].split("\n", 1)
             nxt = rest[1].strip() if len(rest) > 1 else ""
             if nxt and (_looks_like_secret_value(nxt) or _has_candidate(nxt)):
                 return True
     # 弱键 + 块标量：值在块正文里。按正文形态判——`key: |-\n  documentation` 是
     # 正常笔记，不能一见到块头就整条隐去；正文里像凭据才隐。
-    for m in _WEAK_BLOCK_RE.finditer(s):
-        body = _block_body(s, m.end())
+    for m in _WEAK_BLOCK_RE.finditer(wl):
+        if not _weak_ok(m):
+            continue
+        body = _block_body(wl, m.end())
         if any(_looks_like_secret_value(x) or _has_candidate(x) for x in body):
             return True
     # 裸 `pass` 赋值：只有值像凭据才算
-    for m in (_PASS_KEY_RE.finditer(s) if allow_weak else ()):
-        if _looks_like_secret_value(m.group(1)):
+    for m in (_PASS_KEY_RE.finditer(wl) if allow_weak else ()):
+        if _weak_ok(m) and _looks_like_secret_value(m.group(1)):
             return True
     return bool(_jwt_spans(s))
 
@@ -406,30 +466,32 @@ def _redact(text: Any, limit: int = 0) -> str:
     if not converged:
         return _trim_placeholder(limit)
 
-    def _variants(s: str) -> List[Tuple[str, bool]]:
-        """判定变体：(文本, 是否允许弱键判定)。
+    def _variants(s: str) -> List[Tuple[str, bool, Optional[str]]]:
+        """判定变体：(文本, 是否允许弱键判定, 拼行来源)。
 
         必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
         `p\u0410ssword` 折叠后才认得出来。
-        但「去换行」变体**不做弱键判定**：`auth: documentation\n2026 release` 抹平后
-        会变成 `documentation2026`，看起来像令牌，而它只是两行正常文字。
+        「去换行」变体带来源：弱键判定只放行「键名本身被换行打断」的形态
+        （`k%0Aey: …` 算、`auth: documentation\n2026 release` 不算）。
         """
         flat = re.sub(r"\r?\n\s*", "", s)
         conf = s.translate(_CONFUSABLE)
-        return [(s, True), (flat, False), (conf, True),
-                (re.sub(r"\r?\n\s*", "", conf), False)]
+        return [(s, True, None), (flat, True, s), (conf, True, None),
+                (re.sub(r"\r?\n\s*", "", conf), True, conf)]
 
-    variants: List[Tuple[str, bool]] = []
+    variants: List[Tuple[str, bool, Optional[str]]] = []
     for base in (raw, dec):
         variants.extend(_variants(base))
-    if any(_has_candidate(v, allow_weak=weak) for v, weak in variants):
+    if any(_has_candidate(v, allow_weak=weak, origin=org)
+           for v, weak, org in variants):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
     cut = limit
     # 不切断转义序列：`deployment%20notes` 截成 `deployment%2` 后，那个裸 `2`
     # 会让下一轮把它当成「含数字的令牌值」→ 第二轮变成整条隐去，幂等破坏。
-    while cut > 0 and re.search(r"%[0-9A-Fa-f]?$", raw[:cut]):
+    while cut > 0 and (re.search(r"%[0-9A-Fa-f]?$", raw[:cut])
+                       or re.search(r"\\u[0-9A-Fa-f]{0,3}$", raw[:cut])):
         cut -= 1
     out = raw[:cut]
     # 兜底：万一截断结果本身会被判成含凭据，退回占位符前缀（占位符无候选，天然稳定）。
@@ -637,14 +699,17 @@ def _key_variants(key: str) -> List[str]:
     字面量会让它们整段漏判。
     """
     dec, _ = _decode_all(key)
-    out: List[str] = []
+    bases: List[str] = []
     for base in (key, dec):
         flat = re.sub(r"\r?\n\s*", "", base)
-        # 驼峰也是伪装：`dbPassword` 里 `password` 前面是字母，边界断言看不见它
-        # （PR#9 第十轮）。
-        camel = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", flat)
-        out.extend([base, flat, camel, base.translate(_CONFUSABLE),
-                    flat.translate(_CONFUSABLE), camel.translate(_CONFUSABLE)])
+        bases.extend([base, flat, base.translate(_CONFUSABLE),
+                      flat.translate(_CONFUSABLE)])
+    out: List[str] = []
+    for b in bases:
+        out.append(b)
+        # 驼峰也是伪装（`dbPassword`）；而且**折叠之后**才出现的大小写边界同样要切：
+        # `db\u0420assword` 折叠成 `dbPassword` 才有边界（PR#9 第十一轮反例）。
+        out.append(re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", b))
     return out
 
 
