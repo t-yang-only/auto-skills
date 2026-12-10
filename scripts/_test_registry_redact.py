@@ -1,24 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-_test_registry_redact.py — 登记库脱敏契约（codex 第 29 轮裁决 C：混合）
+_test_registry_redact.py — 登记库脱敏契约（字段级 fail-closed）
 ================================================================================
 
-契约
-----
-1. **局部遮蔽**：边界可完整判定的凭据只改命中那一段（`sk-…`、`glpat-…`、
-   `AKIA…`、`xoxo-…`、单行 Bearer、URL 的 userinfo、敏感 query 参数值、敏感赋值）。
-2. **字段级整条隐去**：已识别出凭据但值域不可可靠界定的整个字符串换成固定占位符
-   （PEM 头、跨行赋值、引号未闭合、裸 `user:pw@host`、只有解码后才显形的凭据、
-   六轮后仍未收敛的编码）。
-3. **正常文本一字不动**：普通邮箱、`@alice`、SCP 远端、`example.com`、`80%`、
-   `%20`、`%FF`、无凭据信号的 `%0A`、`TASK-2026-12-01T09:14:02`。
-4. **两条不变量**：完整识别先于截断；`_redact` 幂等（事件流会二次处理）。
-5. **写入级不得绕行**：`register_event(project=…)` 的 name / purpose / key_points /
-   remote、目录 basename 别名，都必须脱敏后才进 project.json、两种索引与 profile.md。
-
-为什么要有第 5 条：只在 `_redact_tree` 那一层加强，事件文件会看着干净，而快照、
-索引与派生档案仍是原值——codex 把这条单列为「独立写入绕行」。
+契约（PR#9 三轮评审后定稿，与 sync_evolution 的外发边界同源）
+--------------------------------------------------------------
+1. **一个字段里只要发现任何凭据候选，整条隐去**；否则逐字符原样返回。
+   判定看四个变体：原文 / 去掉换行的拼行 / 同形字母折叠 / 百分号与 JSON 转义解码，
+   且这些变体要**组合**（解码后再拆行、折叠后再拼行都要查）。
+2. **不做局部遮蔽**：局部遮蔽被两轮评审证明不可收敛（多候选、块头带参数、跨行
+   authority、JWT 与邮箱同字段、重叠值域、全角冒号、同形字母，都会让「已遮蔽第一处」
+   掩盖掉第二处）。代价是含凭据的笔记整条不可读——这是有意的取舍。
+3. **正常文本一字不动**：普通邮箱、`@alice`、SCP 远端、`example.com`、`80%`、`%20`、
+   `%FF`、无凭据信号的 `%0A`、`TASK-…` 任务号、`key: documentation` 这类弱键笔记。
+4. **写入级不得绕行**：`register_event(project=…)` 的 name / purpose / key_points /
+   remote / remote_normalized、目录 basename 别名、嵌套字典的键、push 回执、
+   历史事件行，全部要过同一套规则。
+5. **幂等**：`_redact(_redact(x, n), n) == _redact(x, n)`；截断不得切断转义序列。
 
 跑法
 ----
@@ -27,6 +26,7 @@ _test_registry_redact.py — 登记库脱敏契约（codex 第 29 轮裁决 C：
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -132,6 +132,14 @@ FUNCTION_CASES = [
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
     ("https://host/a%20b?page=2", "https://host/a%20b?page=2", "普通 query 保留"),
 ]
+
+
+def _try_json(line: str) -> bool:
+    try:
+        json.loads(line)
+        return True
+    except Exception:
+        return False
 
 
 def tree_text(root: Path) -> str:
@@ -350,6 +358,55 @@ def main():
     norm = pr.normalize_remote("https://host/o/r.git?token=LEAKNORM")
     ck("normalized 无 query", "LEAKNORM" not in norm and "token" not in norm, norm)
     ck("normalized 保留仓库身份", norm == "host/o/r", norm)
+
+    # ---------------------------------------------------------------- T15 第三轮反例
+    section("T15 第三轮反例：解码+拆行组合、大写同形、嵌套敏感键、截断幂等")
+    ck("解码后才是拆行键", pr._redact("passw%0Aord=DEMO") == W, pr._redact("passw%0Aord=DEMO"))
+    ck("大写西里尔同形", pr._redact("p\u0410ssword=DEMO") == W,
+       pr._redact("p\u0410ssword=DEMO"))
+    tree15 = pr._redact_tree({"nm": {"password": "DEMO", "note": "普通说明"}})
+    nm15 = tree15.get("nm") or {}
+    ck("嵌套敏感字段名 → 值整条隐去", nm15.get("password") == W, nm15)
+    ck("同层普通字段不受影响", nm15.get("note") == "普通说明", nm15)
+    # 截断不得切断 `%XX`，且必须幂等
+    for lim in (5, 11, 17, 18, 20):
+        a = pr._redact("key: deployment%20notes", lim)
+        b = pr._redact(a, lim)
+        ck("截断幂等 lim=%d" % lim, a == b, "%r != %r" % (a, b))
+        ck("截断不留下半个转义 lim=%d" % lim,
+           not re.search(r"%[0-9A-Fa-f]?$", a), a)
+
+    # 调用方传 remote_normalized 时，project.json 的 repo 也要洗
+    section("T15b 写入级：调用方提供的 remote_normalized 不得原样进快照")
+    pr.register_event("note",
+                      project={"path": str(_WORK / "norm-project"),
+                               "top": str(_WORK / "norm-project"),
+                               "remote_normalized":
+                                   "https://host/o/r.git?token=LEAKRNORM"},
+                      name="归一化用例")
+    low2 = tree_text(_TMP).lower()
+    ck("快照里无 remote 凭据", "leakrnorm" not in low2)
+    ck("normalized 去掉 query", "token=" not in low2, low2[:200])
+
+    # U+2028 是合法 JSON 字符，清洗必须只按 LF 切行
+    section("T15c 事件清洗只按 LF 切，不拆坏含 U+2028 的记录")
+    evs15 = sorted(_TMP.rglob("events-*.jsonl"))
+    if evs15:
+        rec = json.dumps({"v": 1, "at": pr.now_iso(), "stage": "note", "pid": "u2028",
+                          "note": "ordinary\u2028*mask*password=DEMO"},
+                         ensure_ascii=False)
+        with evs15[0].open("a", encoding="utf-8") as fh:
+            fh.write(rec + "\n")
+        before_lines = len([x for x in evs15[0].read_text(encoding="utf-8").split("\n") if x])
+        st15 = pr.rebuild(scrub_events=True)
+        after = evs15[0].read_text(encoding="utf-8")
+        after_lines = len([x for x in after.split("\n") if x])
+        ck("清洗后行数不变（记录没被拆开）", after_lines == before_lines,
+           "%d -> %d" % (before_lines, after_lines))
+        ck("含 U+2028 的记录仍可解析",
+           all(_try_json(x) for x in after.split("\n") if x))
+        ck("清洗计数与失败数都上报",
+           "scrubbed_events" in st15 and "scrub_failed" in st15, st15)
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
