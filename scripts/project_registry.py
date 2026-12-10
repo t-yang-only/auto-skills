@@ -278,11 +278,60 @@ _PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _PASS_NAME + r"s?" + _KV)
 # 键名长度本来就不该有上限，判定标准也不该有两份。
 # 键名主干与下标**可任意交错**（`password[1000]` / `password["prod"]` /
 # `password[0]_prod` / `password[0]["prod"]`）。主干字符类与 `[` 不相交，每一处的
-# 走向是确定的，所以不会回溯爆炸；下标内容不含 `[` `]` 与换行、长度有界。
+# 走向是确定的，所以不会回溯爆炸。下标**长度不设上限、允许任意深度嵌套**：
+# 旧写法 `{0,32}` + 禁嵌套两条上限各自都能被绕过（codex/agy 第二十九轮：
+# `user[credentials[password]][123456]=` 与 33 位下标整条漏判）。上限本身
+# 就是缺陷，不是「再放宽一点」——改用成对扫描，代价只与括号个数成正比。
 # 主干必须以 `+` 起头：写成 `*` 会匹配空串，扫描循环在原地打转。
 # 早先把 `[` `]` 放进主干字符类，导致引号下标整条漏判（codex/agy 第二十八轮）。
-_KEY_RUN_RE = re.compile(
-    r"[A-Za-z0-9_.\-]+(?:\[[^\[\]\n]{0,32}\][A-Za-z0-9_.\-]*)*")
+def _subscript_end(text: str, j: int, limit: int) -> int:
+    """`j` 指向 `[`，返回配对 `]` 的下标；不配对或越过 `limit` 返回 -1。
+
+    任意深度嵌套按层数配对（用 `str.find` 跳到下一个方括号，C 速度），
+    每一轮至少前进一个括号，所以不会出现「长度上限」那一类漏判。
+    """
+    depth = 0
+    k = j
+    while k < limit:
+        lb = text.find("[", k + 1, limit)
+        rb = text.find("]", k + 1, limit)
+        if rb < 0:
+            return -1
+        if lb >= 0 and lb < rb:
+            depth += 1
+            k = lb
+            continue
+        if depth == 0:
+            return rb
+        depth -= 1
+        k = rb
+    return -1
+
+
+def _key_run_end(text: str, i: int) -> int:
+    """从 `i` 起吃掉一个完整键名，返回结束位置（不含）。
+
+    主干字符与 `[...]` 下标任意交错；换行是硬边界；下标不配对时键名停在
+    `[` 之前（与旧正则同口径）。必须以主干字符起头（否则返回 `i`）。
+    """
+    n = len(text)
+    nl = text.find("\n", i)
+    limit = n if nl < 0 else nl
+    j = i
+    while j < limit and text[j] in _ID_CHARS:
+        j += 1
+    if j == i:
+        return i
+    while j < limit:
+        if text[j] != "[":
+            break
+        close = _subscript_end(text, j, limit)
+        if close < 0:
+            break
+        j = close + 1
+        while j < limit and text[j] in _ID_CHARS:
+            j += 1
+    return j
 # 键名之后允许「包裹符 + 下标闭括号」再跟分隔符：`**password**:` / `cfg["password"]=` /
 # `“password”:` 都算同一个键名（与 `_KV` 同口径）。
 _KEY_SEP_RE = re.compile(
@@ -334,19 +383,18 @@ def _iter_key_assignments(text: str):
                 and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS):
             i += 3
             continue
-        m = _KEY_RUN_RE.match(text, i)
-        if not m:
-            i += 1
-            continue
-        j = m.end()
-        if not _key_start_ok(text, i):
-            # 标识符中间：这一段的最大串里所有位置都是中间位置，整段跳过。
-            i = j
+        start = i
+        j = _key_run_end(text, start)
+        if j <= start:
+            i = start + 1
             continue
         i = j
+        if not _key_start_ok(text, start):
+            # 标识符中间：这一段的最大串里所有位置都是中间位置，整段跳过。
+            continue
         s = _KEY_SEP_RE.match(text, j)
         if s:
-            yield m.group(0), s.end()
+            yield text[start:j], s.end()
 
 # query 参数边界：`&键=` 形态。裸 `pass` 的值在第一个「& + 参数名 + =」处截断，
 # 否则 `?pass=true&v2=1` 的下一个参数会被并进值（agy 第二十轮非阻断观察 2）。
@@ -383,7 +431,7 @@ _CONFUSABLE.update({ord(k): ord(v) for k, v in zip("ΖΗΙΜΝΒΧϹ", "ZHIMNBXC
 # 的东西」的写法，codex 第二十七轮阻断 3 实测整条漏判。
 _INVISIBLE_RE = re.compile(
     "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f"
-    "\u202a-\u202e\u2060-\u2065\u206a-\u206f\u3164\ufe00-\ufe0f"
+    "\u202a-\u202e\u2060-\u206f\u3164\ufe00-\ufe0f"
     "\ufeff\uffa0\ufff9-\ufffb"
     # 补充平面：标签字符 U+E0000-E007F 与变体选择符补充 U+E0100-E01EF
     # （codex 第二十八轮阻断 4：`pa\U000e0100ssword=` 整条漏判）。
@@ -802,6 +850,14 @@ _ENC_SEP_ASSIGN_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9%])\s*[\"'`({（【〔［｛〈《「『!/*:~+]*" + _CRED_NAME + r"s?"
     + _ENC_SEP_KV + r"\s*(?P<val>\S+(?:[^\S\r\n]+\S+)*)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
+# 前瞻只看到分隔符之后这么远。**必须有限**：`_ENC_SEP_ASSIGN_RE` 的
+# 惰性前缀 + 多分支强键在「同一种标点长聚簇」上是平方级，`search` 又对每个
+# 分隔符扫一遍整条尾巴，两者相乘就是 O(K*M^2)（agy 第二十九轮：3012 个下划线
+# 要 5.7 秒、711 字符的组合输入要 6.3 秒）。真正的强键赋值紧贴分隔符，512 字符
+# 已是极宽松的上界；超出窗口时返回 False（继续掩码），而整体判定另有
+# `_scan_candidates` 在**未掩码全文**上扫，所以窗口不会变成漏判通道。
+_ENC_SEP_WINDOW = 512
 # 分隔符之后紧跟另一个 URL 且带强键 query（agy 第二十一轮非阻断观察 2）：
 # `{"url":"https://h/#docs;https://other/?token=LEAK"}` 里引号内的 `;` 后面是独立 URL，
 # 不是文档锚点，掩码必须在这里终止，否则后面的 `?token=` 被整段抹掉而漏判。
@@ -828,7 +884,7 @@ def _enc_sep_tail_hit(rest: str) -> bool:
     # 只看**第一个非空白词元**会漏掉「键名与分隔符之间有空格」的写法
     # （`page=1&dbpassword = hunter.`，agy 第二十五轮阻断 1）：词元在 `=` 之前就断了。
     # 改成扫整行（不跨行）：`\s*` 会在 `_QUERY_CRED_TAIL` 里吃掉那段空格。
-    head = rest.split("\n", 1)[0]
+    head = rest[:_ENC_SEP_WINDOW].split("\n", 1)[0]
     return bool(head and _QUERY_CRED_RE.search(head))
 
 
@@ -842,19 +898,33 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
     而不是锚点，一律当独立赋值——原来只有引号被特判，其余会被截成空串放行
     （agy 第十九轮阻断 1）。
     """
+    # 前瞻的窗口口径（第二十九轮修）：
+    #   · 一次看得完：正常判；
+    #   · 看不完、且窗口里连空白都没有 ⇒ **按有候选处理**（fail-closed）。
+    #     不能因为「够不着」就把整段当锚点掩掉：片段一旦被掩码，窗口之外的强键
+    #     在全文扫描里同样看不见，窗口就成了漏判通道（T42-C0 实测漏判）。
+    #     返回 True 只会让掩码提前终止，全文扫描照旧能看见后面的内容。
+    #     这一条同时把聚簇输入挡在重正则之外：`[`/`]`/`_` 长串没有空白，第一次
+    #     前瞻就返回 True，既不错判也不耗时（实测 4000 字符 0.07~0.14 秒）。
+    if len(rest) > _ENC_SEP_WINDOW:
+        if re.search(r"\s", rest[:_ENC_SEP_WINDOW]):
+            rest = rest[:_ENC_SEP_WINDOW]
+        else:
+            return True
+    # 窗口里没有 ASCII 字母 ⇒ 不可能含键名（强键都是英文词），直接放行。
+    if not _ASCII_LETTER_RE.search(rest):
+        return False
     m = _ENC_SEP_ASSIGN_RE.match(rest)
-    if not m:
-        # 片段前缀带路由段（`#ref/password=` / `#/v1/password=` / `#ref:password=` /
-        # `#ref+password=`）时首字符不是键名，`match` 失配 ⇒ 整段被抹成空格、下游
-        # 完全失明（agy 第二十六轮阻断 4）。同一条式在整段里搜一次；值判定不变，
-        # 文档锚点（`#sections/token:overview`）仍按普通英文词放行。
-        m = _ENC_SEP_ASSIGN_RE.search(rest)
     if not m:
         # 键名带下标（`password[1000]=` / `password["prod"]=`）时 `_CRED_NAME` 的主干
         # 匹配不上，同样整段被抹、下游失明（codex 第二十八轮阻断 2）。改用线性扫描 +
         # `_is_sensitive_key_name`，值判定与上面逐字同口径，文档锚点仍按普通词放行。
         for _k, _vend in _iter_key_assignments(rest):
-            if not _is_sensitive_key_name(_k):
+            # 裸 `pass` 系键名（`dbpass` / `pass`）走 `_is_bare_pass_key_name`：
+            # 强键名判定不含裸 `pass`，只认前者会把 `#ref/dbpass=` 这类
+            # 「片段路由前缀 + 裸 pass」形状漏掉（T39-F2 回归）。
+            if not (_is_sensitive_key_name(_k)
+                    or _is_bare_pass_key_name(_k)):
                 continue
             _v, _ = _value_run(rest, _vend)
             if _v[:1] and _v[:1] in _ENC_SEP_STOPS:
@@ -884,7 +954,10 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
     # 文档锚点（`token:overview#details`）每一段都是普通英文单词，仍然放行。
     # 先解码：编码子锚点 `%23details` 解出来才是 `#`，否则「字面分号 + 编码子锚点」的组合
     # 会被误伤（agy 第二十轮非阻断观察 1）。
-    val = unquote(val)
+    # 与下面回退分支同口径：`&#35;` 解出来才是 `#`，不解就按 `#` 切段，
+    # `overview&#35;details` 会切成 `overview&` / `35;details` 两段非纯词，
+    # 文档锚点被误隐（agy 第二十九轮阻断 4）。
+    val = _HTML_REF_RE.sub(_html_ref_text, unquote(val))
     # 段判定：段内**每个**空白分隔的令牌都必须是普通英文单词才算文档锚点。
     #   · `token:overview see the docs`（锚点后跟散文）仍放行；
     #   · `secret DemoOnly42` 里 `DemoOnly42` 带数字 → 判独立赋值（观察 1）。
@@ -1207,7 +1280,10 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         _prose_k = any(ch.isspace() for ch in _kname)
         if not _is_prose_value(_value_run(wl, _vend)[0], allow_period=_prose_k):
             return True
-    for m in _PASS_KEY_RE.finditer(wl):
+    # 预筛：`_PASS_KEY_RE` 的惰性前缀在同一种标点长聚簇上是平方级
+    # （`[` 聚簇 n=2000 单次 23ms、n=4000 约 92ms，乘上变体数就是几秒）。
+    # 它只能命中含 `pass` 的键名，所以先做一次子串预筛：没有 `pass` 就不可能命中。
+    for m in (_PASS_KEY_RE.finditer(wl) if "pass" in wl.lower() else ()):
         v, _vpos = _value_run(wl, m.end())
         if not v:
             continue
@@ -1391,6 +1467,25 @@ def _redact(text: Any, limit: int = 0) -> str:
                     chain.append((_d, _dp))
                     chain.append((_e, _ep))
                     chain.append((_f, _fp))
+            # 收敛轮（agy 第二十九轮阻断 6）：两轮展开接不住三层嵌套（折行拆开实体、
+            # 实体又拆出新的换行实体）。从「已变换得最深」的那份继续跑同一条流水线，
+            # 跑到不动点为止；`password=` 这种形状 2~3 轮内必然出现。
+            # 不做无上限循环，也不在手写轮次上加第四轮——那只是把边界从 2 推到 4。
+            _cs, _cp = chain[-1]
+            for _ in range(8):
+                # 必须走「吃掉续行反斜杠」的那一支：解码可能造出**换行**（`&NewLine;`），
+                # 而换行前面常常还有一个续行反斜杠（`pass\` + 换行 + `word=`）。
+                # 只走 `_flat_checked` 会留下裸反斜杠，拼不出 `password`（agy 阻断 6 的另一半）。
+                _g1, _gp1 = _flat_bs_checked(_cs, _cp)
+                _g2, _gp2 = _dec_conv(_g1, _gp1)
+                _g3, _gp3 = _strip_invisible_tracked(_g2, _gp2)
+                if len(_gp3) != len(_g3):
+                    raise ValueError("chain converge mismatch")
+                _g3 = _g3.translate(_CONFUSABLE)
+                if _g3 == _cs:
+                    break
+                chain.append((_g3, _gp3))
+                _cs, _cp = _g3, _gp3
         return [(s, prot), (flat, flat_prot), (conf, prot), (conf_flat, conf_flat_prot),
                 (masked_flat, masked_flat_prot), (conf_masked_flat, conf_masked_flat_prot),
                 (inv, inv_prot), (inv_flat, inv_flat_prot),
@@ -1660,11 +1755,39 @@ _SAFE_KEY_SUFFIXES = frozenset({
 # 末尾复数 `tokens` 无后缀可查）。**只对 `tokens` 生效**：`cached_token` / `used_token` /
 # `input_secret` / `max_password` 这类「计数前缀 + 强键」是真凭据字段名（agy 第二十轮阻断 1）。
 # `auth` / `access` / `db` 这类前缀一律不放行。
+# 命中之后的尾巴是**派生词**时不是凭据语义：`tokenizer` / `tokenized` /
+# `secretary` / `secretion` 里的 `token` / `secret` 是另一个英文词的词根，
+# 不是键名本体（agy 第二十九轮阻断 3）。这是有界的英语派生后缀表，
+# 不是「再放宽一点」：凭据语义的键名（`password` / `api_key` / `secret`）
+# 永远不落在这些尾巴上。
+_SAFE_KEY_DERIVATIONS = frozenset({
+    "izer", "izers", "ize", "ized", "izes", "izing", "ization", "izations",
+    "ising", "isation", "isations", "ary", "aries", "ory", "ories",
+    "ion", "ions",
+})
 _SAFE_KEY_PREFIXES = frozenset({
     "max", "min", "total", "avg", "mean", "sum", "num", "count", "input",
     "output", "prompt", "completion", "cached", "used", "remaining", "budget",
     "limit", "daily", "monthly", "estimated", "estimate",
 })
+
+
+def _is_safe_key_tail(tok: str) -> bool:
+    """命中之后的尾巴是不是统计/版本/派生词（而不是凭据本体）。
+
+    三类都来自实测误伤（agy 第二十九轮阻断 3）：
+      · 统计后缀的复数：`token_counts` / `token_metrics`；
+      · 下标与版本尾段：`max_tokens[0]` / `max_tokens_v2`；
+      · 英文派生词：`tokenizer` / `secretary` / `secretion`。
+    空尾巴（强键就是键名末尾或整名）不算豁免。
+    """
+    if not tok:
+        return False
+    if tok in _SAFE_KEY_SUFFIXES or tok in _SAFE_KEY_DERIVATIONS:
+        return True
+    if tok.endswith("s") and tok[:-1] in _SAFE_KEY_SUFFIXES:
+        return True
+    return False
 
 
 def _key_occurrence_exempt(joined: str, spans, start: int, end: int,
@@ -1690,10 +1813,14 @@ def _key_occurrence_exempt(joined: str, spans, start: int, end: int,
             prev_tok = joined[ts:te]
         if ts >= end and not next_tok:
             next_tok = joined[ts:te]
-    if post:
-        return post in _SAFE_KEY_SUFFIXES
-    if next_tok:
-        return next_tok in _SAFE_KEY_SUFFIXES
+    # 尾巴不安全**不等于**这个键名就是凭据：`max_tokens[0]` 的尾巴是下标 `0`、
+    # `prompt_tokens_cached` 的尾巴是 `cached`，它们靠下面「`tokens` + 安全前缀」那条
+    # 豁免（agy 第二十九轮阻断 3）。所以这里只能「命中就豁免」，不能命中就返回 False——
+    # 提前 return 会让前缀规则永远不可达（原来 `max_tokens[0]` 就是这样被误隐的）。
+    if post and _is_safe_key_tail(post):
+        return True
+    if next_tok and _is_safe_key_tail(next_tok):
+        return True
     if hit_text != "tokens":
         return False
     if pre:
