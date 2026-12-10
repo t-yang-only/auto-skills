@@ -303,7 +303,31 @@ def _jwt_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _has_candidate(s: str) -> bool:
+def _block_body(s: str, header_end: int, limit: int = 200) -> List[str]:
+    """取 YAML 块标量的正文：只收**缩进比键名更深**的连续行。
+
+    两个必须一起满足的点（PR#9 第八轮）：
+      · 正文可能很长，不能只看前 3 行（第 4 行的令牌曾漏判）；
+      · 缩进回到同级就结束，否则 `auth: |-\n  documentation\nrelease-2026:` 会把
+        后面的正常字段当成正文。
+    """
+    line_start = s.rfind("\n", 0, header_end) + 1
+    head = s[line_start:header_end]
+    header_indent = len(head) - len(head.lstrip(" "))
+    body: List[str] = []
+    for ln in s[header_end:].split("\n")[1:]:
+        if not ln.strip():
+            continue
+        indent = len(ln) - len(ln.lstrip(" "))
+        if indent <= header_indent:
+            break
+        body.append(ln.strip())
+        if len(body) >= limit:
+            break
+    return body
+
+
+def _has_candidate(s: str, allow_weak: bool = True) -> bool:
     """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。"""
     if not s:
         return False
@@ -311,10 +335,10 @@ def _has_candidate(s: str) -> bool:
             or _URL_USERINFO_RE.search(s) or _BARE_USERINFO_RE.search(s)
             or _QUERY_STRONG_RE.search(s) or _STRONG_KEY_RE.search(s)):
         return True
-    for m in _QUERY_WEAK_RE.finditer(s):
+    for m in (_QUERY_WEAK_RE.finditer(s) if allow_weak else ()):
         if _looks_like_secret_value(m.group(1)):
             return True
-    for m in _WEAK_KEY_RE.finditer(s):
+    for m in (_WEAK_KEY_RE.finditer(s) if allow_weak else ()):
         vs, ve, ok = _bounded_value(s, m.end())
         if ve > vs:
             if _looks_like_secret_value(s[vs:ve]):
@@ -329,11 +353,11 @@ def _has_candidate(s: str) -> bool:
     # 弱键 + 块标量：值在块正文里。按正文形态判——`key: |-\n  documentation` 是
     # 正常笔记，不能一见到块头就整条隐去；正文里像凭据才隐。
     for m in _WEAK_BLOCK_RE.finditer(s):
-        body = [ln.strip() for ln in s[m.end():].split("\n")[1:] if ln.strip()][:3]
+        body = _block_body(s, m.end())
         if any(_looks_like_secret_value(x) or _has_candidate(x) for x in body):
             return True
     # 裸 `pass` 赋值：只有值像凭据才算
-    for m in _PASS_KEY_RE.finditer(s):
+    for m in (_PASS_KEY_RE.finditer(s) if allow_weak else ()):
         if _looks_like_secret_value(m.group(1)):
             return True
     return bool(_jwt_spans(s))
@@ -366,20 +390,23 @@ def _redact(text: Any, limit: int = 0) -> str:
     if not converged:
         return _trim_placeholder(limit)
 
-    def _variants(s: str) -> List[str]:
-        """一个文本的全部判定变体：原文 / 去换行拼行 / 同形折叠 / 两者叠加。
+    def _variants(s: str) -> List[Tuple[str, bool]]:
+        """判定变体：(文本, 是否允许弱键判定)。
 
         必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
-        `p\u0410ssword` 折叠后才认得出来——只查「解码」或只查「折叠」都会漏。
+        `p\u0410ssword` 折叠后才认得出来。
+        但「去换行」变体**不做弱键判定**：`auth: documentation\n2026 release` 抹平后
+        会变成 `documentation2026`，看起来像令牌，而它只是两行正常文字。
         """
         flat = re.sub(r"\r?\n\s*", "", s)
         conf = s.translate(_CONFUSABLE)
-        return [s, flat, conf, re.sub(r"\r?\n\s*", "", conf)]
+        return [(s, True), (flat, False), (conf, True),
+                (re.sub(r"\r?\n\s*", "", conf), False)]
 
-    variants: List[str] = []
+    variants: List[Tuple[str, bool]] = []
     for base in (raw, dec):
         variants.extend(_variants(base))
-    if any(_has_candidate(v) for v in variants):
+    if any(_has_candidate(v, allow_weak=weak) for v, weak in variants):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
@@ -701,6 +728,16 @@ def _atomic_write(path: Path, text: str) -> bool:
         return False
 
 
+def _registry_lock() -> "_FileLock":
+    """注册库级的跨进程锁：追加、轮转、历史清洗共用同一把。
+
+    为什么不能用「按文件」的锁：清洗是「枚举 → 逐文件清洗」，轮转若在枚举之后把
+    活跃文件搬进 history，新建的归档不在本轮列表里，这一轮就会以「无需清洗」收尾，
+    明文留在归档里（PR#9 第八轮）。全局锁让清洗期间不可能发生追加/轮转。
+    """
+    return _FileLock(registry_dir() / "events")
+
+
 def _lock_path(path: Path) -> Path:
     """锁文件放系统临时目录（按目标路径哈希命名），不往私有库里塞 `.lock`。"""
     h = hashlib.sha1(str(Path(path).resolve()).lower().encode("utf-8")).hexdigest()[:12]
@@ -762,7 +799,7 @@ def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(obj, ensure_ascii=False, sort_keys=False) + "\n"
-        with _FileLock(path):
+        with _registry_lock():
             return _append_line_locked(path, line)
     except Exception as e:
         _note_error("append_jsonl(%s)" % path.name, e)
@@ -865,7 +902,7 @@ def _rotate_events_if_needed(pdir: Path, ep: Path) -> None:
         # 把先归档的那整份历史吃掉；link 遇已存在会抛 FileExistsError，换序号再来。
         # link+unlink 必须与清洗/追加互斥：否则清洗刚替换完的文件会被搬进 history，
         # 未清洗的旧副本留在那里，原路径被重建——凭据仍在磁盘上。
-        with _FileLock(ep):
+        with _registry_lock():
             linked = False
             for _ in range(50):
                 try:
@@ -2120,15 +2157,12 @@ def _scrub_event_files() -> Tuple[int, int]:
     failed = 0
     try:
         root = registry_dir()
-        # 固定点循环：轮转可能在枚举之后把「待清洗的活跃文件」搬进 history 的新文件名，
-        # 那一份不在本轮列表里。再扫一轮就能覆盖，直到某一轮没有任何文件需要清洗。
-        dirty = 0
-        for _pass in range(8):
-            dirty = 0
+        # 整段持有全局锁：期间不会再发生追加/轮转，枚举与文件系统保持一致，
+        # 一轮即可覆盖全部事件文件（含 history/）。
+        with _registry_lock():
             for p in sorted(root.rglob("events-*.jsonl")):
                 try:
-                    with _FileLock(p):
-                        file_changed, bad_lines, ok = _scrub_one_event_file(p)
+                    file_changed, bad_lines, ok = _scrub_one_event_file(p)
                 except Exception:
                     failed += 1
                     continue
@@ -2136,14 +2170,7 @@ def _scrub_event_files() -> Tuple[int, int]:
                 if not ok:
                     failed += 1
                     continue
-                if file_changed:
-                    dirty += 1
-                    rewritten += file_changed
-            if not dirty:
-                break
-        if dirty:
-            # 八轮之后仍有文件在变：说明并发写入持续发生，本轮清洗不算完整，必须报出来。
-            failed += 1
+                rewritten += file_changed
     except Exception:
         failed += 1
     return rewritten, failed
