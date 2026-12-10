@@ -1173,7 +1173,7 @@ def main():
        == {"nm": {"DBPassword": W}})
 
     _orig_enc = pr._enc_sep_hides_credential
-    pr._enc_sep_hides_credential = lambda rest: False
+    pr._enc_sep_hides_credential = lambda rest, literal=False: False
     try:
         m_enc = pr._redact('https://h/#docs%3Bpassword="DemoOnly42"')
     finally:
@@ -1182,6 +1182,153 @@ def main():
        m_enc == 'https://h/#docs%3Bpassword="DemoOnly42"', repr(m_enc))
     ck("M4 还原后编码分隔符守卫仍生效",
        pr._redact('https://h/#docs%3Bpassword="DemoOnly42"') == W)
+
+    # ---------------------------------------------------------------- T30 第二十轮
+    section("T30 第二十轮契约：结构符开头的值 / 字面分号后等号赋值 / 字段名逐处命中 / "
+            "裸 pass 连写前缀")
+
+    # ---- K1 agy 阻断一：值以结构符开头（引号 / 反引号 / YAML 块头 / # / < / ,）必须判 ----
+    k1 = ('https://h/#docs%3Bpass: |-\n  S3cr3tP@ss',
+          'https://h/#docs%3Bpassword: |-\n  S3cr3tP@ss',
+          '{"url":"https://h/#docs;pass: |-\n  S3cr3tP@ss"}',
+          'https://h/#docs%3Bpassword=`DemoOnly42`',
+          'https://h/#docs%3Bpassword=#DemoOnly42')
+    for i, raw in enumerate(k1):
+        ck("K1-%d 结构符开头的值整条隐去" % i, pr._redact(raw) == W, repr(pr._redact(raw)))
+        ck("K1-%d _redact_tree 同样隐去" % i,
+           pr._redact_tree({"note": raw})["note"] == W,
+           repr(pr._redact_tree({"note": raw})))
+
+    # ---- K2 agy 阻断二：字段名必须逐处命中，豁免只认完整词 ----
+    for k in ("token_id_secret", "token_type_secret", "token_identity",
+              "auth_token", "access_token"):
+        ck("K2 真凭据字段名 %s 整条隐去" % k,
+           pr._redact_tree({"nm": {k: "abc123def456789"}}) == {"nm": {k: W}},
+           pr._redact_tree({"nm": {k: "abc123def456789"}}))
+    k2_keep = ({"nm": {"token_id": "abc"}},
+               {"route": {"max_tokens": 4096, "total_tokens": 1200}},
+               {"route": {"input_tokens": 10, "prompt_tokens": 20}},
+               {"nm": {"token_count": 1200}},
+               {"nm": {"keyboard": "us"}})
+    for i, obj in enumerate(k2_keep):
+        ck("K2-%d 统计字段原样" % i, pr._redact_tree(obj) == obj, pr._redact_tree(obj))
+
+    # ---- K3 agy 阻断三：裸 pass 连写前缀双向 ----
+    for k in ("dbpass", "DBPass", "dbPass"):
+        ck("K3 裸 pass 连写字段名 %s 按值形态隐去" % k,
+           pr._redact_tree({"nm": {k: "S3cr3tP@ss"}}) == {"nm": {k: W}},
+           pr._redact_tree({"nm": {k: "S3cr3tP@ss"}}))
+    ck("K3 裸 pass 列表值同样按值形态隐去",
+       pr._redact_tree({"nm": {"dbpass": ["S3cr3tP@ss"]}}) == {"nm": {"dbpass": W}},
+       pr._redact_tree({"nm": {"dbpass": ["S3cr3tP@ss"]}}))
+    for raw in ("dbpass=S3cr3tP@ss", "DBPass=S3cr3tP@ss"):
+        ck("K3 自由文本 %s 整条隐去" % raw, pr._redact(raw) == W, repr(pr._redact(raw)))
+    for i, raw in enumerate(("tests_pass: 352/352",
+                             "tests_pass: v1.2.3-rc1",
+                             "bypass: 0",
+                             '{"verify":{"pass":true,"tests_pass":"352/352",'
+                             '"pass_rate":"100%"}}')):
+        ck("K3-%d 统计/散文原样（%s）" % (i, raw[:24]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
+    # ---- K4 agy 阻断四：引号内字面分号后的等号赋值不给散文豁免 ----
+    k4 = ('{"url":"https://h/#docs;api_key=myplainsecretkey"}',
+          '{"url":"https://h/#docs;password=secretword"}')
+    for i, raw in enumerate(k4):
+        ck("K4-%d 引号内字面分号 + 等号赋值整条隐去" % i,
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：冒号写法仍是文档锚点，必须原样保留（PR#9 第十六轮 B）。
+    ck("K4 对照：引号内字面分号 + 冒号锚点原样保留",
+       pr._redact('"https://docs.example/guide#sections;token:overview"')
+       == '"https://docs.example/guide#sections;token:overview"',
+       repr(pr._redact('"https://docs.example/guide#sections;token:overview"')))
+
+    # ---- 落盘：泄漏类与保留类都要有 JSONL 断言 ----
+    pr.register_event("note", project={"path": str(_WORK / "r20-leak")},
+                      note='{"url":"https://h/#docs;api_key=myplainsecretkey"}')
+    pr.register_event("note", project={"path": str(_WORK / "r20-keep")},
+                      note="tests_pass: 352/352")
+    pr.register_event("note", project={"path": str(_WORK / "r20-name")},
+                      nm={"token_id_secret": "abc123def456789"})
+    ev_leak = _events_for("r20-leak")
+    ck("落盘：引号内字面分号 + 等号赋值的 note 变成占位",
+       [e.get("note") for e in ev_leak] == [W], [e.get("note") for e in ev_leak][:1])
+    ck("落盘：明文没进事件",
+       "myplainsecretkey" not in json.dumps(ev_leak, ensure_ascii=False))
+    ev_keep = _events_for("r20-keep")
+    ck("落盘：tests_pass 统计原样",
+       [e.get("note") for e in ev_keep] == ["tests_pass: 352/352"],
+       [e.get("note") for e in ev_keep][:1])
+    ev_name = _events_for("r20-name")
+    ck("落盘：token_id_secret 整棵子树与期望逐字相等",
+       [(e.get("nm") or {}) for e in ev_name] == [{"token_id_secret": W}],
+       [(e.get("nm") or {}) for e in ev_name])
+
+    # ---- R 已定案残余：必须仍然不判（不能被后续补丁顺手改掉） ----
+    for i, raw in enumerate(('https://h/#docs%3Btoken=abcdefghijklmnop',
+                             'mailto:LEAKPW123@10.1.2.3',
+                             'https://h/#docs%3Bdb_api_key=documentation',
+                             'my_AKIAQAZWSXEDCRFVTGBH',
+                             'aws_AKIAQAZWSXEDCRFVTGBH')):
+        ck("R%d 已定案残余仍不判（%s）" % (i, raw[:30]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+    ck("R5 台账：ASIAPACIFICREGION001_DEV 当前仍被误伤（已知误报，agy 非阻断观察）",
+       pr._redact("ASIAPACIFICREGION001_DEV") == W,
+       repr(pr._redact("ASIAPACIFICREGION001_DEV")))
+
+    # ---- G 回归锚点：上一轮已绿的形状不许退化 ----
+    for i, raw in enumerate(('https://docs.example/guide#token:overview',
+                             'https://docs.example/guide#sections%3Btoken:overview',
+                             '"https://docs.example/guide#sections;token:overview"',
+                             'shortcut key: Ctrl-Shift-P',
+                             'key: abc123def456789',
+                             'inASIAPACIFICREGION001',
+                             'mailto:alice2026@example.com')):
+        ck("G%d 保留锚点不退化（%s）" % (i, raw[:30]),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+    for i, raw in enumerate(('https://h/#docs;password=LEAKSEMI1',
+                             'https://h/#docs%3Bpassword="DemoOnly42"',
+                             'https://h/#docs%3BdbPassword=DemoOnly42',
+                             '{"url":"https://h/#docs;password=DemoOnly42"}',
+                             'pass: |-\n  S3cr3tP@ss',
+                             'AKIAQAZWSXEDCRFVTGBH')):
+        ck("G%d 隐去锚点不退化（%s）" % (i, raw[:30]),
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- M 变异自检：守卫被换成恒假时，本节用例必须变红 ----
+    _orig_name2 = pr._is_sensitive_key_name
+    pr._is_sensitive_key_name = lambda key: False
+    try:
+        m_name2 = pr._redact_tree({"nm": {"token_id_secret": "abc123def456789"}})
+    finally:
+        pr._is_sensitive_key_name = _orig_name2
+    ck("M5 字段名守卫置恒假时 token_id_secret 原样落盘（证明 K2 不是自伤判据）",
+       m_name2 == {"nm": {"token_id_secret": "abc123def456789"}}, m_name2)
+    ck("M6 还原后逐处命中守卫仍生效",
+       pr._redact_tree({"nm": {"token_id_secret": "abc123def456789"}})
+       == {"nm": {"token_id_secret": W}})
+
+    _orig_shape = pr._any_secret_shaped
+    pr._any_secret_shaped = lambda obj: False
+    try:
+        m_shape = pr._redact_tree({"nm": {"dbpass": "S3cr3tP@ss"}})
+    finally:
+        pr._any_secret_shaped = _orig_shape
+    ck("M7 值形态守卫置恒假时 dbpass 原样落盘（证明 K3 不是自伤判据）",
+       m_shape == {"nm": {"dbpass": "S3cr3tP@ss"}}, m_shape)
+    ck("M8 还原后值形态守卫仍生效",
+       pr._redact_tree({"nm": {"dbpass": "S3cr3tP@ss"}}) == {"nm": {"dbpass": W}})
+
+    _orig_enc2 = pr._enc_sep_hides_credential
+    pr._enc_sep_hides_credential = lambda rest, literal=False: False
+    try:
+        m_enc2 = pr._redact('{"url":"https://h/#docs;api_key=myplainsecretkey"}')
+    finally:
+        pr._enc_sep_hides_credential = _orig_enc2
+    ck("M9 分隔符守卫置恒假时引号内等号赋值原样落盘（证明 K4 不是自伤判据）",
+       m_enc2 == '{"url":"https://h/#docs;api_key=myplainsecretkey"}', repr(m_enc2))
+    ck("M10 还原后分隔符守卫仍生效",
+       pr._redact('{"url":"https://h/#docs;api_key=myplainsecretkey"}') == W)
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
