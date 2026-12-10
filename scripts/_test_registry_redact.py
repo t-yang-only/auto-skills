@@ -2659,14 +2659,28 @@ def main():
        [x[:24] for x in _m65])
 
     # M66：驼峰变体允许插进转义序列内部（撤销守卫）。
+    # 第二十九轮给主分支补了 HTML 实体解码之后，这个锚点有**两道**守卫兜着：
+    # 驼峰守卫单独失效已经不再改变结果。判据因此分成两态——单独失效不误隐
+    # （说明实体解码独立生效），两者同时失效才误隐（说明两处都是必要守卫）。
+    _ANCHOR66 = "https://docs.example/guide#sections%3Btoken:overview&#35;details"
     _orig_guard = pr._CAMEL_ESCAPE_GUARD
     pr._CAMEL_ESCAPE_GUARD = re.compile(r"(?!)")
     try:
-        _m66 = pr._redact("https://docs.example/guide#sections%3Btoken:overview&#35;details")
+        _m66a = pr._redact(_ANCHOR66)
     finally:
         pr._CAMEL_ESCAPE_GUARD = _orig_guard
-    ck("M66 驼峰插进转义内部时文档锚点被误隐（证明该守卫不是自伤）",
-       _m66 == W, repr(_m66[:40]))
+    ck("M66 驼峰守卫单独失效时不误隐（实体解码已独立兜住该锚点）",
+       _m66a != W, repr(_m66a[:40]))
+    _orig_html66 = pr._html_ref_text
+    pr._CAMEL_ESCAPE_GUARD = re.compile(r"(?!)")
+    pr._html_ref_text = lambda m: m.group(0)
+    try:
+        _m66b = pr._redact(_ANCHOR66)
+    finally:
+        pr._CAMEL_ESCAPE_GUARD = _orig_guard
+        pr._html_ref_text = _orig_html66
+    ck("M66b 驼峰守卫与实体解码同时失效才误隐（两处都是必要守卫）",
+       _m66b == W, repr(_m66b[:40]))
 
     # M67：同形折叠去掉全角映射。
     _orig_conf = pr._CONFUSABLE
@@ -3065,6 +3079,132 @@ def main():
     ck("M80 实体解析变恒等时 T41-H0 变红（证明该解码是锚点放行的必要守卫）",
        _m80 != "https://docs.example/guide#sections%3Btoken:overview&#35;details",
        repr(_m80)[:70])
+
+    # ---------------------------------------------------------------- T42 第二十九轮补遗
+    section("T42 第二十九轮补遗：下标无界嵌套 / 聚簇耗时 / 前瞻窗口 / 键名豁免收敛 / "
+            "主分支实体 / 双向隔离符 / 链收敛")
+
+    # ---- 阻断 1：下标长度与嵌套被硬编码上限卡住（32 字符 + 禁嵌套） ----
+    for i, (_v, _why) in enumerate((
+            ("user[credentials[password]][123456]=M8kP3qZ9xL", "两级嵌套下标"),
+            ("user[password][" + "1" * 33 + "]=M8kP3qZ9xL", "33 位下标"),
+            ("password[012345678901234567890123456789012]=M8kP3qZ9xL", "纯数字 33 位"),
+            ("cfg[a[b[c[password]]]]=M8kP3qZ9xL", "四级嵌套"),
+            ('password["very_long_subscript_name_more_than_32_chars"]=M8kP3qZ9xL',
+             "长引号下标"))):
+        ck("T42-A%d 无界嵌套下标仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+    ck("T42-A5 有界的键名正则已删除（上限本身就是缺陷，不留双份）",
+       getattr(pr, "_KEY_RUN_RE", None) is None, getattr(pr, "_KEY_RUN_RE", None))
+    # 变异：把 32 字符有界正则装回去 → A0/A1 必须泄漏。
+    _old_run42 = re.compile(r"[A-Za-z0-9_.\-]+(?:\[[^\[\]\n]{0,32}\][A-Za-z0-9_.\-]*)*")
+    _orig_end42 = pr._key_run_end
+
+    def _bounded42(text, i):
+        m = _old_run42.match(text, i)
+        return m.end() if m else i
+
+    pr._key_run_end = _bounded42
+    try:
+        _m81a = pr._redact("user[credentials[password]][123456]=M8kP3qZ9xL")
+        _m81b = pr._redact("user[password][" + "1" * 33 + "]=M8kP3qZ9xL")
+    finally:
+        pr._key_run_end = _orig_end42
+    ck("M81 下标退回 32 字符有界正则时 T42-A0/A1 原样（证明无界扫描是唯一守卫）",
+       _m81a != W and _m81b != W, [repr(_m81a)[:36], repr(_m81b)[:36]])
+
+    # ---- 阻断 2：同一种标点长聚簇让单次正则退化成平方级（修复前 2.9~21 秒） ----
+    import time as _t42
+    _T42_LIMIT = 5.0
+    for i, (_why, _big) in enumerate((
+            ("开括号聚簇", "https://docs.example/%23&lrm;" + "[" * 3960 + "nothing"),
+            ("闭括号聚簇", "https://docs.example/%23" + "]" * 3960 + "nothing"),
+            ("点括号聚簇", "https://docs.example/%23" + "[.]" * 1320 + "nothing"),
+            ("下划线聚簇", "https://h/#" + "_" * 3000 + "x"),
+            ("下划线 + 换行", "https://h/#" + "_" * 1800 + "\n"),
+            ("编码分隔符 + 叹号", "https://h/#" + "%3B" * 100 + "!" * 400),
+            ("引号内分号 + 叹号", '"https://h/#' + ";" * 200 + "!" * 200 + '"'))):
+        _t0 = _t42.perf_counter()
+        _out42 = pr._redact(_big)
+        _dt = _t42.perf_counter() - _t0
+        ck("T42-B%d 聚簇原样返回且不超时（%s，%d 字符 < %.0fs）"
+           % (i, _why, len(_big), _T42_LIMIT),
+           _out42 == _big and _dt < _T42_LIMIT, "%.3fs" % _dt)
+
+    # ---- 前瞻窗口不得变成漏判通道：窗口之外的强键仍由全文扫描兜住 ----
+    _far42 = "https://h/#docs%3B" + "x" * 600 + "&password=M8kP3qZ9xL"
+    ck("T42-C0 前瞻窗口外（600 字符后）的强键仍被判（窗口不是漏判通道）",
+       pr._redact(_far42) == W, repr(pr._redact(_far42))[:70])
+    ck("T42-C1 前瞻窗口有上限（否则单次前瞻在聚簇上是平方级）",
+       isinstance(pr._ENC_SEP_WINDOW, int) and 0 < pr._ENC_SEP_WINDOW <= 1024,
+       pr._ENC_SEP_WINDOW)
+
+    # ---- 阻断 3：键名豁免收敛（派生词/复数/下标尾段不得被当成凭据语义） ----
+    for i, _v in enumerate((
+            "tokenizer: 32000", "tokenized: 4096", "secretary: 2026",
+            "secretary: Alice Chen", "secretion: 12", "token_counts: 1200",
+            "max_tokens[0]: 4096", "max_tokens_v2: 4096",
+            "prompt_tokens_cached: 1200", "bypass: 0", "tests_pass: 352/352")):
+        ck("T42-D%d 统计/派生/下标尾段不误伤（%s）" % (i, _v),
+           pr._redact(_v) == _v, repr(pr._redact(_v))[:70])
+    ck("T42-D11 但凭据语义的键名一个都不能放行（`password` / `dbpass` / `secrets`）",
+       all(pr._redact(_v) == W
+           for _v in ("password: M8kP3qZ9xL", "dbpass=M8kP3qZ9xL",
+                      "secrets=M8kP3qZ9xL", "api_keys=M8kP3qZ9xL")),
+       [repr(pr._redact(_v))[:20] for _v in ("password: x", "dbpass=x")])
+    # 变异：关掉尾巴豁免 → `token_counts` 必须重新被误隐。
+    # 靶子不能选 `max_tokens[0]`：它另有「`tokens` + 安全前缀」那条规则兜底，
+    # 单独关掉尾巴豁免它照样保留，证明不了这条豁免的必要性（本轮实测踩过）。
+    _orig_tail42 = pr._is_safe_key_tail
+    pr._is_safe_key_tail = lambda tok: False
+    try:
+        _m82 = pr._redact("token_counts: 1200")
+    finally:
+        pr._is_safe_key_tail = _orig_tail42
+    ck("M82 关掉尾巴豁免时 T42-D5 变红（复数后缀只靠这条豁免）", _m82 == W, repr(_m82)[:40])
+
+    # ---- 阻断 4：主分支也解 HTML 实体（否则文档锚点被误隐） ----
+    for i, (_v, _why) in enumerate((
+            ("https://docs.example/guide#token:overview&#35;details", "命名/数字实体"),
+            ("https://docs.example/guide#token:overview&num;details", "&num;"),
+            ('"https://docs.example/guide#sections;token:overview&#35;details"',
+             "引号内字面分号 + 实体"))):
+        ck("T42-E%d 文档锚点不因实体被误隐（%s）" % (i, _why),
+           pr._redact(_v) == _v, repr(pr._redact(_v))[:70])
+    _orig_html42 = pr._html_ref_text
+    pr._html_ref_text = lambda m: m.group(0)
+    try:
+        _m83 = pr._redact("https://docs.example/guide#token:overview&#35;details")
+    finally:
+        pr._html_ref_text = _orig_html42
+    ck("M83 实体解析变恒等时 T42-E0 变红（证明主分支解码是必要守卫）",
+       _m83 == W, repr(_m83)[:40])
+
+    # ---- 阻断 5：双向隔离符 U+2066-U+2069（比 U+2060/U+206A-F 更容易被漏掉） ----
+    for i, _cp in enumerate(("\u2066", "\u2067", "\u2068", "\u2069")):
+        _v = "pa" + _cp + "ssword=M8kP3qZ9xL"
+        ck("T42-F%d 双向隔离符 U+%04X 仍判" % (i, 0x2066 + i),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:40])
+
+    # ---- 阻断 6：变换链收敛（三层嵌套：折行拆实体、实体又拆出换行实体） ----
+    for i, (_v, _why) in enumerate((
+            ("pass\\&New&\nlrm;Line;word=M8kP3qZ9xL", "反斜杠 + 换行拆实体"),
+            ("p%26New&\nlrm;Line%3Bassword=M8kP3qZ9xL", "百分号拆实体"))):
+        ck("T42-G%d 三层嵌套仍判（%s）" % (i, _why),
+           pr._redact(_v) == W, repr(pr._redact(_v))[:60])
+
+    # ---- 回归：删掉全文 `search` 之后，路由前缀 + 裸 `pass` 仍要判 ----
+    ck("T42-H0 片段路由前缀 + 裸 pass 仍判",
+       pr._redact("https://portal.local/#ref/dbpass=M8kP3qZ9xL") == W,
+       repr(pr._redact("https://portal.local/#ref/dbpass=M8kP3qZ9xL"))[:60])
+    _orig_bare42 = pr._is_bare_pass_key_name
+    pr._is_bare_pass_key_name = lambda k: False
+    try:
+        _m84 = pr._redact("https://portal.local/#ref/dbpass=M8kP3qZ9xL")
+    finally:
+        pr._is_bare_pass_key_name = _orig_bare42
+    ck("M84 关掉裸 pass 判定时 T42-H0 原样（证明它在片段前瞻里是唯一守卫）",
+       _m84 != W, repr(_m84)[:40])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
