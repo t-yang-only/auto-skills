@@ -144,10 +144,14 @@ FUNCTION_CASES = [
      "auth: |-\n  documentation\nrelease-2026:", "块后面同级的正常字段不吞"),
     ("auth: documentation\n2026 release", "auth: documentation\n2026 release",
      "抹平换行不得把两行正常文字拼成令牌"),
+    # 块正文没有行数上限（note 上限 4000 字符，扫全量成本可忽略）
+    ("key: |-\n" + "  AAAA\n" * 200 + "  abc123def456789", W, "块正文第 201 行的令牌"),
     ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
     ("https://host/a%20b?page=2", "https://host/a%20b?page=2", "普通 query 保留"),
+    ("https://host/?key=language#section-2", "https://host/?key=language#section-2",
+     "query 弱键 + 普通值 + 片段"),
 ]
 
 
