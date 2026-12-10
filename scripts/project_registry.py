@@ -169,7 +169,11 @@ _KEY_SEP = r"[ \t_\-]"
 _STRONG_KEY = (r"(?:pass" + _KEY_SEP + r"*(?:word|wd)|secret|token|authorization"
                r"|api" + _KEY_SEP + r"*key|access" + _KEY_SEP + r"*token"
                r"|private" + _KEY_SEP + r"*token|client" + _KEY_SEP + r"*secret)")
-_WEAK_KEY = r"(?:auth|key)"
+# 弱键（`key` / `auth`）**不再参与判定**（codex 第 14 轮设计裁决）：同一份
+# `{"key":"abc123def456789"}` 可以是公开记录号，也可以是有效访问密钥，
+# 检测器无从区分——调长度、字符类别或熵阈值只能移动分界。因此通用文本与未知
+# 结构里的 `key` / `auth` 一律按普通字段语义处理，只有命中**可独立识别的凭据
+# 格式**（令牌 / PEM / Bearer / userinfo / JWT / 强键赋值）才整条隐去。
 # 键名后的分隔符：ASCII 与全角都认（中文输入下 `password：xxx` 是最自然的写法）。
 _KV = r"\s*[\"']?\s*[:=：＝]"
 
@@ -180,7 +184,6 @@ _TOKEN_RE = re.compile(
     re.I,
 )
 _STRONG_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _STRONG_KEY + _KV)
-_WEAK_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])" + _WEAK_KEY + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 _BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
 # userinfo 必须含**冒号**才算凭据：`ssh://git@host/org/repo` 只有用户名，是正常远端；
@@ -191,7 +194,6 @@ _URL_USERINFO_RE = re.compile(
 _QUERY_STRONG_RE = re.compile(
     r"(?i)[?&](?:pass(?:word|wd)?|secret|token|authorization|api[_-]?key"
     r"|access[_-]?token|private[_-]?token|client[_-]?secret)=[^&\s\"'#]+")
-_QUERY_WEAK_RE = re.compile(r"(?i)[?&]" + _WEAK_KEY + r"=([^&\s\"'#]+)")
 _BARE_USERINFO_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+:[^\s/\"'@:]+@"
     r"[A-Za-z0-9](?:[A-Za-z0-9\-.]*[A-Za-z0-9])?"
@@ -199,9 +201,6 @@ _BARE_USERINFO_RE = re.compile(
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 裸 `pass`：只有值像凭据才算（见 `_has_candidate`）。
 _PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
-# 弱键后跟 YAML 块标量（`key: |-`）：值在下一行，局部判定看不到。
-_WEAK_BLOCK_RE = re.compile(
-    r"(?im)(?<![A-Za-z0-9])" + _WEAK_KEY + r"\s*[\"']?\s*[:=：＝]\s*[|>][0-9+\-]*")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
     # 西里尔小写
@@ -217,7 +216,7 @@ _CONFUSABLE = str.maketrans({
 
 
 def _looks_like_secret_value(v: str) -> bool:
-    """弱键（`key`/`auth`）的值是否**像**凭据：够长、无空白、含数字或符号。"""
+    """裸 `pass` 的值是否**像**凭据：够长、无空白、含数字或符号。"""
     v = re.sub(r"%[0-9A-Fa-f]{2}", "", str(v or "").strip("\"'"))
     # YAML 块标记不是值：`auth: >-\n  deployment notes` 抹平换行后会变成 `>-deployment`，
     # 那个 `-` 曾让普通正文被当成令牌（第七轮反例）。
@@ -262,43 +261,6 @@ def _decode_all(s: str, rounds: int = 6) -> Tuple[str, bool]:
     return cur, _decode_round(cur) == cur
 
 
-def _bounded_value(s: str, pos: int) -> Tuple[int, int, bool]:
-    """从 `pos` 起找敏感赋值的值域（只用于弱键「像不像令牌」的判定）。"""
-    n = len(s)
-    i = pos
-    while i < n and s[i] in " \t":
-        i += 1
-    if i >= n:
-        return i, i, True
-    if s[i] in "\"'":
-        q = s[i]
-        j = i + 1
-        while j < n and s[j] not in "\r\n":
-            if s[j] == "\\":
-                j += 2
-                continue
-            if s[j] == q:
-                return i + 1, j, True
-            j += 1
-        return i, i, False
-    if s[i] in "\r\n":
-        k = i
-        while k < n and s[k] in "\r\n":
-            k += 1
-        return i, i, (k >= n)
-    j = i
-    # `#` 的语义取决于上下文：URL 里它是片段分隔符（`?key=language#section-2` 的
-    # `section-2` 不是值，第九轮）；普通/YAML 标量里 `#` 前面没有空白就仍是值的
-    # 一部分（`key: abc#123def456789` 是一个完整标量，第十轮）。
-    tail = s[:i].rsplit("\n", 1)[-1]
-    seg = tail.rsplit(" ", 1)[-1].rsplit("\t", 1)[-1]
-    in_url = "://" in seg
-    # 普通/YAML 标量里 `,` `;` 都是值的一部分（`key: abc;123def456789` 是一个标量，
-    # 第十一轮反例）；只有 URL 里的 `&`（查询分隔）与 `#`（片段）才截断值域。
-    stops = " \t\r\n" + ("&#" if in_url else "")
-    while j < n and s[j] not in stops:
-        j += 1
-    return i, j, True
 
 
 def _jwt_spans(text: str) -> List[Tuple[int, int]]:
@@ -329,26 +291,6 @@ def _jwt_spans(text: str) -> List[Tuple[int, int]]:
     return spans
 
 
-def _block_body(s: str, header_end: int) -> List[str]:
-    """取 YAML 块标量的正文：只收**缩进比键名更深**的连续行。
-
-    两个必须一起满足的点（PR#9 第八轮）：
-      · 正文可能很长，不能只看前 3 行（第 4 行的令牌曾漏判）；
-      · 缩进回到同级就结束，否则 `auth: |-\n  documentation\nrelease-2026:` 会把
-        后面的正常字段当成正文。
-    """
-    line_start = s.rfind("\n", 0, header_end) + 1
-    head = s[line_start:header_end]
-    header_indent = len(head) - len(head.lstrip(" "))
-    body: List[str] = []
-    for ln in s[header_end:].split("\n")[1:]:
-        if not ln.strip():
-            continue
-        indent = len(ln) - len(ln.lstrip(" "))
-        if indent <= header_indent:
-            break
-        body.append(ln.strip())
-    return body
 
 
 def _mask_url_fragments(s: str) -> str:
@@ -378,85 +320,33 @@ def _mask_url_fragments(s: str) -> str:
     return "\n".join(out)
 
 
-def _flatten_with_map(s: str) -> Tuple[str, List[int]]:
-    """抹平换行并给出位置映射：`gaps[i]` = 拼行第 i 个字符之前被删掉的换行数。
-
-    有映射才能只放行「**这一处**键名被换行打断」的形态：
-    `key: documentation\n2026 release\nA k\ney explains` 里后面那句 `k\ney`
-    不该给前面完整的 `key:` 放行（PR#9 第十三轮反例）。
-    """
-    chars: List[str] = []
-    gaps: List[int] = [0]
-    i, n = 0, len(s)
-    while i < n:
-        ch = s[i]
-        if ch in "\r\n":
-            i += 1
-            while i < n and s[i] in " \t":
-                i += 1
-            gaps[-1] += 1
-            continue
-        chars.append(ch)
-        gaps.append(0)
-        i += 1
-    return "".join(chars), gaps
 
 
-def _has_candidate(s: str, allow_weak: bool = True,
-                   gaps: Optional[List[int]] = None) -> bool:
-    """这个文本里有没有任何凭据候选（只看形态，不看结构信号）。
+def _has_candidate(s: str) -> bool:
+    """这个文本里有没有**可独立识别的**凭据候选。
 
-    `gaps` 非空表示 `s` 是抹平过换行的文本，此时弱键判定只接受「**这一处**键名
-    本身被换行打断」的形态（见 `_flatten_with_map`）。
+    契约（PR#9 第十五轮，按 codex 第 14 轮设计裁决改为「按明确凭据语义脱敏」）：
+      · 强信号（令牌格式 / PEM / Bearer / userinfo / JWT / **强键赋值**）→ 有就整条隐去。
+      · 弱键 `key` / `auth` **不再按值形状判定**：同一份 `{"key":"abc123def456789"}`
+        可以是公开记录号，也可以是有效访问密钥，检测器无从区分。代价是未知来源、
+        无格式特征的凭据可能留存，调用方需提供明确的字段语义。
+      · 裸 `pass` 仍按值形状判（codex 明确把这一项留在设计裁决范围之外）。
     """
     if not s:
         return False
     if (_TOKEN_RE.search(s) or _PEM_HDR_RE.search(s) or _BEARER_RE.search(s)
             or _URL_USERINFO_RE.search(s) or _BARE_USERINFO_RE.search(s)
-            or _QUERY_STRONG_RE.search(s) or _STRONG_KEY_RE.search(s)):
+            or _jwt_spans(s)):
         return True
-    # 弱键只扫「URL 片段已抹掉」的副本：`https://h/#opt&key=section2026` 里的
-    # `&key=` 属于片段，不是查询参数（PR#9 第十一轮反例）。
+    # 键赋值类只在「URL 片段已抹掉」的副本上扫：`https://docs.example/guide#token:overview`
+    # 的 `token:` 是文档锚点，不是凭据（PR#9 第十四轮反例）。
     wl = _mask_url_fragments(s)
-
-    def _weak_ok(m) -> bool:
-        if gaps is None:
+    if _QUERY_STRONG_RE.search(wl) or _STRONG_KEY_RE.search(wl):
+        return True
+    for m in _PASS_KEY_RE.finditer(wl):
+        if _looks_like_secret_value(m.group(1)):
             return True
-        head = re.split(r"[:=：＝&]", m.group(0), 1)[0]
-        start = m.start()
-        return any(gaps[j] for j in range(start + 1, min(start + len(head),
-                                                         len(gaps))))
-
-    for m in (_QUERY_WEAK_RE.finditer(wl) if allow_weak else ()):
-        if _weak_ok(m) and _looks_like_secret_value(m.group(1)):
-            return True
-    for m in (_WEAK_KEY_RE.finditer(wl) if allow_weak else ()):
-        if not _weak_ok(m):
-            continue
-        vs, ve, ok = _bounded_value(wl, m.end())
-        if ve > vs:
-            if _looks_like_secret_value(wl[vs:ve]):
-                return True
-        elif not ok:
-            # 值是空的、下一行还有内容（`key:\n  abc123def456789`）：按**下一行**的形态判，
-            # 不能只看「有下一行」就隐去——`key:\n  documentation` 是正常笔记。
-            rest = wl[m.end():].split("\n", 1)
-            nxt = rest[1].strip() if len(rest) > 1 else ""
-            if nxt and (_looks_like_secret_value(nxt) or _has_candidate(nxt)):
-                return True
-    # 弱键 + 块标量：值在块正文里。按正文形态判——`key: |-\n  documentation` 是
-    # 正常笔记，不能一见到块头就整条隐去；正文里像凭据才隐。
-    for m in _WEAK_BLOCK_RE.finditer(wl):
-        if not _weak_ok(m):
-            continue
-        body = _block_body(wl, m.end())
-        if any(_looks_like_secret_value(x) or _has_candidate(x) for x in body):
-            return True
-    # 裸 `pass` 赋值：只有值像凭据才算
-    for m in (_PASS_KEY_RE.finditer(wl) if allow_weak else ()):
-        if _weak_ok(m) and _looks_like_secret_value(m.group(1)):
-            return True
-    return bool(_jwt_spans(s))
+    return False
 
 
 def _trim_placeholder(limit: int) -> str:
@@ -486,25 +376,20 @@ def _redact(text: Any, limit: int = 0) -> str:
     if not converged:
         return _trim_placeholder(limit)
 
-    def _variants(s: str) -> List[Tuple[str, bool, Optional[List[int]]]]:
-        """判定变体：(文本, 是否允许弱键判定, 拼行映射)。
+    def _variants(s: str) -> List[str]:
+        """判定变体：原文 / 去掉换行的拼行 / 同形字母折叠 / 折叠后再拼行。
 
         必须**组合**而不是各查一次：`passw%0Aord=DEMO` 解码后才出现换行，
         `p\u0410ssword` 折叠后才认得出来。
-        「去换行」变体带映射：弱键判定只放行「**这一处**键名被换行打断」的形态
-        （`k%0Aey: …` 算、`auth: documentation\n2026 release` 不算）。
         """
-        flat, gaps = _flatten_with_map(s)
         conf = s.translate(_CONFUSABLE)
-        fconf, gconf = _flatten_with_map(conf)
-        return [(s, True, None), (flat, True, gaps), (conf, True, None),
-                (fconf, True, gconf)]
+        return [s, re.sub(r"\r?\n\s*", "", s), conf,
+                re.sub(r"\r?\n\s*", "", conf)]
 
-    variants: List[Tuple[str, bool, Optional[List[int]]]] = []
+    variants: List[str] = []
     for base in (raw, dec):
         variants.extend(_variants(base))
-    if any(_has_candidate(v, allow_weak=weak, gaps=gp)
-           for v, weak, gp in variants):
+    if any(_has_candidate(v) for v in variants):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
@@ -712,7 +597,6 @@ def machine_block() -> Dict[str, str]:
 # 最常见写法，全名锚定（`^…$`）会让它们整段漏判（PR#9 第十轮）。
 _STRONG_NAME_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(?:" + _STRONG_KEY + r"|pass)(?![A-Za-z0-9])")
-_WEAK_NAME_RE = re.compile(r"(?i)^" + _WEAK_KEY + r"$")
 
 
 def _key_variants(key: str) -> List[str]:
@@ -743,39 +627,8 @@ def _is_sensitive_key_name(key: Any) -> bool:
     return any(_STRONG_NAME_RE.search(v.strip()) for v in _key_variants(key))
 
 
-def _value_looks_secret(value: Any) -> bool:
-    """值是否像凭据——按变体判（原文 / 拼行 / 同形折叠 / 解码及组合）。
-
-    `{"key": "abc%31%32%33def%34%35%36%37%38%39"}` 解码后是 `abc123def456789`，
-    只看原文会漏判（PR#9 第五轮）。
-    """
-    if isinstance(value, dict):
-        return any(_value_looks_secret(v) for v in value.values()) or any(
-            _has_candidate(str(k)) for k in value)
-    if isinstance(value, (list, tuple)):
-        return any(_value_looks_secret(v) for v in value)
-    s = str(value or "")
-    dec, _ = _decode_all(s)
-    for base in (s, dec):
-        conf = base.translate(_CONFUSABLE)
-        flat, gaps = _flatten_with_map(base)
-        fconf, gconf = _flatten_with_map(conf)
-        for cand, gp in ((base, None), (flat, gaps), (conf, None),
-                         (fconf, gconf)):
-            if _has_candidate(cand, gaps=gp):
-                return True
-            # 拼行文本**不**做「像不像令牌」的形状判定：`documentation\n2026`
-            # 拼成 `documentation2026` 只是两行正常文字（PR#9 第十三轮反例）。
-            if gp is None and _looks_like_secret_value(cand):
-                return True
-    return False
 
 
-def _is_weak_key_name(key: Any) -> bool:
-    """弱凭据语义（`key` / `auth`）：是否遮蔽要看值的形态，不能一律隐去。"""
-    if not isinstance(key, str):
-        return False
-    return any(_WEAK_NAME_RE.match(v.strip()) for v in _key_variants(key))
 
 
 def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
@@ -798,10 +651,6 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                 nk = "%s#%d" % (base, i)
                 i += 1
             if _is_sensitive_key_name(k):
-                out[nk] = _WHOLE_HIDE
-            elif _is_weak_key_name(k) and _value_looks_secret(v):
-                # 弱字段名（`key`/`auth`）只有值**像凭据**时才隐去：
-                # `{"key":"documentation"}` 是正常数据，一律隐去会误伤。
                 out[nk] = _WHOLE_HIDE
             else:
                 out[nk] = _redact_tree(v, limits, str(nk))

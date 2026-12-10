@@ -14,6 +14,11 @@ _test_registry_redact.py — 登记库脱敏契约（字段级 fail-closed）
    掩盖掉第二处）。代价是含凭据的笔记整条不可读——这是有意的取舍。
 3. **正常文本一字不动**：普通邮箱、`@alice`、SCP 远端、`example.com`、`80%`、`%20`、
    `%FF`、无凭据信号的 `%0A`、`TASK-…` 任务号、`key: documentation` 这类弱键笔记。
+ 3b. **弱键 `key` / `auth` 只按明确凭据语义脱敏**（codex 第 14 轮设计裁决）：同一份
+    `{"key":"abc123def456789"}` 可以是公开记录号，也可以是有效访问密钥，检测器
+    无从区分——调长度、字符类别或熵阈值只能移动分界。因此只有命中**可独立识别的**
+    **凭据格式**（令牌 / PEM / Bearer / userinfo / JWT / 强键赋值）才隐去。代价：未知
+    来源、无格式特征的凭据可能留存，调用方需提供明确的字段语义。
 4. **写入级不得绕行**：`register_event(project=…)` 的 name / purpose / key_points /
    remote / remote_normalized、目录 basename 别名、嵌套字典的键、push 回执、
    历史事件行，全部要过同一套规则。
@@ -95,7 +100,9 @@ FUNCTION_CASES = [
     ("password=token=LEAKA abc token=LEAKB", W, "多个重叠候选"),
     ("password=one,stage=prod", W, "结构化分隔符"),
     ("password=one\npassw\nord=LEAKS", W, "第二处是拆行键"),
-    ("key: abc123def456789", W, "弱键 + 真令牌"),
+    ("key: sk-LEAKWEAK1234567890", W, "弱键 + 可识别令牌"),
+    ("key: abc123def456789", "key: abc123def456789",
+     "弱键 + 无格式串（契约：按普通字段，不隐去）"),
     ("password\uff1aLEAKFW1", W, "全角冒号"),
     ("password\uff1dLEAKFW2", W, "全角等号"),
     ("p\u0430ssword=LEAKHOMO", W, "西里尔同形字母"),
@@ -131,21 +138,23 @@ FUNCTION_CASES = [
     ("TASK-2026-12-01T09:14:02", "TASK-2026-12-01T09:14:02", "任务号"),
     ("key: documentation", "key: documentation", "弱键 + 普通英文词"),
     ("All tests pass: 12/12", "All tests pass: 12/12", "pass 是动词，不是凭据键"),
-    ("key:\n  abc123def456789", W, "弱键的值在下一行（令牌）"),
+    ("key:\n  sk-LEAKNEXT1234567890", W, "弱键的值在下一行（可识别令牌）"),
     ("key:\n  documentation", "key:\n  documentation", "弱键的值在下一行（普通词）"),
     ("key: |- # generated\n  documentation", "key: |- # generated\n  documentation",
      "弱键块 + 普通正文"),
     ("auth: >-\n  deployment notes", "auth: >-\n  deployment notes",
      "弱键折叠块 + 普通正文"),
-    ("key: |- # generated\n  abc123def456789", W, "弱键块 + 令牌正文"),
-    ("key: |-\n  AAAA\n  BBBB\n  CCCC\n  abc123def456789", W,
+    ("key: |- # generated\n  sk-LEAKBLOCK1234567890", W,
+     "弱键块 + 可识别令牌正文"),
+    ("key: |-\n  AAAA\n  BBBB\n  CCCC\n  sk-LEAKBLK4LINE1234567890", W,
      "块正文第 4 行才是令牌"),
     ("auth: |-\n  documentation\nrelease-2026:",
      "auth: |-\n  documentation\nrelease-2026:", "块后面同级的正常字段不吞"),
     ("auth: documentation\n2026 release", "auth: documentation\n2026 release",
      "抹平换行不得把两行正常文字拼成令牌"),
     # 块正文没有行数上限（note 上限 4000 字符，扫全量成本可忽略）
-    ("key: |-\n" + "  AAAA\n" * 200 + "  abc123def456789", W, "块正文第 201 行的令牌"),
+    ("key: |-\n" + "  AAAA\n" * 200 + "  sk-LEAKBLK201LINE1234567890", W,
+     "块正文第 201 行的令牌"),
     ("pass: S3cr3tP@ss", W, "裸 pass + 令牌值"),
     ("key: deployment%20notes", "key: deployment%20notes", "弱键 + 编码空格"),
     ("https://host/?key=language", "https://host/?key=language", "query 弱键 + 普通值"),
@@ -435,8 +444,11 @@ def main():
     # 弱键/强键/伪装字段名
     ck("弱字段名 + 普通值不误伤",
        pr._redact_tree({"nm": {"key": "documentation"}})["nm"]["key"] == "documentation")
-    ck("弱字段名 + 令牌值隐去",
-       pr._redact_tree({"nm": {"key": "abc123def456789"}})["nm"]["key"] == W)
+    ck("弱字段名 + 无格式串不隐去（契约）",
+       pr._redact_tree({"nm": {"key": "abc123def456789"}})["nm"]["key"]
+       == "abc123def456789")
+    ck("弱字段名 + 可识别令牌隐去",
+       pr._redact_tree({"nm": {"key": SK}})["nm"]["key"] == W)
     ck("强字段名一律隐去",
        pr._redact_tree({"nm": {"password": "x"}})["nm"]["password"] == W)
     ck("编码过的字段名也认得",
@@ -488,8 +500,11 @@ def main():
     # ---------------------------------------------------------------- T17 第五轮
     section("T17 第五轮反例：编码弱值、force_pid、锁互斥、清洗不吞追加")
 
-    ck("弱字段 + 百分号编码令牌 → 隐去",
-       pr._redact_tree({"key": "abc%31%32%33def%34%35%36%37%38%39"})["key"] == W)
+    ck("弱字段 + 百分号编码的无格式串 → 保留（契约）",
+       pr._redact_tree({"key": "abc%31%32%33def%34%35%36%37%38%39"})["key"]
+       == "abc%31%32%33def%34%35%36%37%38%39")
+    ck("弱字段 + 百分号编码的可识别令牌 → 隐去",
+       pr._redact_tree({"key": "%73%6B-LEAKENC1234567890"})["key"] == W)
     ck("弱字段 + 普通词 → 保留",
        pr._redact_tree({"key": "documentation"})["key"] == "documentation")
 
@@ -529,12 +544,13 @@ def main():
     # ---------------------------------------------------------------- T18 第六轮
     section("T18 第六轮反例：弱键块标量、弱字段列表、slug 派生、清洗返回值")
 
-    ck("弱键 + YAML 块标量 → 整条隐去",
-       pr._redact("key: |- # generated\n  abc123def456789") == W)
+    ck("弱键 + YAML 块标量里的可识别令牌 → 整条隐去",
+       pr._redact("key: |- # generated\n  sk-LEAKBLOCK1234567890") == W)
     ck("元组里的敏感字段同样被隐去",
        pr._redact_tree({"payload": ({"password": "DEMO"},)})["payload"][0]["password"] == W)
-    ck("弱字段 + 列表里的令牌 → 整条隐去",
-       pr._redact_tree({"auth": ["abc123def456789", "documentation"]})["auth"] == W)
+    ck("弱字段 + 列表里的可识别令牌 → 该元素隐去、其余保留",
+       pr._redact_tree({"auth": [SK, "documentation"]})["auth"]
+       == [W, "documentation"])
     ck("弱字段 + 列表里全是普通词 → 保留",
        pr._redact_tree({"auth": ["documentation", "notes"]})["auth"]
        == ["documentation", "notes"])
@@ -578,16 +594,16 @@ def main():
     ck("清洗期间持有全局注册库锁（追加/轮转被阻塞）", held["ok"])
 
     # ---------------------------------------------------------------- T20 第十轮
-    section("T20 第十轮反例：YAML 标量 #、嵌套大写敏感键、快捷键误伤")
+    section("T20 第十轮反例：强键标量 #、嵌套大写敏感键、快捷键误伤")
 
-    ck("YAML 标量里的 # 属于值（不是注释）",
-       pr._redact("key: abc#123def456789") == W,
-       pr._redact("key: abc#123def456789"))
+    ck("强键标量里的 # 属于值（不是注释）",
+       pr._redact("password: abc#123def456789") == W,
+       pr._redact("password: abc#123def456789"))
     ck("URL 里的 # 仍是片段分隔符",
        pr._redact("https://host/?key=language#section-2")
        == "https://host/?key=language#section-2")
-    ck("URL 片段前的令牌仍然整条隐去",
-       pr._redact("https://host/?key=abc123def456789#section-2") == W)
+    ck("URL 片段前的强 query 仍然整条隐去",
+       pr._redact("https://host/?token=abc123def456789#section-2") == W)
     ck("快捷键说明不误伤（连字符不是凭据特征）",
        pr._redact("shortcut key: Ctrl-Shift-P") == "shortcut key: Ctrl-Shift-P",
        pr._redact("shortcut key: Ctrl-Shift-P"))
@@ -617,16 +633,16 @@ def main():
         return []
 
     pr.register_event("note", project={"path": str(_WORK / "r10-yaml")},
-                      note="key: abc#123def456789")
+                      note="password: abc#123def456789")
     pr.register_event("note", project={"path": str(_WORK / "r10-nested")},
                       nm={"settings": {"DB_PASSWORD": "abc123def456789"}})
     pr.register_event("note", project={"path": str(_WORK / "r10-hotkey")},
                       note="shortcut key: Ctrl-Shift-P")
 
     ev_yaml = _events_for("r10-yaml")
-    ck("落盘：YAML 标量令牌整条隐去",
+    ck("落盘：强键标量整条隐去",
        any(e.get("note") == W for e in ev_yaml), ev_yaml[-1:] if ev_yaml else ev_yaml)
-    ck("落盘：YAML 明文没进事件",
+    ck("落盘：标量明文没进事件",
        "abc#123def456789" not in json.dumps(ev_yaml, ensure_ascii=False))
     ev_nest = _events_for("r10-nested")
     ck("落盘：嵌套敏感键整条隐去",
@@ -640,16 +656,17 @@ def main():
        ev_hot[-1:] if ev_hot else ev_hot)
 
     # ---------------------------------------------------------------- T21 第十一轮
-    section("T21 第十一轮反例：折叠后驼峰、拆行弱键、分号标量、快捷键/片段误伤、截断")
+    section("T21 第十一轮反例：折叠后驼峰、拆行强键、分号标量、快捷键/片段误伤、截断")
 
     ck("编码 + 同形折叠后才出现驼峰边界 → 键名认得",
        pr._redact_tree({"nm": {"settings": [({"db%5Cu0420assword": "abc123def456789"},)]}})
        ["nm"]["settings"][0][0]["db%5Cu0420assword"] == W)
-    ck("编码后拆行的弱键仍整条隐去",
-       pr._redact("k%0Aey: abc123def456789") == W,
-       pr._redact("k%0Aey: abc123def456789"))
-    ck("分号是标准量值的一部分（不是分隔符）",
-       pr._redact("key: abc;123def456789") == W, pr._redact("key: abc;123def456789"))
+    ck("编码后拆行的强键仍整条隐去",
+       pr._redact("passw%0Aord: LEAKSPLIT3") == W,
+       pr._redact("passw%0Aord: LEAKSPLIT3"))
+    ck("分号是标准量值的一部分（强键仍整条隐去）",
+       pr._redact("password: abc;123def456789") == W,
+       pr._redact("password: abc;123def456789"))
     ck("Ctrl+Shift+PageDown 不误伤",
        pr._redact("shortcut key: Ctrl+Shift+PageDown")
        == "shortcut key: Ctrl+Shift+PageDown")
@@ -665,14 +682,14 @@ def main():
        == "auth: documentation\n2026 release")
 
     pr.register_event("note", project={"path": str(_WORK / "r11-k")},
-                      note="k%0Aey: abc123def456789")
+                      note="passw%0Aord: LEAKSPLIT3")
     pr.register_event("note", project={"path": str(_WORK / "r11-fold")},
                       nm={"settings": [({"db%5Cu0420assword": "abc123def456789"},)]})
     pr.register_event("note", project={"path": str(_WORK / "r11-hot")},
                       note="shortcut key: Ctrl+Shift+PageDown")
 
     ev11 = _events_for("r11-k")
-    ck("落盘：拆行弱键整条隐去",
+    ck("落盘：拆行强键整条隐去",
        any(e.get("note") == W for e in ev11), ev11[-1:] if ev11 else ev11)
     ev11b = _events_for("r11-fold")
     ck("落盘：折叠驼峰键整条隐去",
@@ -684,19 +701,20 @@ def main():
        any(e.get("note") == "shortcut key: Ctrl+Shift+PageDown" for e in ev11c),
        ev11c[-1:] if ev11c else ev11c)
     ck("落盘：本轮明文一条都没进事件",
-       "abc123def456789" not in json.dumps(ev11 + ev11b, ensure_ascii=False))
+       "LEAKSPLIT3" not in json.dumps(ev11, ensure_ascii=False)
+       and "abc123def456789" not in json.dumps(ev11b, ensure_ascii=False))
 
     # ---------------------------------------------------------------- T22 第十二轮
     section("T22 第十二轮反例：片段掩码范围、双换行拆键、嵌套弱字段多行文本、截断回退")
 
-    ck("片段只掩到记号结束，之后独立赋值仍判",
-       pr._redact("https://h/#docs key: abc123def456789") == W,
-       pr._redact("https://h/#docs key: abc123def456789"))
-    ck("双换行拆开的键名整条隐去",
-       pr._redact("k%0A%0Aey: abc123def456789") == W,
-       pr._redact("k%0A%0Aey: abc123def456789"))
-    nest22 = pr._redact_tree({"nested": [({"k%0A%0Aey: abc123def456789": "ok"},)]})
-    ck("嵌套里的拆行键名换成键占位",
+    ck("片段只掩到记号结束，之后独立强键赋值仍判",
+       pr._redact("https://h/#docs password: LEAKFRAG1234567890") == W,
+       pr._redact("https://h/#docs password: LEAKFRAG1234567890"))
+    ck("双换行拆开的强键整条隐去",
+       pr._redact("passw%0A%0Aord: LEAKSPLIT4") == W,
+       pr._redact("passw%0A%0Aord: LEAKSPLIT4"))
+    nest22 = pr._redact_tree({"nested": [({"k%0A%0Aey: sk-LEAKKEY5": "ok"},)]})
+    ck("嵌套里的拆行强键换成键占位",
        list(nest22["nested"][0][0].keys()) == ["[键名含凭据，已隐去]"], nest22)
     s22 = "key: documentation\n2026 release"
     ck("嵌套弱字段的多行正常文字保留", pr._redact_tree({"auth": s22}) == {"auth": s22},
@@ -716,35 +734,33 @@ def main():
     ck("逐个切点都不留半个转义且幂等", not bad22, bad22[:4])
 
     pr.register_event("note", project={"path": str(_WORK / "r12-frag")},
-                      note="https://h/#docs key: abc123def456789")
+                      note="https://h/#docs password: LEAKFRAG1234567890")
     pr.register_event("note", project={"path": str(_WORK / "r12-split")},
-                      nm={"nested": [({"k%0A%0Aey: abc123def456789": "ok"},)]})
+                      nm={"nested": [({"k%0A%0Aey: sk-LEAKKEY5": "ok"},)]})
     ev12 = _events_for("r12-frag")
-    ck("落盘：片段后的独立赋值整条隐去",
+    ck("落盘：片段后的独立强键整条隐去",
        any(e.get("note") == W for e in ev12), ev12[-1:] if ev12 else ev12)
     ev12b = _events_for("r12-split")
-    keys12 = [list(inner[0].keys()) for e in ev12b
-              for inner in ((e.get("nm") or {}).get("nested") or [])]
-    vals12 = [list(inner[0].values()) for e in ev12b
-              for inner in ((e.get("nm") or {}).get("nested") or [])]
-    ck("落盘：双换行拆键的键名换成键占位", keys12 == [["[键名含凭据，已隐去]"]], keys12)
-    ck("落盘：该条的值仍是普通文本", vals12 == [["ok"]], vals12)
+    ck("落盘：恰好一条事件", len(ev12b) == 1, len(ev12b))
+    sub12 = [(e.get("nm") or {}).get("nested") for e in ev12b]
+    ck("落盘：整棵子树与期望逐字相等",
+       sub12 == [[[{"[键名含凭据，已隐去]": "ok"}]]], sub12)
 
     # ---------------------------------------------------------------- T23 第十三轮
-    section("T23 第十三轮反例：JSON 转义换行、U+00A0 片段边界、CR 块正文、"
+    section("T23 第十三轮反例：JSON 转义换行、U+00A0 片段边界、CR 换行、"
             "别处拆键不得放行、嵌套拼行误伤")
 
-    ck("文本里的 \\n 转义也算换行（拆键）",
-       pr._redact(r"k\ney: abc123def456789") == W,
-       pr._redact(r"k\ney: abc123def456789"))
+    ck("文本里的 \\n 转义也算换行（拆强键）",
+       pr._redact(r"passw\nord: LEAKESC6") == W,
+       pr._redact(r"passw\nord: LEAKESC6"))
     ck("百分号换行与转义换行同口径",
-       pr._redact("k%0Aey: abc123def456789") == W)
+       pr._redact("passw%0Aord: LEAKESC7") == W)
     ck("片段掩码认 U+00A0 空白",
-       pr._redact("https://h/#docs\u00a0key: abc123def456789") == W,
-       pr._redact("https://h/#docs\u00a0key: abc123def456789"))
-    ck("孤立 CR 也是块正文的换行",
-       pr._redact("key: |-%0D  abc123def456789") == W,
-       pr._redact("key: |-%0D  abc123def456789"))
+       pr._redact("https://h/#docs\u00a0password: LEAKNBSP8") == W,
+       pr._redact("https://h/#docs\u00a0password: LEAKNBSP8"))
+    ck("孤立 CR 也是换行（强键赋值跨行仍判）",
+       pr._redact("password:%0D  LEAKCR9") == W,
+       pr._redact("password:%0D  LEAKCR9"))
     s23 = "key: documentation\n2026 release\nA k\ney explains the format"
     ck("别处的拆键不给完整弱键放行", pr._redact(s23) == s23, pr._redact(s23))
     ck("嵌套弱字段的两行普通文字保留",
@@ -752,27 +768,54 @@ def main():
        == {"auth": "documentation\n2026"},
        pr._redact_tree({"auth": "documentation\n2026"}))
 
-    a1_23 = r"k\ney: abc123def456789"
-    a2_23 = "https://h/#docs\u00a0key: abc123def456789"
-    a3_23 = "key: |-%0D  abc123def456789"
+    a1_23 = r"passw\nord: LEAKESC6"
+    a2_23 = "https://h/#docs\u00a0password: LEAKNBSP8"
+    a3_23 = "password:%0D  LEAKCR9"
     ok23 = pr.register_event("note", project={"path": str(_WORK / "r13")},
                              note=a1_23,
                              nm={"data": [({a1_23: a2_23},)], "yaml": a3_23})
     ck("落盘：register_event 成功", ok23 is True)
     ev23 = _events_for("r13")
+    ck("落盘：恰好一条事件", len(ev23) == 1, len(ev23))
     ck("落盘：note 逐字符变成占位",
        [e.get("note") for e in ev23] == [W], [e.get("note") for e in ev23][:2])
-    ck("落盘：嵌套键名换成键占位",
-       [list(inner[0].keys()) for e in ev23
-        for inner in ((e.get("nm") or {}).get("data") or [])]
-       == [["[键名含凭据，已隐去]"]],
-       [list(inner[0].keys()) for e in ev23
-        for inner in ((e.get("nm") or {}).get("data") or [])])
-    ck("落盘：嵌套值整条隐去",
-       [list(inner[0].values()) for e in ev23
-        for inner in ((e.get("nm") or {}).get("data") or [])] == [[W]])
-    ck("落盘：块正文那条整条隐去",
-       [(e.get("nm") or {}).get("yaml") for e in ev23] == [W])
+    ck("落盘：nm 整棵子树与期望逐字相等",
+       [(e.get("nm") or {}) for e in ev23]
+       == [{"data": [[{"[键名含凭据，已隐去]": W}]], "yaml": W}],
+       [(e.get("nm") or {}) for e in ev23])
+
+    # ---------------------------------------------------------------- T24 第十五轮
+    section("T24 第十五轮契约：弱键 key/auth 只按明确凭据语义脱敏")
+
+    ck("弱键 + 无格式串不再隐去",
+       pr._redact("key: abc123def456789") == "key: abc123def456789")
+    ck("弱键 + 纯数字串不再隐去",
+       pr._redact("key: 314159265358979") == "key: 314159265358979")
+    ck("弱键 + 可识别令牌仍隐去",
+       pr._redact("key: sk-LEAKWEAK1234567890") == W)
+    ck("弱 query 的无格式串保留",
+       pr._redact("https://host/?key=abc123def456789#section-2")
+       == "https://host/?key=abc123def456789#section-2")
+    ck("弱字段名 + 无格式串保留",
+       pr._redact_tree({"nm": {"key": "abc123def456789"}})["nm"]["key"]
+       == "abc123def456789")
+    ck("弱字段名 + 可识别令牌隐去",
+       pr._redact_tree({"nm": {"key": SK}})["nm"]["key"] == W)
+    ck("弱字段列表里的可识别令牌逐元素隐去",
+       pr._redact_tree({"auth": [SK, "documentation"]})["auth"]
+       == [W, "documentation"])
+    ck("强键名文本作键时值一并隐去",
+       pr._redact_tree({"passw%0A%0Aord: LEAKKEY5": "ok"})
+       == {"[键名含凭据，已隐去]": W})
+    ck("弱字段里的折行无格式串保留",
+       pr._redact_tree({"auth": "abc123\ndef456789"})
+       == {"auth": "abc123\ndef456789"})
+    ck("文档锚点里的 token: 不是凭据",
+       pr._redact("https://docs.example/guide#token:overview")
+       == "https://docs.example/guide#token:overview")
+    ck("数字功能键不误伤",
+       pr._redact("shortcut key: Ctrl+F12") == "shortcut key: Ctrl+F12")
+
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
