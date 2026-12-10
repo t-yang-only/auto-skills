@@ -188,7 +188,7 @@ _TOKEN_RE = re.compile(
 # 又会把 `ASIAPACIFICREGION0123` 这类更长的全大写标识整段吃掉（第十八轮 agy 阻断）。
 # 口径与 sync_evolution 一致：大小写敏感 + 尾部边界。
 _AWS_KEY_RE = re.compile(
-    r"(?<![A-Za-z0-9_\_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])")
+    r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])")
 # 强键赋值：键名内部允许 `[ \t_\-]*` 分隔（`api_key` / `api key` / `api_ key` 都认），
 # 与改前完全同形，只是把命中的键名捕获出来。带**空白**分隔的写法在散文里是普通名词
 # 短语（`Generate an API key: documentation`），按值形态判（与裸 `pass` 同口径）；
@@ -199,8 +199,11 @@ _STRONG_KEY_RE = re.compile(
 # （`secrets:` / `api_keys:`）：键名前面没有边界或带复数 `s`，`_STRONG_KEY_RE` 挡掉。
 # 按值形态判——值是不带引号的纯字母短词时按散文放行（agy 第十八轮阻断 7）。
 # 代价：连写强键后跟纯字母短值会漏判（台账 T29）。
+# 裸 `pass` 不在这里：它由 `_PASS_KEY_RE`（允许连写前缀）按值形态判，否则
+# `tests_pass: 352/352` / `bypass: 0` 这类统计与散文会被整条销毁
+# （agy 第十九轮阻断 3）。
 _STRONG_KEY_PREFIXED_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?(?:" + _STRONG_KEY + r"|pass)s?"
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?(?:" + _STRONG_KEY + r")s?"
     r"|(?:" + _STRONG_KEY + r")s)" + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 _BEARER_RE = re.compile(r"(?i)\b(bearer)(\s+)([A-Za-z0-9._~+/=\-]{8,})")
@@ -221,7 +224,8 @@ _BARE_USERINFO_RE = re.compile(
 )
 _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 # 裸 `pass`：只有值像凭据才算（见 `_has_candidate`）。
-_PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9])pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
+_PASS_KEY_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]\s*(\S+)")
 # 常见同形字母（西里尔/希腊）→ ASCII。只用于判定，绝不用于输出。
 _CONFUSABLE = str.maketrans({
     # 西里尔小写
@@ -388,7 +392,7 @@ def _decode_all_tracked(s: str, rounds: int = 6):
 
 
 def _flatten_tracked(s: str, prot: str):
-    """`re.sub(r"\r?\n\s*", "", s)` 的带保护位版本（删字符时同步删保护位）。"""
+    r"""`re.sub(r"\r?\n\s*", "", s)` 的带保护位版本（删字符时同步删保护位）。"""
     out = []
     pout = []
     i, n = 0, len(s)
@@ -478,26 +482,39 @@ def _mask_url_fragments(s: str, prot: str = "") -> str:
 # 锚点，掩码必须在这里终止。键名前缀按连写形态一并认（`dbPassword` / `my_token` /
 # `DBPASSWORD`），否则前缀连写键会漏判（codex/agy 第十八轮阻断）。带引号的值是结构化
 # 数据，不给散文豁免（agy 第十八轮：`%3Bpassword="DemoOnly42"`）。
+_ENC_SEP_KV = r"\s*[\"']?\s*(?P<sep>[:=：＝])"
 _ENC_SEP_ASSIGN_RE = re.compile(
-    r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,20}?(?:" + _STRONG_KEY + r"|pass)s?" + _KV
-    + r"\s*(\S+)")
+    r"(?i)\s*[\"']?[A-Za-z0-9_\-]{0,20}?(?:" + _STRONG_KEY + r"|pass)s?"
+    + _ENC_SEP_KV + r"\s*(?P<val>\S+)")
 _ENC_SEP_STOPS = _FRAG_ENDS + "#"
 
 
-def _enc_sep_hides_credential(rest: str) -> bool:
-    """分隔符之后是不是「强键 + 非普通词的值」这种独立赋值。"""
+def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
+    """分隔符之后是不是「强键赋值」这种独立赋值（不是文档锚点）。
+
+    `literal=True` 表示分隔符是**字面**字符（引号内外的 `;` / `,` …）：此时 `=` 赋值的
+    结构化写法不给散文豁免（台账：结构化写法不受影响，agy 第十九轮阻断 4）；`:` 写法仍按
+    值形态判，否则 `#sections;token:overview` 这类文档锚点会被整条隐去（PR#9 第十六轮 B）。
+    值以结构符开头（引号 / 反引号 / YAML 块头 `|` `>` / `#` / `<` / `,`）时它是结构化数据
+    而不是锚点，一律当独立赋值——原来只有引号被特判，其余会被截成空串放行
+    （agy 第十九轮阻断 1）。
+    """
     m = _ENC_SEP_ASSIGN_RE.match(rest)
     if not m:
         return False
-    val = m.group(1)
-    if val[:1] in "\"'":
+    val = m.group("val")
+    if val[:1] and val[:1] in _ENC_SEP_STOPS:
         return True
     for i, ch in enumerate(val):
         if ch in _ENC_SEP_STOPS:
             val = val[:i]
             break
     val = val.rstrip(".,;:!?。，；：！？")
-    return bool(val) and not _PLAIN_WORD_RE.match(val)
+    if not val:
+        return False
+    if literal and m.group("sep") in ("=", "＝"):
+        return True
+    return not _PLAIN_WORD_RE.match(val)
 
 
 def _mask_url_line(line: str, prot: str) -> str:
@@ -527,7 +544,7 @@ def _mask_url_line(line: str, prot: str) -> str:
             if quote and ch == quote and not prot_ch:
                 break
             if ch in _FRAG_ENDS:
-                if _enc_sep_hides_credential(line[end + 1:]):
+                if _enc_sep_hides_credential(line[end + 1:], literal=not prot_ch):
                     # 分隔符（字面或编码、引号内外）后面紧跟「强键 + 非普通英文单词的值」
                     # 时它是独立赋值而不是片段内容，掩码必须在这里终止。
                     break
@@ -605,6 +622,30 @@ def _block_has_secret_value(text: str, pos: int) -> bool:
     return False
 
 
+def _pass_value_token(v: str) -> str:
+    r"""裸 `pass` 的值令牌：紧凑 JSON 里不能把后续字段一起吞进来。
+
+    紧凑 JSON（`{"pass":true,"tests_pass":"352/352"}`）没有空白，`\S+` 会把后面整串
+    字段吞成一个「像令牌的长值」，于是统计 JSON 被整条销毁（第二十轮 K3-3）。
+    规则：值以引号开头时取到闭合引号（未闭合则整段，按保守判）；值里带引号时在第一个
+    结构符（`,` `}` `]`）处截断；值里**没有**引号时原样返回——普通凭据带逗号
+    （`pass: abc123,def456`）仍要整段判，不能因此漏掉。
+    残余（台账 T30）：裸 `pass` 的无引号值里同时含引号与逗号、且逗号前那段不像凭据时
+    会漏判；带引号的值（最常见的 JSON 形态）不受影响。
+    """
+    if not v:
+        return v
+    if v[:1] in _QUOTES:
+        q = v[0]
+        end = v.find(q, 1)
+        return v[1:end] if end > 0 else v
+    if any(q in v for q in _QUOTES):
+        for i, ch in enumerate(v):
+            if ch in ",}]":
+                return v[:i]
+    return v
+
+
 def _scan_candidates(s: str, prot: str = "") -> bool:
     """单份文本里有没有可独立识别的凭据候选（不含驼峰变体）。"""
     if (_TOKEN_RE.search(s) or _AWS_KEY_RE.search(s) or _PEM_HDR_RE.search(s)
@@ -652,7 +693,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             if _block_has_secret_value(wl, m.end()):
                 return True
             continue
-        if _looks_like_secret_value(v):
+        if _looks_like_secret_value(_pass_value_token(v)):
             return True
     return False
 
@@ -996,6 +1037,44 @@ _SAFE_KEY_SUFFIXES = frozenset({
     "metric", "metrics", "quota", "cost", "price", "score", "level", "tier",
     "version",
 })
+# 强键**前面**是这些词时是统计字段而不是凭据：`max_tokens` / `total_tokens` /
+# `input_tokens` / `prompt_tokens`（agy 第十九轮非阻断观察：末尾复数 `tokens` 无后缀可查）。
+# 只放「计数/统计」语义的词；`auth` / `access` / `db` 这类前缀一律不放行。
+_SAFE_KEY_PREFIXES = frozenset({
+    "max", "min", "total", "avg", "mean", "sum", "num", "count", "input",
+    "output", "prompt", "completion", "cached", "used", "remaining", "budget",
+    "limit", "daily", "monthly", "estimated", "estimate",
+})
+
+
+def _key_occurrence_exempt(joined: str, spans, start: int, end: int) -> bool:
+    """`joined` 里 `[start, end)` 这一处强键命中是不是统计字段（可豁免）。
+
+    豁免必须落在**完整词**上：`token_identity` 的 `identity` 不是 `id`；`token_id_secret`
+    里 `token` 被 `id` 豁免后，后面的 `secret` 仍要单独判（agy 第十九轮阻断 2）。
+    """
+    pre = ""
+    post = ""
+    prev_tok = ""
+    next_tok = ""
+    for ts, te in spans:
+        if ts <= start < te:
+            pre = joined[ts:start]
+        if ts < end <= te:
+            post = joined[end:te]
+        if te <= start:
+            prev_tok = joined[ts:te]
+        if ts >= end and not next_tok:
+            next_tok = joined[ts:te]
+    if post:
+        return post in _SAFE_KEY_SUFFIXES
+    if pre:
+        return pre in _SAFE_KEY_PREFIXES
+    if next_tok:
+        return next_tok in _SAFE_KEY_SUFFIXES
+    if prev_tok:
+        return prev_tok in _SAFE_KEY_PREFIXES
+    return False
 # 自身元数据白名单：字段名带强键片段但语义是开关/统计，必须原样落盘
 # （`hook_route` 的 `route["token_saving_mode"]`，第十八轮 agy 阻断）。
 _SAFE_KEY_NAMES = frozenset({"tokensavingmode"})
@@ -1007,7 +1086,11 @@ def _norm_key(v: str) -> str:
 
 
 def _is_sensitive_key_name(key: Any) -> bool:
-    """字段名本身是不是**强**凭据语义（`password` / `api_key` / `token` …）。"""
+    """字段名本身是不是**强**凭据语义（`password` / `api_key` / `token` …）。
+
+    逐处命中判：**任何一处**强键命中不能被统计后缀/前缀豁免，就整条隐去。只查首处命中
+    会让 `token_id_secret` 被 `id` 豁免后整条放行（agy 第十九轮阻断 2）。
+    """
     if not isinstance(key, str):
         return False
     for v in _key_variants(key):
@@ -1017,28 +1100,53 @@ def _is_sensitive_key_name(key: Any) -> bool:
         joined = norm.replace("_", "")
         if joined in _SAFE_KEY_NAMES:
             return False
-        m = _STRONG_NAME_RE.search(joined)
-        if not m:
+        spans = []
+        pos = 0
+        for t in norm.split("_"):
+            if t:
+                spans.append((pos, pos + len(t)))
+                pos += len(t)
+        hits = list(_STRONG_NAME_RE.finditer(joined))
+        if not hits:
             continue
-        tail = joined[m.end():]
-        if tail and any(tail.startswith(sfx) for sfx in _SAFE_KEY_SUFFIXES):
-            continue
-        return True
-    return False
-
-
-def _is_bare_pass_key_name(key: Any) -> bool:
-    """字段名里有没有**裸** `pass` 词（不含 password/passwd/passphrase）。"""
-    if not isinstance(key, str):
-        return False
-    for v in _key_variants(key):
-        if "pass" in [t for t in _norm_key(v).split("_") if t]:
+        if any(not _key_occurrence_exempt(joined, spans, m.start(), m.end())
+               for m in hits):
             return True
     return False
 
 
+def _is_bare_pass_key_name(key: Any) -> bool:
+    """字段名里有没有**裸** `pass` 词（不含 password/passwd/passphrase）。
+
+    连写前缀也算（`dbpass` / `DBPass` / `mypass`），否则字典路径会漏判（agy 第十九轮
+    阻断 3）；`bypass` / `compass` 这类同形词也进来，但一律按**值形态**判，不按名字销毁。
+    """
+    if not isinstance(key, str):
+        return False
+    for v in _key_variants(key):
+        for t in _norm_key(v).split("_"):
+            if t and t.endswith("pass"):
+                return True
+    return False
 
 
+
+
+
+
+def _any_secret_shaped(obj: Any) -> bool:
+    """值（字符串 / 列表 / 字典）里有没有**像凭据**的叶子。
+
+    裸 `pass` 字段名按值形态判；原来只判 `isinstance(v, str)`，列表值会整条放行
+    （agy 第十九轮阻断 3）。
+    """
+    if isinstance(obj, str):
+        return _looks_like_secret_value(obj)
+    if isinstance(obj, dict):
+        return any(_any_secret_shaped(v) for v in obj.values())
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        return any(_any_secret_shaped(v) for v in obj)
+    return False
 
 
 def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
@@ -1062,8 +1170,7 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                 i += 1
             if _is_sensitive_key_name(k):
                 out[nk] = _WHOLE_HIDE
-            elif (_is_bare_pass_key_name(k) and isinstance(v, str)
-                  and _looks_like_secret_value(v)):
+            elif _is_bare_pass_key_name(k) and _any_secret_shaped(v):
                 # 裸 `pass` 字段名按值形态判（与自由文本 `_PASS_KEY_RE` 同口径）：
                 # `verify.pass` / `tests_pass` / `pass_rate` 是统计字段，不能按名字销毁。
                 out[nk] = _WHOLE_HIDE
