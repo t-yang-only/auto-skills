@@ -896,6 +896,144 @@ def main():
     ck("落盘：逗号终止符后的赋值仍整条隐去",
        [e.get("note") for e in ev_f] == [W], [e.get("note") for e in ev_f][:1])
 
+    # ---------------------------------------------------------------- T27 第十八轮
+    section("T27 第十八轮阻断修复：拼行吞凭据、前缀驼峰强键、自身元数据、误伤、拼行自检")
+
+    # ---- A 凭据落盘绕过（agy 阻断一）：必须整条隐去，且落盘也要验 ----
+    leak27 = [
+        ("片段跨行吞折行强键", "https://h/#docs\npassw\nord=DemoOnly42"),
+        ("片段跨行（百分号编码）", "https://h/#docs%0Apassw%0Aord=DemoOnly42"),
+        ("片段跨行（JSON 转义）", "https://h/#docs\\npassw\\nord=DemoOnly42"),
+        ("片段跨行吞折行 query", "https://h/#docs\nhttps://other/?tok\nen=DemoOnly42"),
+        ("紧凑 JSON 里的前缀驼峰强键", '{"url":"https://h/#docs","dbPassword":"DemoOnly42"}'),
+        ("裸前缀驼峰强键", '{"dbPassword":"DemoOnly42"}'),
+    ]
+    for i, (why, raw) in enumerate(leak27):
+        ck("A%d %s：_redact 整条隐去" % (i, why), pr._redact(raw) == W, repr(pr._redact(raw)))
+        ck("A%d %s：_redact_tree 整条隐去" % (i, why),
+           pr._redact_tree({"note": raw})["note"] == W,
+           repr(pr._redact_tree({"note": raw})))
+        mk = "r18-a%d" % i
+        pr.register_event("note", project={"path": str(_WORK / mk)}, note=raw)
+        evs = _events_for(mk)
+        ck("A%d %s：落盘 note 逐字符变成占位" % (i, why),
+           [e.get("note") for e in evs] == [W], [e.get("note") for e in evs][:1])
+        ck("A%d %s：明文没进事件" % (i, why),
+           "DemoOnly42" not in json.dumps(evs, ensure_ascii=False))
+
+    # ---- B 正常文本误伤（agy 阻断二 + codex 阻断一）：必须逐字符原样 ----
+    keep27 = [
+        ("mailto URI", "mailto:alice@example.com"),
+        ("标签邮箱", "author:alice@example.com"),
+        ("包版本坐标", "npm:lodash@4.17.21"),
+        ("Asia 开头标识（大写）", "AsiaRegionDeployment01"),
+        ("asian 开头标识（小写）", "asianpacificregion01"),
+        ("无引号编码分号锚点", "https://docs.example/guide#sections%3Btoken:overview%23details"),
+        ("时间戳值", "All tests pass: 2026-12-10T15:54:51"),
+        ("版本号值", "Tests pass: Python3.11"),
+        ("query 里的 pass 开关", "https://ci.example.com/builds?pass=true"),
+        ("拼行后的散文强键短语", "Generate an API \nkey: documentation"),
+        ("无引号编码分号（codex）", "https://docs.example/guide#sections%3Btoken:overview"),
+        ("引号内编码逗号（codex）", '"https://docs.example/guide#sections%2Ctoken:overview"'),
+        ("引号内编码引号（codex）", '"https://docs.example/guide#sections%22token:overview"'),
+    ]
+    for i, (why, raw) in enumerate(keep27):
+        ck("B%d %s：原样" % (i, why), pr._redact(raw) == raw, repr(pr._redact(raw)))
+        mk = "r18-b%d" % i
+        pr.register_event("note", project={"path": str(_WORK / mk)}, note=raw)
+        evs = _events_for(mk)
+        ck("B%d %s：落盘原样" % (i, why),
+           [e.get("note") for e in evs] == [raw], [e.get("note") for e in evs][:1])
+
+    # ---- C 自身元数据（agy 阻断二.1）：token_saving_mode 必须原样落盘 ----
+    ck("C1 _redact_tree 保留 token_saving_mode",
+       pr._redact_tree({"route": {"token_saving_mode": "true", "task_tier": "fast"}})
+       == {"route": {"token_saving_mode": "true", "task_tier": "fast"}},
+       pr._redact_tree({"route": {"token_saving_mode": "true", "task_tier": "fast"}}))
+    pr.hook_route("hello", {"token_saving_mode": True, "task_tier": "fast"},
+                  project_dir=str(_WORK / "r18-c"))
+    evs_c = _events_for("r18-c")
+    ck("C2 hook_route 落盘保留 token_saving_mode",
+       bool(evs_c) and evs_c[-1].get("route")
+       == {"task_tier": "fast", "token_saving_mode": "true"},
+       evs_c[-1:] if evs_c else evs_c)
+    ck("C3 白名单只放行这一个字段（真 token 字段名仍整条隐去）",
+       pr._redact_tree({"nm": {"token": "abc"}}) == {"nm": {"token": W}},
+       pr._redact_tree({"nm": {"token": "abc"}}))
+
+    # ---- D 不得回归：既有检测必须仍然隐去 ----
+    for i, raw in enumerate([
+            "password: hunter2",
+            "api_key: hunter2",
+            "api key: hunter2",
+            "access token: S3cr3tP@ss",
+            'api key: "abcdefghij"',
+            "deploy:LEAKPW123@10.1.2.3",
+            "AKIAQAZWSXEDCRFVTGBH",
+            "token: abcdefghijklmnop",
+            "https://api.example.com/v1?page=2&token=LEAKQTOKEN123",
+            "mysql://root:LEAKDBPW@db.internal:3306/app",
+            "sk-LEAKSK1234567890"]):
+        ck("D%d 仍整条隐去（%s）" % (i, raw[:22]), pr._redact(raw) == W, repr(pr._redact(raw)))
+
+    # ---- E codex 阻断二：拼行结果与普通 re.sub 不一致 ⇒ 整条隐去（变异自检） ----
+    _orig_flat = pr._flatten_tracked
+
+    def _fake_flat(s, prot):
+        # 只对 plain 造假：返回等长但内容不同的拼行结果，长度检查检不出文本差异。
+        if s == "plain":
+            return "changed", "0000000"
+        return _orig_flat(s, prot)
+
+    pr._flatten_tracked = _fake_flat
+    try:
+        got_e = pr._redact("plain")
+    finally:
+        pr._flatten_tracked = _orig_flat
+    ck("E1 拼行与普通 re.sub 不一致时整条隐去（等长错位也能抓住）",
+       got_e == W, repr(got_e))
+    ck("E2 还原后普通文本不受影响", pr._redact("plain") == "plain",
+       repr(pr._redact("plain")))
+
+    # ---------------------------------------------------------------- T28 第十八轮取舍台账
+    section("T28 第十八轮取舍台账：编码分隔符后的强键赋值 / 锚点 / 残余（已定案）")
+
+    # 背景：codex 第十八轮阻断一要求「解码得到的分号/逗号/引号不得当片段终止符」，
+    # 否则 `#sections%3Btoken:overview` 这类文档锚点会被整条隐去。直接照做会引入反向
+    # 漏判（`#docs%3Bpassword=hunter2` 整段被掩掉）。定案：受保护分隔符后面紧跟
+    # 「强键 + 非普通英文单词的值」时仍当终止符；值是普通词时按片段内容保留。
+    for raw in ("https://h/#docs%3Bpassword=hunter2",
+                "https://h/#docs%2Cpassword=hunter2",
+                "https://h/#docs%3Btoken=LEAKQTOKEN123",
+                "https://h/#docs%3Bsk-LEAKSK1234567890"):
+        ck("台账：片段内编码分隔符后的强键赋值（值非普通词）必须隐去",
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 对照：**字面**终止符仍然截断片段，后面的独立赋值必须判（既有契约不得松动）。
+    for raw in ("https://h/#docs;password=hunter2",
+                "https://h/#docs,password=hunter2"):
+        ck("台账：字面终止符仍截断片段，其后的强键赋值必须隐去",
+           pr._redact(raw) == W, repr(pr._redact(raw)))
+    # 文档锚点：编码分隔符后是强键 + 普通词，仍是片段内容，必须原样保留。
+    for raw in ("https://docs.example/guide#sections%3Btoken:overview",
+                '"https://docs.example/guide#sections%2Ctoken:overview"',
+                '"https://docs.example/guide#sections%22token:overview"',
+                '"https://docs.example/guide#sections%3Btoken:overview%23details"'):
+        ck("台账：编码分隔符后的文档锚点（普通词）必须原样保留",
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+    # 残余（有意接受）：编码分隔符后强键 + 纯字母短值分不出来，只能按锚点放行。
+    # 与「空格分隔强键 + 纯字母短词」的既有取舍同源；结构化写法（`api_key=`）不受影响。
+    ck("台账：编码分隔符后强键 + 纯字母短值当前不判（已知残余）",
+       pr._redact("https://h/#docs%3Btoken=abcdefghijklmnop")
+       == "https://h/#docs%3Btoken=abcdefghijklmnop",
+       repr(pr._redact("https://h/#docs%3Btoken=abcdefghijklmnop")))
+    # 「先按行掩码再拼行」这一新变体不得造出原文没有的强键赋值（假阳性守卫）。
+    for raw in ("https://h/#docs\npi key: documentation",
+                "https://h/#docs\nkey: documentation",
+                "https://h/#docs\noken: documentation",
+                "https://h/#docs\nmore text here"):
+        ck("台账：掩码后拼行不造出强键赋值（%s）" % raw.replace(chr(10), "|"),
+           pr._redact(raw) == raw, repr(pr._redact(raw)))
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
