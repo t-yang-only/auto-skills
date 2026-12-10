@@ -544,13 +544,37 @@ def machine_block() -> Dict[str, str]:
     return dict(_MACHINE)
 
 
-_SENSITIVE_NAME_RE = re.compile(
-    r"(?i)^" + _STRONG_KEY + r"$|^" + _WEAK_KEY + r"$")
+_STRONG_NAME_RE = re.compile(r"(?i)^" + _STRONG_KEY + r"$")
+_WEAK_NAME_RE = re.compile(r"(?i)^" + _WEAK_KEY + r"$")
+
+
+def _key_variants(key: str) -> List[str]:
+    """字段名的判定变体：原文 / 拼行 / 同形折叠 / 解码（及其组合）。
+
+    字段名同样会被编码或同形字母伪装（`%70assword`、`p\u0410ssword`），只比对原始
+    字面量会让它们整段漏判。
+    """
+    dec, _ = _decode_all(key)
+    out: List[str] = []
+    for base in (key, dec):
+        flat = re.sub(r"\r?\n\s*", "", base)
+        out.extend([base, flat, base.translate(_CONFUSABLE),
+                    flat.translate(_CONFUSABLE)])
+    return out
 
 
 def _is_sensitive_key_name(key: Any) -> bool:
-    """字段名本身是不是「凭据」语义（`password` / `api_key` / `token` / `key` …）。"""
-    return bool(isinstance(key, str) and _SENSITIVE_NAME_RE.match(key.strip()))
+    """字段名本身是不是**强**凭据语义（`password` / `api_key` / `token` …）。"""
+    if not isinstance(key, str):
+        return False
+    return any(_STRONG_NAME_RE.match(v.strip()) for v in _key_variants(key))
+
+
+def _is_weak_key_name(key: Any) -> bool:
+    """弱凭据语义（`key` / `auth`）：是否遮蔽要看值的形态，不能一律隐去。"""
+    if not isinstance(key, str):
+        return False
+    return any(_WEAK_NAME_RE.match(v.strip()) for v in _key_variants(key))
 
 
 def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
@@ -573,6 +597,11 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                 nk = "%s#%d" % (base, i)
                 i += 1
             if _is_sensitive_key_name(k):
+                out[nk] = _WHOLE_HIDE
+            elif _is_weak_key_name(k) and (_has_candidate(str(v))
+                                           or _looks_like_secret_value(str(v))):
+                # 弱字段名（`key`/`auth`）只有值**像凭据**时才隐去：
+                # `{"key":"documentation"}` 是正常数据，一律隐去会误伤。
                 out[nk] = _WHOLE_HIDE
             else:
                 out[nk] = _redact_tree(v, limits, str(nk))
@@ -646,6 +675,16 @@ def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
         return False
 
 
+def _split_lf(text: str) -> List[str]:
+    """只按 LF 切行。
+
+    `str.splitlines()` 还会在 U+2028 / U+0085 / \x0b 处断行，而它们可以**合法地**
+    出现在 JSON 字符串里——用它读事件流会把一条记录拆成两半，两条都解析失败、整条丢失
+    （PR#9 第四轮：`{"note":"ordinary\u2028text"}` 在重建与尾部读取里都被丢掉）。
+    """
+    return [ln for ln in text.split("\n") if ln.strip()]
+
+
 def _tail_lines(path: Path, limit: int, max_bytes: int = 96 * 1024) -> List[str]:
     """只读文件尾部若干行。事件流会无限增长，任何「全量读」都不能出现在热路径上。"""
     try:
@@ -656,7 +695,7 @@ def _tail_lines(path: Path, limit: int, max_bytes: int = 96 * 1024) -> List[str]
         with open(path, "rb") as f:
             f.seek(size - block)
             data = f.read().decode("utf-8", "replace")
-        lines = [ln for ln in data.splitlines() if ln.strip()]
+        lines = _split_lf(data)
         if block < size and lines:
             lines = lines[1:]  # 首行可能是被截断的半个 JSON，丢掉
         return lines[-limit:]
@@ -1447,7 +1486,7 @@ def _all_lines(path: Path) -> List[str]:
     """
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            return [ln for ln in f.read().splitlines() if ln.strip()]
+            return _split_lf(f.read())
     except Exception:
         return []
 
@@ -1875,7 +1914,7 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 
 def _scrub_event_files() -> int:
-    """把历史事件行按同一规则重写，返回被改动的行数。
+    """把历史事件行按同一规则重写，返回 (成功改写的行数, 失败的文件/行数)。
 
     事件流是事实源，所以这是**显式迁移**而不是默认行为：逐行解析→清洗→重新序列化，
     坏行原样保留（解析不了的东西不猜），行数与顺序不变。
@@ -1894,7 +1933,7 @@ def _scrub_event_files() -> int:
             # 而它们可以合法地出现在 JSON 字符串里——那会把一条记录拆成两半。
             lines = [ln for ln in text.split("\n") if ln != ""]
             out: List[str] = []
-            dirty = False
+            file_changed = 0
             for ln in lines:
                 try:
                     rec = json.loads(ln)
@@ -1904,13 +1943,15 @@ def _scrub_event_files() -> int:
                     continue
                 new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
                 if new != ln:
-                    rewritten += 1
-                    dirty = True
+                    file_changed += 1
                 out.append(new)
-            if dirty:
-                if not _atomic_write(p, "\n".join(out) + "\n"):
-                    failed += 1          # 写失败不能算「已清洗」
-                    rewritten = max(0, rewritten - 1)
+            if file_changed:
+                # 写成功才把本文件的改动并入总数：整文件写失败时不能按行多报
+                # （PR#9 第四轮：两行待清洗 + 写失败曾报成 1 行已清洗）。
+                if _atomic_write(p, "\n".join(out) + "\n"):
+                    rewritten += file_changed
+                else:
+                    failed += 1
     except Exception:
         failed += 1
     return rewritten, failed
@@ -2096,6 +2137,15 @@ def flush_push(repo: str = "", branch: str = "", commit: str = "",
     t0 = until or now_iso()
     repo = _redact(_scrub_url(repo), 400)   # URL 自己也可能带 userinfo/query 凭据
     commit = _safe_commit_id(commit)        # 只认 hex，杜绝把任意文本写进回执
+    if until:
+        try:
+            datetime.fromisoformat(str(until))
+        except Exception:
+            # 水位里存的是时间戳；`until` 是调用方自由文本，必须校验后再落盘，
+            # 否则 `flush_push(until="password=DEMO")` 会把凭据写进 .push-*.json。
+            return {"pushed_projects": 0, "pids": [], "repo": repo,
+                    "commit": commit, "incomplete": True,
+                    "error": "invalid until"}
     touched: List[str] = []
     failed = False
     for pdir in _all_project_dirs():
