@@ -699,8 +699,10 @@ def _note_error(where: str, exc: BaseException) -> None:
         p = registry_dir() / (".errors-%s.log" % host_key())
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a", encoding="utf-8", newline="\n") as f:
+            # 异常文本里常带路径（甚至带令牌的目录名），留痕同样要过脱敏。
             f.write("%s\t%s\t%s: %s\n" % (
-                now_iso(), where, type(exc).__name__, str(exc)[:300]))
+                now_iso(), _redact(str(where), 200), type(exc).__name__,
+                _redact(str(exc), 300)))
     except Exception:
         pass
 
