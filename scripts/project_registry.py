@@ -1470,32 +1470,77 @@ def _indexed_assignment_hides(wl: str) -> bool:
     return False
 
 
-_SAFE_TAIL_ASSIGN_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?P<pre>[A-Za-z0-9_\-]{1,24}_)"
-    r"(?P<safe>max_tokens|token_count|token_counts|token_saving_mode)"
-    r"\s*[:=]\s*[\"\']?(?P<val>[^\s\"\',;]{1,64})")
+_SAFE_TAIL_NAMES = ("max_tokens", "token_count", "token_counts", "token_saving_mode")
 
 
 def _safe_tail_holds_credential(wl: str) -> bool:
     """`user_max_tokens=DemoOnly42`：安全尾 + 显式前缀 + **非数值**值 ⇒ 按凭据判。
 
     统计字段的值是数字（`max_tokens: 4096`），带显式前缀却给非数值时字段语义已经不成立
-    （codex / agy 第三十四轮一致判定该隐）。
+    （codex / agy 第三十四轮一致判定该隐）。扫描而不是正则：前缀长度不设界、允许中间夹
+    下标（`user_max_tokens[0]=X`）、值取到分隔符后的第一个词元（agy 第三十五轮 B1）。
     """
-    for m in _SAFE_TAIL_ASSIGN_RE.finditer(wl):
-        if not re.fullmatch(r"\d+(?:\.\d+)?", m.group("val")):
-            return True
+    n = len(wl)
+    for _name in _SAFE_TAIL_NAMES:
+        _from = 0
+        while True:
+            k = wl.lower().find(_name, _from)
+            if k < 0:
+                break
+            _from = k + 1
+            if k == 0 or wl[k - 1] not in "_-":
+                continue          # 没有显式前缀：纯安全字段名，豁免
+            p = k + len(_name)
+            # 夹下标/后缀
+            while p < n:
+                q = p
+                while q < n and wl[q] in " \t":
+                    q += 1
+                if q < n and wl[q] == "[":
+                    depth = 0
+                    r = q
+                    close = -1
+                    while r < n:
+                        if wl[r] == "[":
+                            depth += 1
+                        elif wl[r] == "]":
+                            depth -= 1
+                            if depth == 0:
+                                close = r
+                                break
+                        elif wl[r] == "\n":
+                            break
+                        r += 1
+                    if close < 0:
+                        break
+                    p = close + 1
+                    continue
+                break
+            q = p
+            while q < n and wl[q] in " \t":
+                q += 1
+            if q >= n or wl[q] not in ":=":
+                continue
+            q += 1
+            while q < n and wl[q] in " \t":
+                q += 1
+            e = q
+            while e < n and wl[e] not in " \t\n\"\',;":
+                e += 1
+            val = wl[q:e].strip("\"'")
+            if val and not re.fullmatch(r"\d+(?:\.\d+)?", val):
+                return True
     return False
 
 
-_VALUE_WINDOW = 1024
+_VALUE_WINDOW = 4096
 
 
 def _value_run_win(s: str, i: int):
-    """`_value_run` 的常数窗口版：只在本位置后 1024 字符内取值。
+    """`_value_run` 的常数窗口版：只在位置后 `_VALUE_WINDOW` 字符内取值。
 
-    无窗口时每个 `pass=` / 强键位置都会读到自己行尾，`'pass=1;' * n` 因此 O(n²)
-    （codex 第三十五轮阻断：n=400 实测 2.6 秒）。窗口是常数，整段仍线性。
+    无窗口时每个 `pass=` / 强键位置都会读到行尾，`'pass=1;' * n` 因此 O(n²)
+    （codex 第三十五轮阻断）。窗口是常数，整段仍线性。
     """
     _w = s[i:i + _VALUE_WINDOW]
     _v, _p = _value_run(_w, 0)
@@ -1596,9 +1641,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 值扫描加固定窗口：`_value_run` 在无空白的长串上会一直读到行尾，`'pass=1;' * n`
         # 因此是 O(n²)（codex 第三十五轮阻断，n=400 已 2.6 秒）。窗口 1024 字符是常数上限，
         # 覆盖任何真实凭据值；超出部分由 `_REDACT_MAX_CHARS` 的整段上限兜住。
-        _win = wl[_pend:_pend + 1024]
-        v, _vp = _value_run(_win, 0)
-        _vpos = _pend + _vp
+        v, _vpos = _value_run_win(wl, _pend)
         _vtail = ""
         if len(v) > 512:
             # 只截断会 fail-open（agy 第三十四轮 B3：`dbpass=alpha <510×a> M8kP3qZ9xL`
