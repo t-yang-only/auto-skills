@@ -206,8 +206,14 @@ def main():
            cli_claims and cli_claims[0].get("result") == "success",
            cli_claims[0].get("result") if cli_claims else None)
 
+        # done 必须带 claim 输出里的 lease_id：client 只是标签，不能证明持有权。
+        # （这条断言在 main 上原本是红的——租约上线后测试仍按旧 CLI 调用，属守卫失真。）
+        _m = re.search(r"lease=([0-9A-Za-z._\-]+)", (r.stdout or "") + (r.stderr or ""))
+        lease = _m.group(1) if _m else ""
+        ck("claim 输出 lease_id", bool(lease), (r.stdout or "")[-200:])
         r2 = _sub([str(SCRIPT_DIR / "nm_register.py"), "done", "--root", str(proj),
-                   "--task-id", "T-CLI-1", "--changes", "改首页", "--files", "c.py"],
+                   "--task-id", "T-CLI-1", "--changes", "改首页", "--files", "c.py",
+                   "--lease", lease],
                   cwd=proj)
         ck("done CLI 退出码 0", r2.returncode == 0, r2.stdout[-400:] + r2.stderr[-400:])
         evs = pr._events_of(pdir)
@@ -664,11 +670,12 @@ def main():
            pr._redact("TASK-2026-12-01T09:14:02"))
         # 假令牌同样在运行时拼出来（理由见 T15）。
         fake_sk = "sk-" + "abcdefgh12345678"
+        # 契约（PR#9 第二轮后）：字段级 fail-closed——含凭据的字段整条隐去。
         ck("真实 sk- 凭据仍被遮蔽",
-           pr._redact("key=" + fake_sk) == "key=***",
+           pr._redact("key=" + fake_sk) == pr._WHOLE_HIDE,
            pr._redact("key=" + fake_sk))
         ck("行首的 sk- 凭据也被遮蔽",
-           pr._redact(fake_sk) == "***",
+           pr._redact(fake_sk) == pr._WHOLE_HIDE,
            pr._redact(fake_sk))
 
     finally:
