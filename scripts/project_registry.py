@@ -1321,16 +1321,30 @@ def _iter_strong_key_assignments(text: str):
     for m in _STRONG_KEY_AT_RE.finditer(text):
         e = m.end()
         tail = ""
+        structured = False
         sep = _KV_RE.match(text, e)
         if not sep:
             # 下标形态 `api key[0]=` / `dbpass[0]=`：隔着 `[...]` 再找分隔符。
             k = e
             if k < len(text) and text[k] == "[":
-                close = text.find("]", k, min(len(text), k + 34))
+                # 下标窗口给到 120（单层嵌套的下标串可达数十字符）；仍找不到闭合就退一步：
+                # 只要同一行后面还有分隔符，就按「下标赋值」判——漏判一条真凭据的代价远大于
+                # 多隐去一条（codex/agy 第三十二轮阻断）。
+                close = text.find("]", k, min(len(text), k + 120))
                 if close > k:
                     sep = _KV_RE.match(text, close + 1)
                     if sep:
                         tail = text[k:close + 1]
+                        structured = True
+                if not sep:
+                    _line_end = text.find("\n", k)
+                    _win = len(text) if _line_end < 0 else _line_end
+                    for _c in range(k, min(_win, k + 120)):
+                        if text[_c] in "=:":
+                            sep = _KV_RE.match(text, _c)
+                            if sep:
+                                structured = True
+                            break
             # 后缀形态 `api key_prod=` / `pass word_prod=`：隔着 `_suffix` 再找分隔符。
             if not sep and k < len(text) and text[k] in "_-":
                 _sm = _KEY_SUFFIX_RE.match(text, k)
@@ -1338,6 +1352,7 @@ def _iter_strong_key_assignments(text: str):
                     sep = _KV_RE.match(text, _sm.end())
                     if sep:
                         tail = text[k:_sm.end()]
+                        structured = True
         if not sep:
             continue
         i = m.start()
@@ -1346,7 +1361,7 @@ def _iter_strong_key_assignments(text: str):
         # `[...]` 下标不是键名的一部分（`dbpass[0]=` 的键名是 `dbpass`）：带上会让安全/
         # 敏感判定看到一个不存在的字段名（agy 第三十一轮阻断 4）。`_suffix` 则要带——
         # 它是标识符本身（`api key_prod=`）。
-        yield text[i:m.end()] + ("" if tail.startswith("[") else tail), sep.end()
+        yield text[i:m.end()] + ("" if tail.startswith("[") else tail), sep.end(), structured
 
 
 def _iter_pass_assignments(text: str):
@@ -1414,7 +1429,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 判的是**整段值**：多词值里只要有一段不像普通词就判（agy 第二十二轮阻断 2）。
         if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=True):
             return True
-    for _kn, _kend in _iter_strong_key_assignments(wl):
+    for _kn, _kend, _st46 in _iter_strong_key_assignments(wl):
         # 连写/复数强键（`dbpassword=` / `api_keys=` / `secrets:`）与含空格的键名
         # （`api key:`）都走这里。句号豁免**只给含空格的键名**：那是散文名词短语
         # （`Generate an API key: documentation.`）；连写强键是结构化赋值，句号也属于值
@@ -1425,13 +1440,22 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # `token_count` 这类统计字段此前只在新扫描循环里被豁免，走到这条就整条隐去。
         if _kn and not _is_sensitive_key_name(_kn):
             continue
-        prose_key = any(ch.isspace() for ch in _kn)
+        # 下标/后缀形态是结构化赋值（`api key[0]=X` / `api key_prod=X`），不是散文名词短语：
+        # 短纯字母值也要判（codex/agy 第三十二轮阻断）。
+        prose_key = (not _st46) and any(ch.isspace() for ch in _kn)
         _v45 = _value_run(wl, _kend)[0]
         # 键名后没有值（`'risk token:'`、`'x'*65 + 'password:'`）没有可泄漏内容，
         # 判它只会把普通标签整条销毁——与「`password: abc` 反而保留」自相矛盾
         # （agy 第三十一轮阻断 2）。
         if not _v45.strip():
             continue
+        if not prose_key:
+            # 结构化键（无空白键名，含 `password[0]=` 这类下标形态）的**极短纯字母值**不是
+            # 散文：`password[0]=X` / `dbpassword=abc` 曾被散文口径放行并原样落盘
+            # （codex 第三十二轮阻断）。三个字母以下没有"普通英文单词"的解释空间。
+            _v45s = _v45.strip()
+            if len(_v45s) <= 3 and _v45s.isalpha():
+                return True
         if not _is_prose_value(_v45, allow_period=prose_key, allow_digits=prose_key):
             return True
     # 完整键名交给 `_is_sensitive_key_name` 判（与字典路径同一口径）：键名长度不设上限，
@@ -1445,7 +1469,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             continue  # 无值裸键标签（`risk token:` / `'x'*65 + 'password:'`）无可泄漏内容
         if not _is_sensitive_key_name(_kname):
             continue
-        _prose_k = any(ch.isspace() for ch in _kname)
+        _prose_k = any(ch.isspace() for ch in _kname) and "[" not in _kname
         if not _is_prose_value(_value_run(wl, _vend)[0], allow_period=_prose_k):
             return True
     # 预筛：`_PASS_KEY_RE` 的惰性前缀在同一种标点长聚簇上是平方级
