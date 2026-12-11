@@ -3524,10 +3524,11 @@ def main():
         "dbpass=alpha " + "a" * 2000 + " M8kP3qZ9xL",   # 第 2000 字符后的凭据也得判
         "dbpass=" + "a" * 3000 + "M8kP3qZ9xL",
         "user_max_tokens=DemoOnly42", "user_max_tokens: DemoOnly42",
+        "user_max_tokens: 4096",        # 名字带非统计前缀：与 dict 路径同口径，fail-closed
         "user_max_tokens[0]=X", "a" * 25 + "_max_tokens=DemoOnly42",
     ]
     _keep49 = [
-        "max_tokens: 4096", "user_max_tokens: 4096", "max_tokens[0]=4096",
+        "max_tokens: 4096", "max_tokens[0]=4096",
         "token_count: 1200", "token_counts: 1200", "tokensavingmode: X",
         "token_saving_mode: true", "pass=1;" * 3,
     ]
