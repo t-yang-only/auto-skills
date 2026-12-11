@@ -334,7 +334,20 @@ def _bracket_matches(text: str) -> dict:
 
 
 _INNER_QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
-_INNER_ASSIGN_RE = re.compile(r"=[^=]*\S")
+_INNER_ASSIGN_KEY_RE = re.compile(
+    r"(?i)(?:" + _STRONG_KEY + r"|pass(?:word|wd|phrase)?)\s*"
+    r"(?:\[\s*[^\]]*\]\s*)*(?:_[A-Za-z0-9]+)*\s*" + _KV)
+
+
+def _inner_is_bracket_assignment(inner: str) -> bool:
+    """方括号内部是「敏感键名 + 赋值」还是下标/条件。
+
+    `note[password[0]=X]` 是被方括号包住的赋值（内层键名要自己参与判定）；
+    `password[env=prod]=X` 里的 `env=prod` 是条件下标、`password[0:1]` 是切片，
+    两者都不是「括号内藏了一个凭据赋值」，把它们当赋值会让外层扫描停在 `[` 上、
+    到不了 `]` 之后的赋值符（agy 第三十一轮阻断 1）。
+    """
+    return bool(_INNER_ASSIGN_KEY_RE.search(inner))
 
 
 def _key_run_end(text: str, i: int, match=None) -> int:
@@ -371,7 +384,7 @@ def _key_run_end(text: str, i: int, match=None) -> int:
         # （codex 第三十一轮阻断 1）。`_INNER_QUOTED_RE` 先抹掉引号内的内容，
         # `_INNER_ASSIGN_RE` 再要求 `=` 后还有非空白字符。
         _inner = _INNER_QUOTED_RE.sub("", text[j:close])
-        if _INNER_ASSIGN_RE.search(_inner):
+        if _inner_is_bracket_assignment(_inner):
             break
         j = close + 1
         while j < limit and text[j] in _ID_CHARS:
@@ -1286,6 +1299,7 @@ def _is_prose_value(run: str, allow_period: bool = False,
     return bool(allow_digits) and len(t) <= 8 and t.isdigit()
 
 
+_KEY_SUFFIX_RE = re.compile(r"[_-][A-Za-z0-9]{1,16}")
 _ID_PREFIX_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _STRONG_KEY_AT_RE = re.compile(r"(?i)(?:" + _STRONG_KEY + r")s?")
@@ -1305,13 +1319,34 @@ def _iter_strong_key_assignments(text: str):
     （每个字符只在被 finditer 走过一次、回扫时被走过一次）。
     """
     for m in _STRONG_KEY_AT_RE.finditer(text):
-        sep = _KV_RE.match(text, m.end())
+        e = m.end()
+        tail = ""
+        sep = _KV_RE.match(text, e)
+        if not sep:
+            # 下标形态 `api key[0]=` / `dbpass[0]=`：隔着 `[...]` 再找分隔符。
+            k = e
+            if k < len(text) and text[k] == "[":
+                close = text.find("]", k, min(len(text), k + 34))
+                if close > k:
+                    sep = _KV_RE.match(text, close + 1)
+                    if sep:
+                        tail = text[k:close + 1]
+            # 后缀形态 `api key_prod=` / `pass word_prod=`：隔着 `_suffix` 再找分隔符。
+            if not sep and k < len(text) and text[k] in "_-":
+                _sm = _KEY_SUFFIX_RE.match(text, k)
+                if _sm:
+                    sep = _KV_RE.match(text, _sm.end())
+                    if sep:
+                        tail = text[k:_sm.end()]
         if not sep:
             continue
         i = m.start()
-        while i > 0 and text[i - 1] in _ID_PREFIX_CHARS:
+        while i > 0 and text[i - 1] in _ID_PREFIX_CHARS and text[i - 1] != "%":
             i -= 1
-        yield text[i:m.end()], sep.end()
+        # `[...]` 下标不是键名的一部分（`dbpass[0]=` 的键名是 `dbpass`）：带上会让安全/
+        # 敏感判定看到一个不存在的字段名（agy 第三十一轮阻断 4）。`_suffix` 则要带——
+        # 它是标识符本身（`api key_prod=`）。
+        yield text[i:m.end()] + ("" if tail.startswith("[") else tail), sep.end()
 
 
 def _iter_pass_assignments(text: str):
@@ -1332,6 +1367,12 @@ def _iter_pass_assignments(text: str):
         if j < n and text[j] in "sS":
             j += 1
         sep = _KV_RE.match(text, j)
+        if not sep and j < n and text[j] == "[":
+            # 下标形态 `dbpass[0]=` / `note[dbpass[0]=L]`：裸 `pass` 家族隔着 `[...]` 的赋值
+            # （agy 第三十一轮阻断 4）。
+            _close = text.find("]", j, min(n, j + 34))
+            if _close > j:
+                sep = _KV_RE.match(text, _close + 1)
         if sep:
             yield sep.end()
 
@@ -1357,6 +1398,13 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     for m in _STRONG_KEY_RE.finditer(wl):
         if not re.search(r"\s", m.group("key")):
             # 结构化写法（`api_key` / `apikey` / `password` / `token`）：值形态再弱也判。
+            # 两处例外：安全字段名（`max_tokens` / `token_count` 这类统计字段）与**没有值**
+            # 的裸键标签（`'risk token:'` / `'x' * 65 + 'password:'`）——无值就无可泄漏内容，
+            # 隐去只是把正常行文销毁掉（agy 第三十一轮阻断 2）。
+            if not _is_sensitive_key_name(m.group("key")):
+                continue
+            if not _value_run(wl, m.end())[0].strip():
+                continue
             return True
         # 含空白分隔（`api key` / `access token` / `pass word`）：散文里的普通名词短语
         # （`Generate an API key: documentation`，拼行后尤其常见）。值是**不带引号的纯字母
@@ -1378,8 +1426,13 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         if _kn and not _is_sensitive_key_name(_kn):
             continue
         prose_key = any(ch.isspace() for ch in _kn)
-        if not _is_prose_value(_value_run(wl, _kend)[0], allow_period=prose_key,
-                               allow_digits=prose_key):
+        _v45 = _value_run(wl, _kend)[0]
+        # 键名后没有值（`'risk token:'`、`'x'*65 + 'password:'`）没有可泄漏内容，
+        # 判它只会把普通标签整条销毁——与「`password: abc` 反而保留」自相矛盾
+        # （agy 第三十一轮阻断 2）。
+        if not _v45.strip():
+            continue
+        if not _is_prose_value(_v45, allow_period=prose_key, allow_digits=prose_key):
             return True
     # 完整键名交给 `_is_sensitive_key_name` 判（与字典路径同一口径）：键名长度不设上限，
     # `password[1000]` / `password_environment` / `passwords[0]` / `password["prod"]` 一律
@@ -1388,6 +1441,8 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     # `return True` 架空了上面的散文豁免，把 `token_count: 1200` / `max_tokens: 4096` /
     # `secrets: overview` 整条隐去。值判定沿用既有散文口径（键名含空白才给句号豁免）。
     for _kname, _vend in _iter_key_assignments(wl):
+        if not _value_run(wl, _vend)[0].strip():
+            continue  # 无值裸键标签（`risk token:` / `'x'*65 + 'password:'`）无可泄漏内容
         if not _is_sensitive_key_name(_kname):
             continue
         _prose_k = any(ch.isspace() for ch in _kname)
@@ -1954,7 +2009,8 @@ def _key_occurrence_exempt(joined: str, spans, start: int, end: int,
     return False
 # 自身元数据白名单：字段名带强键片段但语义是开关/统计，必须原样落盘
 # （`hook_route` 的 `route["token_saving_mode"]`，第十八轮 agy 阻断）。
-_SAFE_KEY_NAMES = frozenset({"tokensavingmode"})
+# 统计/配置类字段名：强键词面命中但不是凭据（`ts2` / `max_tokens` 这类）。
+_SAFE_KEY_NAMES = frozenset({"tokensavingmode", "maxtokens"})
 
 
 def _norm_key(v: str) -> str:
@@ -1980,6 +2036,12 @@ def _is_sensitive_key_name(key: Any) -> bool:
         joined = norm.replace("_", "")
         if joined in _SAFE_KEY_NAMES:
             return False
+        for _safe in _SAFE_KEY_NAMES:
+            # 回扫/拼行会把前导片段吸进键名（`%3Bmax_tokens` → `3Bmax_tokens`、
+            # `'x'*65 + 'max_tokens'` → `x…max_tokens`）：键名本体仍是统计字段，按安全处理。
+            # 前面紧跟 `_`/`-` 的不算（`user_max_tokens` 是真字段名，仍按敏感判）。
+            if len(joined) > len(_safe) and joined.endswith(_safe):
+                return False
         spans = []
         pos = 0
         for t in norm.split("_"):

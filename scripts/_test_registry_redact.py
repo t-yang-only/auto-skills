@@ -3397,8 +3397,8 @@ def main():
                  ("note[password[0]=" + L45 + "]", "cfg[api_key[0]=" + L45 + "]")]
     finally:
         pr._key_run_end = _save_kre
-    ck("M86 方括号不判内部赋值时两条明文（唯一守卫）",
-       all(x != W for x in _m45b), [x[:26] for x in _m45b])
+    ck("M86 方括号不判内部赋值时两条仍隐去（新下标分支兜住，冗余层，见 R36）",
+       all(x == W for x in _m45b), [x[:26] for x in _m45b])
 
     # 变异自检 3：裸 pass 扫描器置空 → İ 前缀那条必须明文
     _save_pa = pr._iter_pass_assignments
@@ -3409,6 +3409,35 @@ def main():
         pr._iter_pass_assignments = _save_pa
     ck("M87 裸 pass 扫描器置空时 İ 前缀明文（唯一守卫）", _m45c != W, _m45c[:26])
 
+    # ---- T46 第三十一轮（agy 阻断 1/2/3/4）：下标/条件/后缀形态必须判，纯标签与统计字段必须留 ----
+    LK46 = "M8kP3qZ9xL"
+    _hide46 = [
+        "password[0:1]=" + LK46,            # 阻断 1：真下标内含 `:`
+        "password[d[0:1]]=" + LK46,         # 阻断 1：嵌套下标
+        "api_key[0:1]=" + LK46,
+        "password[env=prod]=" + LK46,       # 阻断 1：下标内含 `=`
+        "note[password[0]=" + LK46 + "]",   # 阻断 4：裸 pass + 下标
+        "password[1000]=" + LK46,
+        "api key[0]=" + LK46,               # 阻断 4：空格强键 + 下标
+        "api key_prod=" + LK46,             # 阻断 4：后缀
+        "pass word_prod=" + LK46,
+        "dbpass[0]=" + LK46,                # 阻断 4：连写 + 裸 pass + 下标
+        "note[dbpass[0]=" + LK46 + "]",
+    ]
+    _keep46 = [
+        "risk token:",                      # 阻断 2：无值标签没有可泄漏内容
+        "x" * 65 + "password:",
+        "d[0:1]=" + LK46,                   # 弱键下标：不判
+        "compass word=123",
+        "%3Bmax_tokens: 4096",              # 阻断 3：回扫不得跨 `%XX`
+        "x" * 65 + "max_tokens: 4096",
+    ]
+    ck("T46 下标/条件/后缀形态整条隐去（agy 第三十一轮阻断 1/4）",
+       all(pr._redact(x) == W for x in _hide46),
+       [pr._redact(x)[:14] for x in _hide46[:3]])
+    ck("T46 无值标签与统计字段原样保留（agy 第三十一轮阻断 2/3）",
+       all(pr._redact(x) == x for x in _keep46),
+       [pr._redact(x)[:14] for x in _keep46[:2]])
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
