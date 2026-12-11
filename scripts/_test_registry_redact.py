@@ -2366,9 +2366,8 @@ def main():
          pr._iter_pass_assignments, pr._iter_key_assignments,
          pr._iter_strong_key_assignments) = _save_kv
     # 第三十七/三十八轮新增的 `_indexed_assignment_hides` 也兜住这条，故改为冗余层判据。
-    ck("M54 键名包裹符/下标/点分退回旧口径时四条仍隐去（新下标扫描兜住，冗余层）",
-       _m54[1] == W and all(x != W for x in (_m54[0], _m54[2], _m54[3])),
-       [x[:24] for x in _m54])
+    ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
+       all(x != W for x in _m54), [x[:24] for x in _m54])
 
     # M55：query 尾部退回「只认 ? & + 紧邻 =」。
     _save_q = pr._QUERY_CRED_RE
