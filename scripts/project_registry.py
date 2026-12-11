@@ -1394,27 +1394,55 @@ def _iter_pass_assignments(text: str):
             yield sep.end(), _structured
 
 
-_INDEXED_ASSIGN_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])"
-    r"(?P<ident>[A-Za-z0-9_\-]{0,24}?(?:pass|pwd|secret|token|key|credential)"
-    r"[A-Za-z0-9_\-]{0,24})"
-    r"(?:\s*\[[^\]\n]{0,120}\]){1,4}\s*[:=]")
+_INDEXED_ROOT_LIT_RE = re.compile(r"(?i)pass|pwd|secret|token|key|credential")
 _INDEXED_ROOT_SUFFIX_RE = re.compile(r"(?i)(?:pass|pwd|passwd|secret|token|key|credential)$")
 
 
 def _indexed_assignment_hides(wl: str) -> bool:
-    """下标赋值的凭证根：`dbpass[0][1]=X` / `pwd[0]=X` / `key[0]=` 一律判。
+    """凭据词根 + 任一 `[...]` 下标 + 分隔符 ⇒ 整条隐去，不看值形态。
 
-    不看值形态——`=1` / `=""` / `=X; mode=dev` 这些形态逐个补规则是补不完的
-    （第三十二、三十三轮 codex 各报一批）。统计字段（`max_tokens[0]=4096` 一类）豁免。
+    不看值形态是刻意的：`=1` / `=""` / `=X; mode=dev` / `=overview` 这些形态逐个补规则
+    永远补不完（第三十二/三十三/三十四轮各报一批）。这里也不设任何数量词边界——
+    前缀长度、下标层数、单层下标宽度都不设上限，否则 `'x'*65+'pwd[0]=X'`、
+    `dbpass[0][1][2][3][4]=X`、`'pwd[' + '0'*121 + ']=X'` 会整族漏判
+    （codex 第三十四轮阻断）。
     """
-    for _m in _INDEXED_ASSIGN_RE.finditer(wl):
-        _ident = _m.group("ident")
-        _flat = _norm_key(_ident).replace("_", "")
-        if any(_flat == _safe or (_flat.endswith(_safe) and len(_flat) > len(_safe))
+    n = len(wl)
+    for m in _INDEXED_ROOT_LIT_RE.finditer(wl):
+        i = m.start()
+        while i > 0 and wl[i - 1] in _ID_PREFIX_CHARS:
+            i -= 1
+        j = m.end()
+        while j < n and wl[j] in _ID_PREFIX_CHARS:
+            j += 1
+        ident = wl[i:j]
+        if not ident:
+            continue
+        flat = _norm_key(ident).replace("_", "")
+        if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
                for _safe in _SAFE_KEY_NAMES):
             continue
-        if _is_sensitive_key_name(_ident) or _INDEXED_ROOT_SUFFIX_RE.search(_ident):
+        if not (_is_sensitive_key_name(ident) or _INDEXED_ROOT_SUFFIX_RE.search(ident)):
+            continue
+        p = j
+        groups = 0
+        while p < n:
+            q = p
+            while q < n and wl[q] in " \t":
+                q += 1
+            if q >= n or wl[q] != "[":
+                break
+            close = wl.find("]", q, n)
+            if close < 0:
+                break
+            groups += 1
+            p = close + 1
+        if not groups:
+            continue
+        q = p
+        while q < n and wl[q] in " \t":
+            q += 1
+        if q < n and wl[q] in "=:":
             return True
     return False
 

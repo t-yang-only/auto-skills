@@ -3466,6 +3466,9 @@ def main():
         "dbpass[0]=X; mode=dev", "pass[0]=X, mode=dev", "pass[0]=X mode=dev",
         "dbpass[0] = \"XY\"; retries=2", "password[0]=\"\"", "note[pass[0]=X]",
         "api key[0]=documentation", "dbpass[0]=overview",
+        "x" * 65 + "pwd[0]=X",                 # 第三十四轮：前缀不设界
+        "dbpass[0][1][2][3][4]=X",             # 第三十四轮：下标层数不设界
+        "pwd[" + "0" * 121 + "]=X",            # 第三十四轮：单层下标宽度不设界
     ]
     _keep48 = [
         "max_tokens[0]=4096", "pwd: /home/user",
