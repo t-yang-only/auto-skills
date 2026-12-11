@@ -1654,7 +1654,9 @@ def main():
         for _m in re.finditer(
                 r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*"
                 r"[:=：＝]\s*(\S+)", text):
-            yield _m.end()
+            # 生成器自 R38 起产出 (位置, 是否下标形态) 二元组：变异体也要同形状，
+            # 否则消费方解包失败会把变异变成崩溃而不是行为差异。
+            yield _m.end(), False
 
     pr._iter_pass_assignments = _m20_pass
     try:
@@ -3438,6 +3440,26 @@ def main():
     ck("T46 无值标签与统计字段原样保留（agy 第三十一轮阻断 2/3）",
        all(pr._redact(x) == x for x in _keep46),
        [pr._redact(x)[:14] for x in _keep46[:2]])
+    # ---- T47 第三十二轮（codex + agy）：结构化赋值的**短值**与长下标必须判 ----
+    _hide47 = [
+        "password[0]=X", "password[0]=XY", "password[0]=XYZ", "password[0]: X",
+        "password[] = X", "dbpassword[0]=X", "dbpassword=abc", "passwd[1]=X",
+        "token[0]=X", "secret[a]=X", "api key[0]=X", "api key_prod=X",
+        "pass word_prod=X", "note[secret[0]=X]", "note[dbpass[0]=X]",
+        "x" * 65 + "dbpass[0]=X", "password[" + "a" * 40 + "]=X",
+    ]
+    _keep47 = [
+        "api key: documentation",   # 空格分隔的散文名词短语仍保留（既有豁免口径）
+        "token_saving_mode=true", "max_tokens[0]=4096", "token_count: 1200",
+        "token_counts: 1200", "secrets: overview",
+    ]
+    ck("T47 下标/后缀赋值的短值整条隐去（第三十二轮双审阻断）",
+       all(pr._redact(x) == W for x in _hide47),
+       [x[:22] for x in _hide47 if pr._redact(x) != W])
+    ck("T47 非结构化散文与统计字段仍原样保留（不误伤）",
+       all(pr._redact(x) == x for x in _keep47),
+       [x[:22] for x in _keep47 if pr._redact(x) != x])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1

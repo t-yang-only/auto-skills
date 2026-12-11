@@ -1382,14 +1382,16 @@ def _iter_pass_assignments(text: str):
         if j < n and text[j] in "sS":
             j += 1
         sep = _KV_RE.match(text, j)
+        _structured = False
         if not sep and j < n and text[j] == "[":
             # 下标形态 `dbpass[0]=` / `note[dbpass[0]=L]`：裸 `pass` 家族隔着 `[...]` 的赋值
             # （agy 第三十一轮阻断 4）。
-            _close = text.find("]", j, min(n, j + 34))
+            _close = text.find("]", j, min(n, j + 120))
             if _close > j:
                 sep = _KV_RE.match(text, _close + 1)
+                _structured = bool(sep)
         if sep:
-            yield sep.end()
+            yield sep.end(), _structured
 
 
 def _scan_candidates(s: str, prot: str = "") -> bool:
@@ -1475,7 +1477,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     # 预筛：`_PASS_KEY_RE` 的惰性前缀在同一种标点长聚簇上是平方级
     # （`[` 聚簇 n=2000 单次 23ms、n=4000 约 92ms，乘上变体数就是几秒）。
     # 它只能命中含 `pass` 的键名，所以先做一次子串预筛：没有 `pass` 就不可能命中。
-    for _pend in _iter_pass_assignments(wl):
+    for _pend, _pst in _iter_pass_assignments(wl):
         v, _vpos = _value_run(wl, _pend)
         if not v:
             continue
@@ -1495,6 +1497,14 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             continue
         # 逐个词元判：整段丢给 `_looks_like_secret_value` 时，值里的空白会让
         # `dbpass=alpha K9mP2xQ8` 一律被判「不像凭据」（agy 第二十二轮阻断 2）。
+        # 极短纯字母值（`note[dbpass[0]=X]` / `'x'*65 + 'dbpass[0]=X'`）没有"普通词"的
+        # 解释空间：裸 `pass` 家族是凭据词根，值只有一两个字母时按凭据判
+        # （codex/agy 第三十二轮阻断的末两条）。
+        _core = _pass_value_token(v, "").strip().strip("]})>;,).").strip("'\"")
+        # 只对**下标形态**（`dbpass[0]=X`）用极短值规则；`password: abc` 这类散文形态
+        # 仍按既有口径保留（T47 的 keep 组）。
+        if _pst and len(_core) <= 3 and _core.isalpha():
+            return True
         vprot = (prot[_vpos - len(v):_vpos]
                  if prot and len(prot) == len(wl) else "")
         if any(_looks_like_secret_value(t)
