@@ -1422,10 +1422,15 @@ def _indexed_assignment_hides(wl: str) -> bool:
             continue
         # 先看后面有没有下标：没有就与下标赋值无关，直接跳过（否则每次 `pass=1;` 都白跑
         # 一遍 `_is_sensitive_key_name`，400 处累计 3 秒，codex 第三十五轮性能阻断）。
+        # 下标不一定紧贴在词根后面：`user[pwd][0]=X`（词根夹在括号里）、
+        # `pwd[0]_prod=X`（下标后还带后缀）、`dbpass\xa0[0]=X`（NBSP 分隔）。
+        # 判定放宽为「词根附近有 `[`，且同一行后面有分隔符」，仍按 fail-closed 处理；
+        # 统计字段（`max_tokens[0]=4096`）被上面的安全名单提前豁免（agy 第三十七轮）。
         _q0 = j
-        while _q0 < n and wl[_q0] in " \t":
+        while _q0 < n and wl[_q0] in " \t\xa0\u3000":
             _q0 += 1
-        if _q0 >= n or wl[_q0] != "[":
+        _near_idx = ("[" in wl[max(0, i - 8):min(n, _q0 + 8)])
+        if not _near_idx:
             continue
         flat = _norm_key(ident).replace("_", "")
         if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
@@ -1460,13 +1465,24 @@ def _indexed_assignment_hides(wl: str) -> bool:
                 break
             groups += 1
             p = close + 1
-        if not groups:
-            continue
-        q = p
-        while q < n and wl[q] in " \t":
-            q += 1
-        if q < n and wl[q] in "=:":
-            return True
+        if groups:
+            q = p
+            while q < n and wl[q] in " \t\xa0\u3000":
+                q += 1
+            if q < n and wl[q] in "=:":
+                return True
+        # 下标不紧贴词根/下标后带后缀也能判（`user[pwd][0]=X`、`pwd[0]_prod=X`、
+        # `dbpass\xa0[0]=X`）：取本行后 200 字符里**最后一个** `]` 之后的部分，
+        # 允许空白、`_suffix`、括号收尾，再要求出现分隔符（agy 第三十七轮）。
+        _tw = wl[j:j + 200]
+        if "]" in _tw:
+            _aft = _tw[_tw.rfind("]") + 1:]
+            _aft = _aft.lstrip(" \t\xa0\u3000)]")
+            _sm2 = _KEY_SUFFIX_RE.match(_aft)
+            if _sm2:
+                _aft = _aft[_sm2.end():].lstrip(" \t\xa0\u3000")
+            if _aft[:1] in ("=", ":"):
+                return True
     return False
 
 
@@ -1644,9 +1660,10 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         v, _vpos = _value_run_win(wl, _pend)
         _vtail = ""
         if len(v) > 512:
-            # 只截断会 fail-open（agy 第三十四轮 B3：`dbpass=alpha <510×a> M8kP3qZ9xL`
-            # 的凭据落在截断之后）。尾部再取 128 字符参与词元判定，代价是常数。
-            _vtail = v[-128:]
+            # 只截断会 fail-open（agy 第三十四轮 B3）。头 512 + 中段 256 + 尾 512 三段都参与
+            # 判定——中段也要看，否则 512..len-512 之间的凭据会被漏掉（agy 第三十七轮）。
+            _mid = len(v) // 2
+            _vtail = v[max(0, _mid - 128):_mid + 128] + " " + v[-512:]
             _vpos = _vpos - (len(v) - 512)
             v = v[:512]
         if not v:
