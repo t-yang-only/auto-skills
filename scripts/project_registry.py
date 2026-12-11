@@ -1394,6 +1394,31 @@ def _iter_pass_assignments(text: str):
             yield sep.end(), _structured
 
 
+_INDEXED_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(?P<ident>[A-Za-z0-9_\-]{0,24}?(?:pass|pwd|secret|token|key|credential)"
+    r"[A-Za-z0-9_\-]{0,24})"
+    r"(?:\s*\[[^\]\n]{0,120}\]){1,4}\s*[:=]")
+_INDEXED_ROOT_SUFFIX_RE = re.compile(r"(?i)(?:pass|pwd|passwd|secret|token|key|credential)$")
+
+
+def _indexed_assignment_hides(wl: str) -> bool:
+    """下标赋值的凭证根：`dbpass[0][1]=X` / `pwd[0]=X` / `key[0]=` 一律判。
+
+    不看值形态——`=1` / `=""` / `=X; mode=dev` 这些形态逐个补规则是补不完的
+    （第三十二、三十三轮 codex 各报一批）。统计字段（`max_tokens[0]=4096` 一类）豁免。
+    """
+    for _m in _INDEXED_ASSIGN_RE.finditer(wl):
+        _ident = _m.group("ident")
+        _flat = _norm_key(_ident).replace("_", "")
+        if any(_flat == _safe or (_flat.endswith(_safe) and len(_flat) > len(_safe))
+               for _safe in _SAFE_KEY_NAMES):
+            continue
+        if _is_sensitive_key_name(_ident) or _INDEXED_ROOT_SUFFIX_RE.search(_ident):
+            return True
+    return False
+
+
 def _scan_candidates(s: str, prot: str = "") -> bool:
     """单份文本里有没有可独立识别的凭据候选（不含驼峰变体）。"""
     if (_TOKEN_RE.search(s) or _TOKEN_GLUED_RE.search(s) or _AWS_KEY_RE.search(s)
@@ -1409,6 +1434,8 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         wl = _mask_url_fragments(s, prot)
     except ValueError:
         # 保护位与文本错位：不能猜，按「有候选」处理（fail-closed）。
+        return True
+    if _indexed_assignment_hides(wl):
         return True
     if _QUERY_STRONG_RE.search(wl):
         return True
@@ -1478,7 +1505,13 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     # （`[` 聚簇 n=2000 单次 23ms、n=4000 约 92ms，乘上变体数就是几秒）。
     # 它只能命中含 `pass` 的键名，所以先做一次子串预筛：没有 `pass` 就不可能命中。
     for _pend, _pst in _iter_pass_assignments(wl):
+        # 值扫描限长：`'pass=1;' * n` 上每个 `pass=` 都扫到行尾会退化成 O(n²)
+        # （agy 第三十三轮阻断 5，实测 n=400 已达 2.7 秒）。512 字符足够覆盖任何
+        # 真实凭据值，同时把每处开销钉成常数。
         v, _vpos = _value_run(wl, _pend)
+        if len(v) > 512:
+            _vpos = _vpos - (len(v) - 512)
+            v = v[:512]
         if not v:
             continue
         # 块标量的正文扫描起点必须落在**值令牌之后**：正则不再吞值，`m.end()` 停在
@@ -2070,12 +2103,22 @@ def _is_sensitive_key_name(key: Any) -> bool:
         joined = norm.replace("_", "")
         if joined in _SAFE_KEY_NAMES:
             return False
+        _raw_low = re.sub(r"[^a-z0-9]", "", str(v).lower())
+        _alnum_pos = [i for i, ch in enumerate(str(v).lower()) if ch.isalnum()]
         for _safe in _SAFE_KEY_NAMES:
             # 回扫/拼行会把前导片段吸进键名（`%3Bmax_tokens` → `3Bmax_tokens`、
             # `'x'*65 + 'max_tokens'` → `x…max_tokens`）：键名本体仍是统计字段，按安全处理。
-            # 前面紧跟 `_`/`-` 的不算（`user_max_tokens` 是真字段名，仍按敏感判）。
-            if len(joined) > len(_safe) and joined.endswith(_safe):
-                return False
+            # 但真字段名（`user_max_tokens` / `password_max_tokens`）前面紧跟 `_`/`-`，
+            # 必须仍按敏感判（agy 第三十三轮阻断 4）。
+            if not (len(joined) > len(_safe) and joined.endswith(_safe)):
+                continue
+            _cut = len(_alnum_pos) - len(_safe)
+            if _cut <= 0:
+                continue
+            _prev = str(v)[_alnum_pos[_cut] - 1] if _alnum_pos[_cut] > 0 else ""
+            if _prev in "_-":
+                continue
+            return False
         spans = []
         pos = 0
         for t in norm.split("_"):

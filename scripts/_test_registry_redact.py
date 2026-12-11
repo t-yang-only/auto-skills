@@ -3460,6 +3460,26 @@ def main():
        all(pr._redact(x) == x for x in _keep47),
        [x[:22] for x in _keep47 if pr._redact(x) != x])
 
+    # ---- T48 第三十三轮（codex）：凭据词根 + 任一 `[...]` 下标即整条隐去，不看值形态 ----
+    _hide48 = [
+        "dbpass[0][1]=X", "pass[0][1]=X", "pwd[0]=X", "dbpass[0]=1",
+        "dbpass[0]=X; mode=dev", "pass[0]=X, mode=dev", "pass[0]=X mode=dev",
+        "dbpass[0] = \"XY\"; retries=2", "password[0]=\"\"", "note[pass[0]=X]",
+        "api key[0]=documentation", "dbpass[0]=overview",
+    ]
+    _keep48 = [
+        "max_tokens[0]=4096", "pwd: /home/user",
+        # `compass word[0]=123` 早在本轮之前就被隐去（`compass` 里的 `pass` 命中），
+        # 属既有 fail-closed 行为，不列 keep。
+        "token_count: 1200", "api key: documentation", "risk token:",
+    ]
+    ck("T48 下标赋值按值形态之外判（多层下标/数字/多 token/空串）",
+       all(pr._redact(x) == W for x in _hide48),
+       [x[:24] for x in _hide48 if pr._redact(x) != W])
+    ck("T48 统计字段与散文形态仍保留（不误伤）",
+       all(pr._redact(x) == x for x in _keep48),
+       [x[:24] for x in _keep48 if pr._redact(x) != x])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
