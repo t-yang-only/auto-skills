@@ -358,6 +358,12 @@ def _key_run_end(text: str, i: int, match=None) -> int:
         close = match.get(j, -1)
         if close < 0 or close >= limit:
             break
+        # 括号内部含赋值分隔符时，这一段不是下标而是「被方括号包住的赋值」
+        # （`note[password[0]=M8kP3qZ9xL]`，第三十轮 agy 阻断 2）。配对表会一步跳到
+        # 闭括号之后，把内层键名整段跳过；所以这里停在 `[` 上，让内层自己参与判定。
+        _inner = text[j:close]
+        if "=" in _inner or ":" in _inner:
+            break
         j = close + 1
         while j < limit and text[j] in _ID_CHARS:
             j += 1
@@ -1265,6 +1271,34 @@ def _is_prose_value(run: str, allow_period: bool = False) -> bool:
     return bool(_PLAIN_WORD_RE.match(t))
 
 
+_ID_PREFIX_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_STRONG_KEY_AT_RE = re.compile(r"(?i)(?:" + _STRONG_KEY + r")s?")
+_PASS_LIT_RE = re.compile(r"pass", re.I)
+
+
+def _iter_strong_key_assignments(text: str):
+    """线性产出 `(完整键名, 分隔符结束位置)`。
+
+    替代 `_STRONG_KEY_PREFIXED_RE.finditer`：那条正则的前缀量词有界（64），
+    65 个字符的前缀就整条漏判——第三十轮 codex 与 agy 各自独立报出
+    `'x'*65 + 'api key=M8kP3qZ9xL'` / `'x'*65 + 'pass word=…'` 明文落盘。
+    设界在这里不可用：`_iter_key_assignments` 的主干字符类不含空白，遇到
+    `api key` 会在空白处断成普通名 + 弱键，接不住。
+
+    改成「先找强键出现位置，再往回吃前缀字符」：前缀长度不设上限，整段线性
+    （每个字符只在被 finditer 走过一次、回扫时被走过一次）。
+    """
+    for m in _STRONG_KEY_AT_RE.finditer(text):
+        sep = _KV_RE.match(text, m.end())
+        if not sep:
+            continue
+        i = m.start()
+        while i > 0 and text[i - 1] in _ID_PREFIX_CHARS:
+            i -= 1
+        yield text[i:m.end()], sep.end()
+
+
 def _iter_pass_assignments(text: str):
     """线性产出裸 `pass` 赋值的「分隔符结束位置」。
 
@@ -1272,14 +1306,12 @@ def _iter_pass_assignments(text: str):
     但引擎换成「先 find 出现位置、再在位置处 match 常数长度」，整段只做一次
     线性查找，所以长聚簇不再把每个起点都重试一遍。
     """
-    low = text.lower()
     n = len(text)
-    start = 0
-    while True:
-        p = low.find("pass", start)
-        if p < 0:
-            return
-        start = p + 1
+    # 不能用 `text.lower()` 的偏移去索引原文：`İ.lower()` 会产生两个码点，
+    # 之后所有偏移都错位，`'İ pass=…'` 因此漏判（第三十轮 codex 阻断 2）。
+    # 用 IGNORECASE 直接在原文上定位，偏移天然对齐。
+    for _m in _PASS_LIT_RE.finditer(text):
+        p = _m.start()
         tail = _PASS_TAIL_RE.match(text, p + 4)
         j = tail.end() if tail else p + 4
         if j < n and text[j] in "sS":
@@ -1319,20 +1351,19 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 判的是**整段值**：多词值里只要有一段不像普通词就判（agy 第二十二轮阻断 2）。
         if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=True):
             return True
-    for m in _STRONG_KEY_PREFIXED_RE.finditer(wl):
+    for _kn, _kend in _iter_strong_key_assignments(wl):
         # 连写/复数强键（`dbpassword=` / `api_keys=` / `secrets:`）与含空格的键名
         # （`api key:`）都走这里。句号豁免**只给含空格的键名**：那是散文名词短语
         # （`Generate an API key: documentation.`）；连写强键是结构化赋值，句号也属于值
         # （agy 第二十三轮阻断 3：`dbpassword=hunter.` 曾整条放行）。
         # 只看**键名**有没有空白：`m.group(0)` 含分隔符前的排版空白，于是
         # `dbpassword = hunter.` 被当成散文名词短语、给了句号豁免（codex 第二十五轮阻断 6）。
-        _kn = re.split(r"[:=：＝]", m.group(0), maxsplit=1)[0].strip()
         # 安全名单豁免必须在这条老循环里也生效（agy 第二十八轮非阻断 2）：`max_tokens` /
         # `token_count` 这类统计字段此前只在新扫描循环里被豁免，走到这条就整条隐去。
         if _kn and not _is_sensitive_key_name(_kn):
             continue
         prose_key = any(ch.isspace() for ch in _kn)
-        if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=prose_key):
+        if not _is_prose_value(_value_run(wl, _kend)[0], allow_period=prose_key):
             return True
     # 完整键名交给 `_is_sensitive_key_name` 判（与字典路径同一口径）：键名长度不设上限，
     # `password[1000]` / `password_environment` / `passwords[0]` / `password["prod"]` 一律
