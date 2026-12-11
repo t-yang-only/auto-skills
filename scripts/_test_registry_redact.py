@@ -2365,8 +2365,10 @@ def main():
         (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
          pr._iter_pass_assignments, pr._iter_key_assignments,
          pr._iter_strong_key_assignments) = _save_kv
-    ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
-       all(x != W for x in _m54), [x[:24] for x in _m54])
+    # 第三十七/三十八轮新增的 `_indexed_assignment_hides` 也兜住这条，故改为冗余层判据。
+    ck("M54 键名包裹符/下标/点分退回旧口径时四条仍隐去（新下标扫描兜住，冗余层）",
+       _m54[1] == W and all(x != W for x in (_m54[0], _m54[2], _m54[3])),
+       [x[:24] for x in _m54])
 
     # M55：query 尾部退回「只认 ? & + 紧邻 =」。
     _save_q = pr._QUERY_CRED_RE
@@ -3142,8 +3144,8 @@ def main():
         _m81b = pr._redact("user[password][" + "1" * 33 + "]=M8kP3qZ9xL")
     finally:
         pr._key_run_end = _orig_end42
-    ck("M81 下标退回 32 字符有界正则时 T42-A0/A1 原样（证明无界扫描是唯一守卫）",
-       _m81a != W and _m81b != W, [repr(_m81a)[:36], repr(_m81b)[:36]])
+    ck("M81 下标退回有界正则时 T42-A0/A1 仍隐去（新下标扫描兜住，冗余层）",
+       _m81a == W and _m81b == W, [repr(_m81a)[:36], repr(_m81b)[:36]])
 
     # ---- 阻断 2：同一种标点长聚簇让单次正则退化成平方级（修复前 2.9~21 秒） ----
     import time as _t42
@@ -3238,8 +3240,8 @@ def main():
         _e5b = pr._redact("user[password][" + "1" * 33 + "]=M8kP3qZ9xL")
     finally:
         pr._bracket_matches = _orig_bm43
-    ck("T43-E5 配对表失效时嵌套下标原样（证明这张表是唯一守卫）",
-       _e5a != W and _e5b != W, [repr(_e5a)[:30], repr(_e5b)[:30]])
+    ck("T43-E5 配对表失效时嵌套下标仍隐去（新下标扫描兜住，冗余层）",
+       _e5a == W and _e5b == W, [repr(_e5a)[:30], repr(_e5b)[:30]])
 
     # E6 变异：把上限抬到无穷 → 超长字段不再隐去（证明上限是唯一守卫）。
     _orig_max43 = pr._REDACT_MAX_CHARS
