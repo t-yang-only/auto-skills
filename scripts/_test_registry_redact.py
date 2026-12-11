@@ -1647,15 +1647,20 @@ def main():
                for s in ("S3cr3tP@ss", "DemoOnly42", "LEAK")))
 
     # ---- M 变异自检：守卫被换回旧形态时，本节用例必须变红 ----
-    # M20/M21：`_PASS_KEY_RE` 换回「值编进正则」的旧形态。
-    _orig_pass = pr._PASS_KEY_RE
-    pr._PASS_KEY_RE = re.compile(
-        r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*[:=：＝]"
-        r"\s*(\S+)")
+    # M20/M21：换回「值编进正则」的旧形态——生成器把值一起吞掉，值不再逐词元判。
+    _orig_pass = pr._iter_pass_assignments
+
+    def _m20_pass(text):
+        for _m in re.finditer(
+                r"(?i)(?<![A-Za-z0-9])(?:[A-Za-z0-9_\-]{1,20}?)?pass\s*[\"']?\s*"
+                r"[:=：＝]\s*(\S+)", text):
+            yield _m.end()
+
+    pr._iter_pass_assignments = _m20_pass
     try:
         _m20 = [pr._redact(r) for r in _B1]
     finally:
-        pr._PASS_KEY_RE = _orig_pass
+        pr._iter_pass_assignments = _orig_pass
     ck("M20 pass 正则换回吞值形态时 K1 全部原样（证明 K1 不是自伤判据）",
        _m20 == list(_B1), [x[:24] for x in _m20])
     ck("M21 还原后 K1 仍隐去", all(pr._redact(r) == W for r in _B1))
@@ -2311,15 +2316,14 @@ def main():
                    + r"*token|private" + _OLD_SEP + r"*token|client" + _OLD_SEP
                    + r"*secret)")
     _OLD_KV = r"\s*[\"'`]?\s*[:=：＝]"
-    _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE, pr._PASS_KEY_RE,
-                pr._iter_key_assignments)
+    _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
+                pr._iter_pass_assignments, pr._iter_key_assignments)
     pr._STRONG_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9])(?P<key>" + _OLD_STRONG + r")" + _OLD_KV)
     pr._STRONG_KEY_PREFIXED_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9_\-]*?(?:" + _OLD_STRONG
         + r")s?|(?:" + _OLD_STRONG + r")s)" + _OLD_KV)
-    pr._PASS_KEY_RE = _re.compile(
-        r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
+    pr._iter_pass_assignments = lambda text: ()
     # 键名口径要**整体**退回旧版才叫忠实变异：本轮新增的线性扫描器与上面三条同属一个
     # 契约，只退其中三条会让新守卫兜住、判据变绿（假绿）。扫描器置空 = 完整键名不再参与
     # 判定（`password[1000]` / `password["prod"]` 这类形状就此放行）。
@@ -2331,7 +2335,7 @@ def main():
                                         "dbpass1=M8kP3qZ9xL")]
     finally:
         (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
-         pr._PASS_KEY_RE, pr._iter_key_assignments) = _save_kv
+         pr._iter_pass_assignments, pr._iter_key_assignments) = _save_kv
     ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
        all(x != W for x in _m54), [x[:24] for x in _m54])
 
@@ -2395,15 +2399,14 @@ def main():
     ck("M58 字典路径退回逐词元判时拼行值原样",
        _m58 != {"nm": {"dbpass": W}}, _m58)
 
-    # M59：裸 pass 键名退回「无后缀」。
-    _save_p = pr._PASS_KEY_RE
-    pr._PASS_KEY_RE = _re.compile(
-        r"(?i)(?<![A-Za-z0-9_\-])[A-Za-z0-9_\-]*?pass\s*[\"'`]?\s*[:=：＝]")
+    # M59：裸 pass 键名退回「无后缀」——尾巴正则只认空串。
+    _save_p = pr._PASS_TAIL_RE
+    pr._PASS_TAIL_RE = _re.compile(r"")
     try:
         _m59 = [pr._redact(x) for x in ("pass_prod=M8kP3qZ9xL",
                                         "dbpass1=M8kP3qZ9xL")]
     finally:
-        pr._PASS_KEY_RE = _save_p
+        pr._PASS_TAIL_RE = _save_p
     ck("M59 裸 pass 键名退回无后缀时两条原样", all(x != W for x in _m59),
        [x[:22] for x in _m59])
 
@@ -3100,7 +3103,7 @@ def main():
     _old_run42 = re.compile(r"[A-Za-z0-9_.\-]+(?:\[[^\[\]\n]{0,32}\][A-Za-z0-9_.\-]*)*")
     _orig_end42 = pr._key_run_end
 
-    def _bounded42(text, i):
+    def _bounded42(text, i, match=None):
         m = _old_run42.match(text, i)
         return m.end() if m else i
 
@@ -3162,6 +3165,89 @@ def main():
     finally:
         pr._is_safe_key_tail = _orig_tail42
     ck("M82 关掉尾巴豁免时 T42-D5 变红（复数后缀只靠这条豁免）", _m82 == W, repr(_m82)[:40])
+
+    # ---- T43 第三十轮：括号配对表（消除不配对长串的平方级）+ 超大字段上限 ----
+    import time as _t43
+
+    # E1 不配对括号长串：必须原样，且线性（修复前 4001 字符 17.0 秒）。
+    _e1 = "a[" * 2000 + "]"
+    _t43_0 = _t43.perf_counter()
+    _e1_out = pr._redact(_e1)
+    _e1_dt = _t43.perf_counter() - _t43_0
+    ck("T43-E1 不配对括号长串仍原样且线性（4001 字符 < 0.8 秒）",
+       _e1_out == _e1 and _e1_dt < 0.8, (repr(_e1_out)[:24], round(_e1_dt, 3)))
+
+    # E2/E3 上限两侧各一档：恰好等于上限仍逐字符检查，超过一格就整条隐去。
+    _e2a = "x" * pr._REDACT_MAX_CHARS
+    _e2b = "x" * (pr._REDACT_MAX_CHARS + 1)
+    ck("T43-E2 恰好等于上限仍检查（无候选即原样）",
+       pr._redact(_e2a) == _e2a, repr(pr._redact(_e2a))[:24])
+    ck("T43-E3 超过上限一格直接整条隐去（fail-closed）",
+       pr._redact(_e2b) == W, repr(pr._redact(_e2b))[:24])
+
+    # E4 上限必须真挡住超大聚簇，否则这类输入要走几十秒。
+    _e4 = "https://h/#" + "[.]" * 100000
+    _t43_0 = _t43.perf_counter()
+    _e4_out = pr._redact(_e4)
+    _e4_dt = _t43.perf_counter() - _t43_0
+    ck("T43-E4 300KB 聚簇被上限拦下且瞬时（< 0.2 秒）",
+       _e4_out == W and _e4_dt < 0.2, (repr(_e4_out)[:24], round(_e4_dt, 3)))
+
+    # E5 变异：把配对表换成空表 → 嵌套与 33 位下标必须泄漏（证明表是唯一守卫）。
+    _orig_bm43 = pr._bracket_matches
+    pr._bracket_matches = lambda t: {}
+    try:
+        _e5a = pr._redact("user[credentials[password]][123456]=M8kP3qZ9xL")
+        _e5b = pr._redact("user[password][" + "1" * 33 + "]=M8kP3qZ9xL")
+    finally:
+        pr._bracket_matches = _orig_bm43
+    ck("T43-E5 配对表失效时嵌套下标原样（证明这张表是唯一守卫）",
+       _e5a != W and _e5b != W, [repr(_e5a)[:30], repr(_e5b)[:30]])
+
+    # E6 变异：把上限抬到无穷 → 超长字段不再隐去（证明上限是唯一守卫）。
+    _orig_max43 = pr._REDACT_MAX_CHARS
+    pr._REDACT_MAX_CHARS = 10 ** 9
+    try:
+        _e6 = pr._redact(_e2b)
+    finally:
+        pr._REDACT_MAX_CHARS = _orig_max43
+    ck("T43-E6 去掉上限时超长字段原样（证明上限是唯一守卫）", _e6 == _e2b, repr(_e6)[:24])
+
+    # ---- T44 第三十轮（codex）：折行链深度、pass 家族平方级、长词元平方级 ----
+    # E1 深层折行链：用尽收敛预算时必须 fail-closed，不能原样返回（原实现 10 层就漏）。
+    _e1 = "pass\\" + "\n" + "word=DemoOnly42"
+    for _ in range(10):
+        _e1 = _e1.replace("\n", "&New\nLine;")
+    _e1_out = pr._redact(_e1)
+    ck("T44-E1 10 层折行链整条隐去（预算用尽即 fail-closed）",
+       _e1_out == W, repr(_e1_out)[:40])
+
+    # E2 裸 pass 家族的平方级：长聚簇 + 尾部 pass 必须在常数时间内原样返回。
+    import time as _t44
+    _e2 = "[" * 4000 + " pass"
+    _t44_0 = _t44.perf_counter()
+    _e2_out = pr._redact(_e2)
+    _e2_dt = _t44.perf_counter() - _t44_0
+    ck("T44-E2 聚簇 + 尾部裸 pass 线性（< 0.5 秒）",
+       _e2_out == _e2 and _e2_dt < 0.5, (repr(_e2_out)[:24], round(_e2_dt, 3)))
+
+    # E3 强键前缀设界不能造成漏判：200 字符前缀之后的强键仍要判
+    _e3 = "x" * 200 + "password=DemoOnly42"
+    ck("T44-E3 长出前缀之后的强键仍判（设界不漏判）", pr._redact(_e3) == W,
+       repr(pr._redact(_e3))[:32])
+
+    # E4 长词元平方级：16KB 均匀字符必须线性（原实现 5.0 秒）
+    _e4 = "x" * 16384
+    _t44_0 = _t44.perf_counter()
+    _e4_out = pr._redact(_e4)
+    _e4_dt = _t44.perf_counter() - _t44_0
+    ck("T44-E4 16KB 均匀词元线性（< 0.6 秒）",
+       _e4_out == _e4 and _e4_dt < 0.6, (repr(_e4_out)[:24], round(_e4_dt, 3)))
+
+    # E5 scheme 名字超过 32 字符时：URL 里的 userinfo 仍要被独立命中（设界不漏判）
+    _e5 = "a" * 40 + "://deploy:LEAKPW123@10.1.2.3/x"
+    ck("T44-E5 超长 scheme 的 userinfo 仍判（设界不漏判）", pr._redact(_e5) == W,
+       repr(pr._redact(_e5))[:32])
 
     # ---- 阻断 4：主分支也解 HTML 实体（否则文档锚点被误隐） ----
     for i, (_v, _why) in enumerate((

@@ -162,6 +162,14 @@ _REDACTED = "***"
 # 整条隐去的固定占位（与 sync_evolution._AMBIG_PLACEHOLDER 同义）。
 _WHOLE_HIDE = "[含凭据或编码边界不确定，已整条隐去]"
 
+# 单字段长度上限。逐变体扫描的代价与长度成正比，但常数不小：实测 30KB 字段
+# 约 0.8 秒、100KB 约 5 秒、300KB 约 36 秒（`'[.]'*100000` 聚簇），一个超大
+# 字段就能把一次写入拖成几十秒，而调用方（登记事件 / 路由 hook）没有超时保护。
+# 超过上限不再逐字符检查，直接按 fail-closed 整条隐去——与「看不清就按有候
+# 选处理」同一口径。16KB 远大于任何真实自由文本字段（note / purpose /
+# key_points 都是短串），因此代价只落在明显异常的输入上。
+_REDACT_MAX_CHARS = 16384
+
 # 键名内部允许的分隔（不含换行）：换行拆键属于「不可判」，由拼行判定处理。
 # 键名内部的连接符：任意**非换行**空白（`\xa0` / `\x0b` 也要认，agy 第二十三轮阻断 5）
 # 加 `_` / `-`。不用 `\s`：`\s` 含 CR/LF，会让跨行的两个词拼成一个键名。
@@ -223,8 +231,12 @@ _STRONG_KEY_RE = re.compile(
 # 裸 `pass` 不在这里：它由 `_PASS_KEY_RE`（前缀不设上限）按值形态判，否则
 # `tests_pass: 352/352` / `bypass: 0` 这类统计与散文会被整条销毁
 # （agy 第十九轮阻断 3）。
+# 前缀量词收到 `{0,64}`：无界惰性前缀在长词元上每个起点都要试一遍，是平方级
+# （第二十九轮实测 `'x'*16000` 端到端 5.0 秒、`'x'*65536` 96.8 秒）。
+# 64 个字符以上的「前缀」已经不可能是键名的一部分；真的出现时由线性的
+# `_iter_key_assignments` + `_is_sensitive_key_name` 兜（T44-E3 断言这条不塌）。
 _STRONG_KEY_PREFIXED_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9_\-]*?(?:" + _STRONG_KEY + r")s?"
+    r"(?i)(?<![A-Za-z0-9_\-])(?:[A-Za-z0-9_\-]{0,64}?(?:" + _STRONG_KEY + r")s?"
     r"|(?:" + _STRONG_KEY + r")s)" + _KV)
 _PEM_HDR_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----")
 # `Bearer:` 冒号写法与 `Bearer "…"` 引号写法都要认（agy 第二十六轮非核心补充）：
@@ -267,8 +279,13 @@ _DOTTED_RUN = re.compile(r"[A-Za-z0-9_\-.]+")
 _PASS_TAIL = r"(?:[_\-.][A-Za-z0-9]{1,10}(?:[_\-.][A-Za-z0-9]{1,10})?|[0-9]{1,4})?"
 # 裸 `pass` 专用式：**不含**强键。含强键时 `%3Btoken=` 里的 `3Btoken` 会被当成「前缀
 # 连写键」，再按「结构化写法一律判」把文档锚点整条吃掉（本轮回归 T38-K3 实测）。
-_PASS_NAME = r"[A-Za-z0-9_.\[\]\-]*?pass" + _PASS_TAIL
-_PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _PASS_NAME + r"s?" + _KV)
+# 裸 `pass`（含 `pass_1` / `pass123` 这类尾巴）不再用正则扫：那条正则的前缀
+# `[A-Za-z0-9_.\[\]\-]*?` 是**惰性无界**的，在同一段长聚簇上每个起点都要重试，
+# 是平方级（第二十九轮 codex 实测 `'['*8000 + ' pass'` 单跑正则 407ms、
+# `_redact` 端到端 13.7 秒，16000 字符 57 秒）。改按 `pass` 出现位置线性驱动，
+# 见 `_iter_pass_assignments`。
+_PASS_TAIL_RE = re.compile(_PASS_TAIL)
+_KV_RE = re.compile(_KV)
 # 强键后缀/下标（`password_prod` / `password[1000]` / `password_environment` /
 # `passwords[0]` / `password["prod"]`）**不再用有界正则尾部**：先线性提取完整键名，
 # 再交给 `_is_sensitive_key_name`（字典路径早已验证的同一套口径，含安全后缀/前缀豁免）。
@@ -281,42 +298,48 @@ _PASS_KEY_RE = re.compile(r"(?i)(?<![A-Za-z0-9_\-])" + _PASS_NAME + r"s?" + _KV)
 # 走向是确定的，所以不会回溯爆炸。下标**长度不设上限、允许任意深度嵌套**：
 # 旧写法 `{0,32}` + 禁嵌套两条上限各自都能被绕过（codex/agy 第二十九轮：
 # `user[credentials[password]][123456]=` 与 33 位下标整条漏判）。上限本身
-# 就是缺陷，不是「再放宽一点」——改用成对扫描，代价只与括号个数成正比。
+# 就是缺陷，不是「再放宽一点」——改成「一次建配对表、各候选起点查表」，
+# 见下面的 `_bracket_matches`。逐个起点现数括号的写法已删除：它让不配对的长串
+# 每个起点都扫到行尾，4001 字符实测 17 秒（同一个语义不需要两份实现）。
 # 主干必须以 `+` 起头：写成 `*` 会匹配空串，扫描循环在原地打转。
 # 早先把 `[` `]` 放进主干字符类，导致引号下标整条漏判（codex/agy 第二十八轮）。
-def _subscript_end(text: str, j: int, limit: int) -> int:
-    """`j` 指向 `[`，返回配对 `]` 的下标；不配对或越过 `limit` 返回 -1。
 
-    任意深度嵌套按层数配对（用 `str.find` 跳到下一个方括号，C 速度），
-    每一轮至少前进一个括号，所以不会出现「长度上限」那一类漏判。
+
+def _bracket_matches(text: str) -> dict:
+    """一次性算出每对 `[` → `]`（键为 `[` 的下标，值为 `]` 的下标）。
+
+    换行是硬边界：栈在换行处清空，所以配对结果天然不跨行，调用方不必再比行尾。
+    必须先建表再逐个候选起点扫描。若让每个起点自己去数括号，不配对的长串会让
+    「每个起点都扫到行尾」，形成平方级——第二十九轮复核实测 `'a['*2000 + ']'`
+    共 4001 字符耗 17.0 秒（n=250/500/1000/2000 分别 0.18/0.79/3.30/17.0 秒，
+    倍率稳定在 x4.2~x5.2，正是 O(n²) 的形状）。
     """
-    depth = 0
-    k = j
-    while k < limit:
-        lb = text.find("[", k + 1, limit)
-        rb = text.find("]", k + 1, limit)
-        if rb < 0:
-            return -1
-        if lb >= 0 and lb < rb:
-            depth += 1
-            k = lb
-            continue
-        if depth == 0:
-            return rb
-        depth -= 1
-        k = rb
-    return -1
+    out = {}
+    stack = []
+    for idx, ch in enumerate(text):
+        if ch == "\n":
+            stack.clear()
+        elif ch == "[":
+            stack.append(idx)
+        elif ch == "]" and stack:
+            out[stack.pop()] = idx
+    return out
 
 
-def _key_run_end(text: str, i: int) -> int:
+def _key_run_end(text: str, i: int, match=None) -> int:
     """从 `i` 起吃掉一个完整键名，返回结束位置（不含）。
 
     主干字符与 `[...]` 下标任意交错；换行是硬边界；下标不配对时键名停在
     `[` 之前（与旧正则同口径）。必须以主干字符起头（否则返回 `i`）。
+    `match` 是 `_bracket_matches` 的结果：同一份文本上要扫很多个候选起点时
+    由调用方建一次传进来，单次扫描的代价才与文本长度成正比。
     """
     n = len(text)
     nl = text.find("\n", i)
     limit = n if nl < 0 else nl
+    if match is None:
+        match = (_bracket_matches(text[:limit])
+                 if ("[" in text and "]" in text) else {})
     j = i
     while j < limit and text[j] in _ID_CHARS:
         j += 1
@@ -325,8 +348,8 @@ def _key_run_end(text: str, i: int) -> int:
     while j < limit:
         if text[j] != "[":
             break
-        close = _subscript_end(text, j, limit)
-        if close < 0:
+        close = match.get(j, -1)
+        if close < 0 or close >= limit:
             break
         j = close + 1
         while j < limit and text[j] in _ID_CHARS:
@@ -375,6 +398,10 @@ def _iter_key_assignments(text: str):
     「换个更长的后缀就漏判」或「前缀惰性量词逐位重试」的平方级退化。
     """
     n = len(text)
+    # 括号配对表整段只建一次：不这么做的话，不配对的长串会让每个候选起点
+    # 各自扫到行尾，退化成 O(n²)（见 `_bracket_matches` 的实测数字）。
+    match = (_bracket_matches(text)
+             if ("[" in text and "]" in text) else {})
     i = 0
     while i < n:
         # `%XX` 转义整体跳过：它的十六进制位不是键名的一部分，跳过后下一个位置
@@ -384,7 +411,7 @@ def _iter_key_assignments(text: str):
             i += 3
             continue
         start = i
-        j = _key_run_end(text, start)
+        j = _key_run_end(text, start, match)
         if j <= start:
             i = start + 1
             continue
@@ -794,7 +821,12 @@ _QUOTES = "\"'`"
 # 保护位：该字符来自转义（`%23` / `%3B` / `\u0023` …）。受保护的 `#` **不开片段**：
 # `https://h/a%23b?%74oken=X` 解码后路径里的 `#` 是路径内容，当成片段起点会把
 # 后面的查询凭据一起掩掉（PR#9 第十六轮反例 A）。受保护的引号也不开引号上下文。
-_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://")
+# scheme 名字长度收到 32：`[A-Za-z0-9+.\-]*` 是**无界贪婪**字符类，在每个起点
+# 都会先把整段词元吞掉再回头找 `://`，于是长词元上是平方级（第二十九轮实测
+# `'x'*16000` 单跑 126ms × 每次掩码，端到端 6.2 秒）。真实 scheme 没有超过
+# 32 个字符的；即使漏认，URL 里的 `user:pw@host` 仍由 `_URL_USERINFO_RE` 独立
+# 命中（T44-E5 断言这条不塌），所以这里只是范围收窄，不是漏判通道。
+_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]{0,31}://")
 
 
 def _is_prot(prot: str, i: int) -> bool:
@@ -974,6 +1006,10 @@ def _enc_sep_hides_credential(rest: str, literal: bool = False) -> bool:
 
 def _mask_url_line(line: str, prot: str) -> str:
     """单行掩码。逐字符扫描：正则表达不了「受保护 `#` 不算起点」与「引号内只看闭合引号」。"""
+    # 没有 `://` 就不可能有 scheme，直接原样返回：省掉正则与整行的 list 分配
+    # （长词元上这是主要开销，见 `_SCHEME_RE` 的注释）。
+    if "://" not in line:
+        return line
     chars = list(line)
     n = len(line)
     pos = 0
@@ -1223,6 +1259,30 @@ def _is_prose_value(run: str, allow_period: bool = False) -> bool:
     return bool(_PLAIN_WORD_RE.match(t))
 
 
+def _iter_pass_assignments(text: str):
+    """线性产出裸 `pass` 赋值的「分隔符结束位置」。
+
+    语义与原来的 `_PASS_KEY_RE` 一致：`pass` + 可选尾巴 + 可选 `s` + `_KV`。
+    但引擎换成「先 find 出现位置、再在位置处 match 常数长度」，整段只做一次
+    线性查找，所以长聚簇不再把每个起点都重试一遍。
+    """
+    low = text.lower()
+    n = len(text)
+    start = 0
+    while True:
+        p = low.find("pass", start)
+        if p < 0:
+            return
+        start = p + 1
+        tail = _PASS_TAIL_RE.match(text, p + 4)
+        j = tail.end() if tail else p + 4
+        if j < n and text[j] in "sS":
+            j += 1
+        sep = _KV_RE.match(text, j)
+        if sep:
+            yield sep.end()
+
+
 def _scan_candidates(s: str, prot: str = "") -> bool:
     """单份文本里有没有可独立识别的凭据候选（不含驼峰变体）。"""
     if (_TOKEN_RE.search(s) or _TOKEN_GLUED_RE.search(s) or _AWS_KEY_RE.search(s)
@@ -1283,8 +1343,8 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     # 预筛：`_PASS_KEY_RE` 的惰性前缀在同一种标点长聚簇上是平方级
     # （`[` 聚簇 n=2000 单次 23ms、n=4000 约 92ms，乘上变体数就是几秒）。
     # 它只能命中含 `pass` 的键名，所以先做一次子串预筛：没有 `pass` 就不可能命中。
-    for m in (_PASS_KEY_RE.finditer(wl) if "pass" in wl.lower() else ()):
-        v, _vpos = _value_run(wl, m.end())
+    for _pend in _iter_pass_assignments(wl):
+        v, _vpos = _value_run(wl, _pend)
         if not v:
             continue
         # 块标量的正文扫描起点必须落在**值令牌之后**：正则不再吞值，`m.end()` 停在
@@ -1357,6 +1417,10 @@ def _redact(text: Any, limit: int = 0) -> str:
     raw = str(text or "")
     if not raw:
         return ""
+    if len(raw) > _REDACT_MAX_CHARS:
+        # 超大字段：按 fail-closed 整条隐去，见 `_REDACT_MAX_CHARS` 的实测数字。
+        # 放在所有扫描之前，所以任何输入的最坏耗时都被上限钉住。
+        return _trim_placeholder(limit)
     if _has_candidate(raw):
         return _trim_placeholder(limit)
     dec, converged = _decode_all(raw)
@@ -1472,6 +1536,7 @@ def _redact(text: Any, limit: int = 0) -> str:
             # 跑到不动点为止；`password=` 这种形状 2~3 轮内必然出现。
             # 不做无上限循环，也不在手写轮次上加第四轮——那只是把边界从 2 推到 4。
             _cs, _cp = chain[-1]
+            _converged = False
             for _ in range(8):
                 # 必须走「吃掉续行反斜杠」的那一支：解码可能造出**换行**（`&NewLine;`），
                 # 而换行前面常常还有一个续行反斜杠（`pass\` + 换行 + `word=`）。
@@ -1483,9 +1548,15 @@ def _redact(text: Any, limit: int = 0) -> str:
                     raise ValueError("chain converge mismatch")
                 _g3 = _g3.translate(_CONFUSABLE)
                 if _g3 == _cs:
+                    _converged = True
                     break
                 chain.append((_g3, _gp3))
                 _cs, _cp = _g3, _gp3
+            if not _converged:
+                # 用尽预算还没到不动点 ⇒ 无法证明「里面没有凭据」，按 fail-closed 隐去。
+                # 原先是直接拿最后一轮的结果继续判，深层折行链因此原样落盘
+                # （第二十九轮 codex 阻断 4：10 层 111 字符输入原样返回）。
+                raise ValueError("chain did not converge")
         return [(s, prot), (flat, flat_prot), (conf, prot), (conf_flat, conf_flat_prot),
                 (masked_flat, masked_flat_prot), (conf_masked_flat, conf_masked_flat_prot),
                 (inv, inv_prot), (inv_flat, inv_flat_prot),
