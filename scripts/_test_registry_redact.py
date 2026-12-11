@@ -1163,6 +1163,10 @@ def main():
     _orig_name = pr._is_sensitive_key_name
     _orig_bare = pr._is_bare_pass_key_name
     pr._is_sensitive_key_name = lambda key: False
+    try:
+        pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+    except AttributeError:
+        pass
     # `DBPassword` 同时被「强键字段名」与「裸 pass 字段名 + 值形态」两条名字守卫兜着：
     # 只摘一条变异不会红，两条都摘才算名字守卫整体失效（两条覆盖的形状不同，都要留）。
     pr._is_bare_pass_key_name = lambda key: False
@@ -1170,6 +1174,10 @@ def main():
         m_name = pr._redact_tree({"nm": {"DBPassword": "abc123def456789"}})
     finally:
         pr._is_sensitive_key_name = _orig_name
+        try:
+            pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+        except AttributeError:
+            pass
         pr._is_bare_pass_key_name = _orig_bare
     ck("M1 字段名守卫置恒假时 DBPassword 原样落盘（证明 K7 不是自伤判据）",
        m_name == {"nm": {"DBPassword": "abc123def456789"}}, m_name)
@@ -1304,9 +1312,17 @@ def main():
     _orig_name2 = pr._is_sensitive_key_name
     pr._is_sensitive_key_name = lambda key: False
     try:
+        pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+    except AttributeError:
+        pass
+    try:
         m_name2 = pr._redact_tree({"nm": {"token_id_secret": "abc123def456789"}})
     finally:
         pr._is_sensitive_key_name = _orig_name2
+        try:
+            pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+        except AttributeError:
+            pass
     ck("M5 字段名守卫置恒假时 token_id_secret 原样落盘（证明 K2 不是自伤判据）",
        m_name2 == {"nm": {"token_id_secret": "abc123def456789"}}, m_name2)
     ck("M6 还原后逐处命中守卫仍生效",
@@ -1447,9 +1463,17 @@ def main():
     _orig_name3 = pr._is_sensitive_key_name
     pr._is_sensitive_key_name = lambda key: False
     try:
+        pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+    except AttributeError:
+        pass
+    try:
         m_name3 = pr._redact_tree({"nm": {"token_count_secret": "abc123def456789"}})
     finally:
         pr._is_sensitive_key_name = _orig_name3
+        try:
+            pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+        except AttributeError:
+            pass
     ck("M11 字段名守卫置恒假时 token_count_secret 原样落盘（证明 K3 不是自伤判据）",
        m_name3 == {"nm": {"token_count_secret": "abc123def456789"}}, m_name3)
     ck("M12 还原后多命中守卫仍生效",
@@ -3166,9 +3190,17 @@ def main():
     _orig_tail42 = pr._is_safe_key_tail
     pr._is_safe_key_tail = lambda tok: False
     try:
+        pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+    except AttributeError:
+        pass
+    try:
         _m82 = pr._redact("token_counts: 1200")
     finally:
         pr._is_safe_key_tail = _orig_tail42
+        try:
+            pr._is_sensitive_key_name.cache_clear(); pr._looks_like_secret_value.cache_clear()
+        except AttributeError:
+            pass
     ck("M82 关掉尾巴豁免时 T42-D5 变红（复数后缀只靠这条豁免）", _m82 == W, repr(_m82)[:40])
 
     # ---- T43 第三十轮：括号配对表（消除不配对长串的平方级）+ 超大字段上限 ----

@@ -94,6 +94,7 @@ nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与�
 """
 
 from __future__ import annotations
+from functools import lru_cache
 
 import argparse
 import hashlib
@@ -537,6 +538,7 @@ _STRUCT_VALUE_RE = re.compile(
 _CAMEL_UNDO_RE = re.compile(r"(?<=[a-z0-9])_(?=[A-Z])")
 
 
+@lru_cache(maxsize=8192)
 def _looks_like_secret_value(v: str) -> bool:
     """裸 `pass` 的值是否**像**凭据：够长、无空白、含数字或符号。
 
@@ -1418,6 +1420,13 @@ def _indexed_assignment_hides(wl: str) -> bool:
         ident = wl[i:j]
         if not ident:
             continue
+        # 先看后面有没有下标：没有就与下标赋值无关，直接跳过（否则每次 `pass=1;` 都白跑
+        # 一遍 `_is_sensitive_key_name`，400 处累计 3 秒，codex 第三十五轮性能阻断）。
+        _q0 = j
+        while _q0 < n and wl[_q0] in " \t":
+            _q0 += 1
+        if _q0 >= n or wl[_q0] != "[":
+            continue
         flat = _norm_key(ident).replace("_", "")
         if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
                for _safe in _SAFE_KEY_NAMES):
@@ -1479,6 +1488,20 @@ def _safe_tail_holds_credential(wl: str) -> bool:
     return False
 
 
+_VALUE_WINDOW = 1024
+
+
+def _value_run_win(s: str, i: int):
+    """`_value_run` 的常数窗口版：只在本位置后 1024 字符内取值。
+
+    无窗口时每个 `pass=` / 强键位置都会读到自己行尾，`'pass=1;' * n` 因此 O(n²)
+    （codex 第三十五轮阻断：n=400 实测 2.6 秒）。窗口是常数，整段仍线性。
+    """
+    _w = s[i:i + _VALUE_WINDOW]
+    _v, _p = _value_run(_w, 0)
+    return _v, i + _p
+
+
 def _scan_candidates(s: str, prot: str = "") -> bool:
     """单份文本里有没有可独立识别的凭据候选（不含驼峰变体）。"""
     if (_TOKEN_RE.search(s) or _TOKEN_GLUED_RE.search(s) or _AWS_KEY_RE.search(s)
@@ -1509,7 +1532,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             # 隐去只是把正常行文销毁掉（agy 第三十一轮阻断 2）。
             if not _is_sensitive_key_name(m.group("key")):
                 continue
-            if not _value_run(wl, m.end())[0].strip():
+            if not _value_run_win(wl, m.end())[0].strip():
                 continue
             return True
         # 含空白分隔（`api key` / `access token` / `pass word`）：散文里的普通名词短语
@@ -1518,7 +1541,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 代价：空格分隔的强键后面跟纯字母短凭据（≤20 字符、无数字无符号）会漏判；
         # 结构化写法（`api_key` / `apiKey` / `token`）不受影响。
         # 判的是**整段值**：多词值里只要有一段不像普通词就判（agy 第二十二轮阻断 2）。
-        if not _is_prose_value(_value_run(wl, m.end())[0], allow_period=True):
+        if not _is_prose_value(_value_run_win(wl, m.end())[0], allow_period=True):
             return True
     for _kn, _kend, _st46 in _iter_strong_key_assignments(wl):
         # 连写/复数强键（`dbpassword=` / `api_keys=` / `secrets:`）与含空格的键名
@@ -1534,7 +1557,7 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 下标/后缀形态是结构化赋值（`api key[0]=X` / `api key_prod=X`），不是散文名词短语：
         # 短纯字母值也要判（codex/agy 第三十二轮阻断）。
         prose_key = (not _st46) and any(ch.isspace() for ch in _kn)
-        _v45 = _value_run(wl, _kend)[0]
+        _v45 = _value_run_win(wl, _kend)[0]
         # 键名后没有值（`'risk token:'`、`'x'*65 + 'password:'`）没有可泄漏内容，
         # 判它只会把普通标签整条销毁——与「`password: abc` 反而保留」自相矛盾
         # （agy 第三十一轮阻断 2）。
@@ -1556,12 +1579,12 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
     # `return True` 架空了上面的散文豁免，把 `token_count: 1200` / `max_tokens: 4096` /
     # `secrets: overview` 整条隐去。值判定沿用既有散文口径（键名含空白才给句号豁免）。
     for _kname, _vend in _iter_key_assignments(wl):
-        if not _value_run(wl, _vend)[0].strip():
+        if not _value_run_win(wl, _vend)[0].strip():
             continue  # 无值裸键标签（`risk token:` / `'x'*65 + 'password:'`）无可泄漏内容
         if not _is_sensitive_key_name(_kname):
             continue
         _prose_k = any(ch.isspace() for ch in _kname) and "[" not in _kname
-        if not _is_prose_value(_value_run(wl, _vend)[0], allow_period=_prose_k):
+        if not _is_prose_value(_value_run_win(wl, _vend)[0], allow_period=_prose_k):
             return True
     # 预筛：`_PASS_KEY_RE` 的惰性前缀在同一种标点长聚簇上是平方级
     # （`[` 聚簇 n=2000 单次 23ms、n=4000 约 92ms，乘上变体数就是几秒）。
@@ -1570,7 +1593,12 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 值扫描限长：`'pass=1;' * n` 上每个 `pass=` 都扫到行尾会退化成 O(n²)
         # （agy 第三十三轮阻断 5，实测 n=400 已达 2.7 秒）。512 字符足够覆盖任何
         # 真实凭据值，同时把每处开销钉成常数。
-        v, _vpos = _value_run(wl, _pend)
+        # 值扫描加固定窗口：`_value_run` 在无空白的长串上会一直读到行尾，`'pass=1;' * n`
+        # 因此是 O(n²)（codex 第三十五轮阻断，n=400 已 2.6 秒）。窗口 1024 字符是常数上限，
+        # 覆盖任何真实凭据值；超出部分由 `_REDACT_MAX_CHARS` 的整段上限兜住。
+        _win = wl[_pend:_pend + 1024]
+        v, _vp = _value_run(_win, 0)
+        _vpos = _pend + _vp
         _vtail = ""
         if len(v) > 512:
             # 只截断会 fail-open（agy 第三十四轮 B3：`dbpass=alpha <510×a> M8kP3qZ9xL`
@@ -1609,8 +1637,16 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         _toks = _pass_value_token(v, vprot).split()
         if _vtail:
             _toks = _toks + _vtail.split()
-        if any(_looks_like_secret_value(t) for t in _toks):
-            return True
+        for _t in _toks:
+            if len(_t) > 128:
+                # 超长词元（`'pass=1;' * n` 拼成一个千字符 token）只判首尾两段：
+                # 逐字符 `_secret_shape` 会把它变成 O(len)，n 处叠加就是平方级。
+                if (_looks_like_secret_value(_t[:64])
+                        or _looks_like_secret_value(_t[-64:])):
+                    return True
+                continue
+            if _looks_like_secret_value(_t):
+                return True
     return False
 
 
@@ -2153,6 +2189,7 @@ def _norm_key(v: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", str(v or "").lower()).strip("_")
 
 
+@lru_cache(maxsize=8192)
 def _is_sensitive_key_name(key: Any) -> bool:
     """字段名本身是不是**强**凭据语义（`password` / `api_key` / `token` …）。
 
