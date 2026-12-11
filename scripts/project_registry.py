@@ -333,6 +333,10 @@ def _bracket_matches(text: str) -> dict:
     return out
 
 
+_INNER_QUOTED_RE = re.compile(r"\"[^\"]*\"|'[^']*'")
+_INNER_ASSIGN_RE = re.compile(r"=[^=]*\S")
+
+
 def _key_run_end(text: str, i: int, match=None) -> int:
     """从 `i` 起吃掉一个完整键名，返回结束位置（不含）。
 
@@ -361,8 +365,13 @@ def _key_run_end(text: str, i: int, match=None) -> int:
         # 括号内部含赋值分隔符时，这一段不是下标而是「被方括号包住的赋值」
         # （`note[password[0]=M8kP3qZ9xL]`，第三十轮 agy 阻断 2）。配对表会一步跳到
         # 闭括号之后，把内层键名整段跳过；所以这里停在 `[` 上，让内层自己参与判定。
-        _inner = text[j:close]
-        if "=" in _inner or ":" in _inner:
+        # 只认「引号外、且后面真的跟着值」的 `=`：切片 `a:b` 与含等号的字符串下标
+        # `["a=b"]` 都不是赋值，把它们当成赋值会让外层扫描停在 `[` 上、
+        # 从此到不了 `]` 之后的赋值符，`password[a:b]=…` 会整条明文落盘
+        # （codex 第三十一轮阻断 1）。`_INNER_QUOTED_RE` 先抹掉引号内的内容，
+        # `_INNER_ASSIGN_RE` 再要求 `=` 后还有非空白字符。
+        _inner = _INNER_QUOTED_RE.sub("", text[j:close])
+        if _INNER_ASSIGN_RE.search(_inner):
             break
         j = close + 1
         while j < limit and text[j] in _ID_CHARS:
@@ -1252,7 +1261,8 @@ def _value_run(s: str, pos: int):
     return m.group(1), m.end()
 
 
-def _is_prose_value(run: str, allow_period: bool = False) -> bool:
+def _is_prose_value(run: str, allow_period: bool = False,
+                    allow_digits: bool = False) -> bool:
     """这段值算不算「散文里的普通词」：**单个** ASCII 纯字母短词。
 
     这是唯一保留的散文豁免形状，多词值 / 带标点值 / 带引号值一律判
@@ -1268,13 +1278,18 @@ def _is_prose_value(run: str, allow_period: bool = False) -> bool:
     t = toks[0]
     if allow_period:
         t = t.rstrip(_PROSE_TAIL)
-    return bool(_PLAIN_WORD_RE.match(t))
+    if _PLAIN_WORD_RE.match(t):
+        return True
+    # 含空白的键名（`pass word` / `api key`）自带散文气质，值里的**短纯数字**
+    # 也按散文放过（`compass word=123`、`api key: 8080`）。连写强键没有这个豁免：
+    # `password=12345678` 仍整条隐去。
+    return bool(allow_digits) and len(t) <= 8 and t.isdigit()
 
 
 _ID_PREFIX_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _STRONG_KEY_AT_RE = re.compile(r"(?i)(?:" + _STRONG_KEY + r")s?")
-_PASS_LIT_RE = re.compile(r"pass", re.I)
+_PASS_LIT_RE = re.compile(r"pass", re.I | re.A)
 
 
 def _iter_strong_key_assignments(text: str):
@@ -1363,7 +1378,8 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         if _kn and not _is_sensitive_key_name(_kn):
             continue
         prose_key = any(ch.isspace() for ch in _kn)
-        if not _is_prose_value(_value_run(wl, _kend)[0], allow_period=prose_key):
+        if not _is_prose_value(_value_run(wl, _kend)[0], allow_period=prose_key,
+                               allow_digits=prose_key):
             return True
     # 完整键名交给 `_is_sensitive_key_name` 判（与字典路径同一口径）：键名长度不设上限，
     # `password[1000]` / `password_environment` / `passwords[0]` / `password["prod"]` 一律

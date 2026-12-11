@@ -3311,6 +3311,8 @@ def main():
         ("İ 前缀裸 pass", "\u0130 pass=" + L45),
         ("İ 前缀强键", "\u0130 api key=" + L45),
         ("裸 userinfo 非安全前缀（对照）", "deploy:LEAKPW123@10.1.2.3"),
+        ("切片下标不得漏判", "password[a:b]=" + L45),
+        ("含等号的字符串下标不得漏判", 'password["a=b"]=' + L45),
     ]
     for _nm, _raw in hide45:
         _got = pr._redact(_raw)
@@ -3320,6 +3322,8 @@ def main():
         ("mailto 本地部分带数字", "mailto:alice2026@example.com"),
         ("author 带数字", "author:bob1984@example.com"),
         ("npm 作用域包", "npm:lodash@4.17.21"),
+        ("普通标签 + 数字编号", "compass word=123"),
+        ("Unicode 拼写 compass", "comPa\u017fs=" + L45),
     ]
     for _nm, _raw in keep45:
         _got = pr._redact(_raw)
