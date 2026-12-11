@@ -1400,103 +1400,28 @@ _INDEXED_ROOT_LIT_RE = re.compile(r"(?i)pass|pwd|secret|token|key|credential")
 _INDEXED_ROOT_SUFFIX_RE = re.compile(r"(?i)(?:pass|pwd|passwd|secret|token|key|credential)$")
 
 
-def _indexed_assignment_hides(wl: str) -> bool:
-    """凭据词根 + 任一 `[...]` 下标 + 分隔符 ⇒ 整条隐去，不看值形态。
+_VALUE_WINDOW = 4096
 
-    不看值形态是刻意的：`=1` / `=""` / `=X; mode=dev` / `=overview` 这些形态逐个补规则
-    永远补不完（第三十二/三十三/三十四轮各报一批）。这里也不设任何数量词边界——
-    前缀长度、下标层数、单层下标宽度都不设上限，否则 `'x'*65+'pwd[0]=X'`、
-    `dbpass[0][1][2][3][4]=X`、`'pwd[' + '0'*121 + ']=X'` 会整族漏判
-    （codex 第三十四轮阻断）。
-    """
-    n = len(wl)
-    for m in _INDEXED_ROOT_LIT_RE.finditer(wl):
-        i = m.start()
-        while i > 0 and wl[i - 1] in _ID_PREFIX_CHARS:
-            i -= 1
-        j = m.end()
-        while j < n and wl[j] in _ID_PREFIX_CHARS:
-            j += 1
-        ident = wl[i:j]
-        if not ident:
-            continue
-        # 先看后面有没有下标：没有就与下标赋值无关，直接跳过（否则每次 `pass=1;` 都白跑
-        # 一遍 `_is_sensitive_key_name`，400 处累计 3 秒，codex 第三十五轮性能阻断）。
-        # 下标不一定紧贴在词根后面：`user[pwd][0]=X`（词根夹在括号里）、
-        # `pwd[0]_prod=X`（下标后还带后缀）、`dbpass\xa0[0]=X`（NBSP 分隔）。
-        # 判定放宽为「词根附近有 `[`，且同一行后面有分隔符」，仍按 fail-closed 处理；
-        # 统计字段（`max_tokens[0]=4096`）被上面的安全名单提前豁免（agy 第三十七轮）。
-        _q0 = j
-        while _q0 < n and wl[_q0] in " \t\xa0\u3000":
-            _q0 += 1
-        _near_idx = ("[" in wl[max(0, i - 8):min(n, _q0 + 8)])
-        if not _near_idx:
-            continue
-        flat = _norm_key(ident).replace("_", "")
-        if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
-               for _safe in _SAFE_KEY_NAMES):
-            continue
-        if not (_is_sensitive_key_name(ident) or _INDEXED_ROOT_LIT_RE.search(ident)):
-            continue
-        p = j
-        groups = 0
-        while p < n:
-            q = p
-            while q < n and wl[q] in " \t":
-                q += 1
-            if q >= n or wl[q] != "[":
-                break
-            # 按深度配对：`dbpass[a[0]]=1` 的内层 `]` 不算结束（agy 第三十四轮 B2）。
-            depth = 0
-            r = q
-            close = -1
-            while r < n:
-                if wl[r] == "[":
-                    depth += 1
-                elif wl[r] == "]":
-                    depth -= 1
-                    if depth == 0:
-                        close = r
-                        break
-                elif wl[r] == "\n":
-                    break
-                r += 1
-            if close < 0:
-                break
-            groups += 1
-            p = close + 1
-        if groups:
-            q = p
-            while q < n and wl[q] in " \t\xa0\u3000":
-                q += 1
-            if q < n and wl[q] in "=:":
-                return True
-        # 下标不紧贴词根/下标后带后缀也能判（`user[pwd][0]=X`、`pwd[0]_prod=X`、
-        # `dbpass\xa0[0]=X`）：取本行后 200 字符里**最后一个** `]` 之后的部分，
-        # 允许空白、`_suffix`、括号收尾，再要求出现分隔符（agy 第三十七轮）。
-        _tw = wl[j:j + 200]
-        if "]" in _tw:
-            _aft = _tw[_tw.rfind("]") + 1:]
-            _aft = _aft.lstrip(" \t\xa0\u3000)]")
-            _sm2 = _KEY_SUFFIX_RE.match(_aft)
-            if _sm2:
-                _aft = _aft[_sm2.end():].lstrip(" \t\xa0\u3000")
-            if _aft[:1] in ("=", ":"):
-                return True
-    return False
+
+def _value_run_win(s: str, i: int):
+    """`_value_run` 的常数窗口版（位置后 `_VALUE_WINDOW` 字符内）。"""
+    _w = s[i:i + _VALUE_WINDOW]
+    _v, _p = _value_run(_w, 0)
+    return _v, i + _p
 
 
 _SAFE_TAIL_NAMES = ("max_tokens", "token_count", "token_counts", "token_saving_mode")
 
 
 def _safe_tail_holds_credential(wl: str) -> bool:
-    """`user_max_tokens=DemoOnly42`：安全尾 + 显式前缀 + **非数值**值 ⇒ 按凭据判。
+    """`user_max_tokens=DemoOnly42`：安全尾 + 显式前缀 + 非数值值 ⇒ 按凭据判。
 
-    统计字段的值是数字（`max_tokens: 4096`），带显式前缀却给非数值时字段语义已经不成立
-    （codex / agy 第三十四轮一致判定该隐）。扫描而不是正则：前缀长度不设界、允许中间夹
-    下标（`user_max_tokens[0]=X`）、值取到分隔符后的第一个词元（agy 第三十五轮 B1）。
+    统计字段的值是数字（`max_tokens: 4096`）；带显式非统计前缀却给非数值时字段语义已经
+    不成立（codex / agy 第三十四轮一致意见）。扫描而非正则：前缀长度不设界、键名中间可夹
+    下标、分隔符前后允许 NBSP/全角空格。
     """
     n = len(wl)
+    _pad = " \t\xa0\u3000"
     for _name in _SAFE_TAIL_NAMES:
         _from = 0
         while True:
@@ -1505,27 +1430,27 @@ def _safe_tail_holds_credential(wl: str) -> bool:
                 break
             _from = k + 1
             if k == 0 or wl[k - 1] not in "_-":
-                continue          # 没有显式前缀：纯安全字段名，豁免
+                continue
             p = k + len(_name)
-            # 夹下标/后缀
             while p < n:
                 q = p
-                while q < n and wl[q] in " \t":
+                while q < n and wl[q] in _pad:
                     q += 1
                 if q < n and wl[q] == "[":
                     depth = 0
                     r = q
                     close = -1
                     while r < n:
-                        if wl[r] == "[":
+                        ch = wl[r]
+                        if ch == "\n":
+                            break
+                        if ch == "[":
                             depth += 1
-                        elif wl[r] == "]":
+                        elif ch == "]":
                             depth -= 1
                             if depth == 0:
                                 close = r
                                 break
-                        elif wl[r] == "\n":
-                            break
                         r += 1
                     if close < 0:
                         break
@@ -1533,12 +1458,12 @@ def _safe_tail_holds_credential(wl: str) -> bool:
                     continue
                 break
             q = p
-            while q < n and wl[q] in " \t":
+            while q < n and wl[q] in _pad:
                 q += 1
             if q >= n or wl[q] not in ":=":
                 continue
             q += 1
-            while q < n and wl[q] in " \t":
+            while q < n and wl[q] in _pad:
                 q += 1
             e = q
             while e < n and wl[e] not in " \t\n\"\',;":
@@ -1549,18 +1474,88 @@ def _safe_tail_holds_credential(wl: str) -> bool:
     return False
 
 
-_VALUE_WINDOW = 4096
+def _indexed_assignment_hides(wl: str) -> bool:
+    """凭据词根 + 下标链 + 分隔符 ⇒ 整条隐去，不看值形态。
 
-
-def _value_run_win(s: str, i: int):
-    """`_value_run` 的常数窗口版：只在位置后 `_VALUE_WINDOW` 字符内取值。
-
-    无窗口时每个 `pass=` / 强键位置都会读到行尾，`'pass=1;' * n` 因此 O(n²)
-    （codex 第三十五轮阻断）。窗口是常数，整段仍线性。
+    手写扫描（不用正则）：前缀长度、下标层数、单层宽度都不设界；词根可以在括号里
+    （`note[user[pwd][0]=X]`）、下标后可以带 `_prod` / `.prod` / `_v2` 之类的后缀、
+    `[` 前面可以是 NBSP/全角空格（agy 第三十七/三十九轮）。统计字段
+    （`max_tokens[0]=4096` 一类）先豁免。
     """
-    _w = s[i:i + _VALUE_WINDOW]
-    _v, _p = _value_run(_w, 0)
-    return _v, i + _p
+    n = len(wl)
+    _pad = " \t\xa0\u3000"
+    for m in _INDEXED_ROOT_LIT_RE.finditer(wl):
+        i = m.start()
+        while i > 0 and wl[i - 1] in _ID_PREFIX_CHARS:
+            i -= 1
+        j = m.end()
+        while j < n and wl[j] in _ID_PREFIX_CHARS:
+            j += 1
+        ident = wl[i:j]
+        if not ident:
+            continue
+        flat = _norm_key(ident).replace("_", "")
+        if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
+               for _safe in _SAFE_KEY_NAMES):
+            continue
+        if not (_is_sensitive_key_name(ident) or _INDEXED_ROOT_LIT_RE.search(ident)):
+            continue
+
+        def _skip(p: int) -> int:
+            while p < n and wl[p] in _pad:
+                p += 1
+            return p
+
+        def _close_of(p: int) -> int:
+            depth = 0
+            while p < n:
+                ch = wl[p]
+                if ch == "\n":
+                    return -1
+                if ch == "[":
+                    depth += 1
+                elif ch == "]":
+                    depth -= 1
+                    if depth == 0:
+                        return p
+                p += 1
+            return -1
+
+        p = j
+        saw_index = False
+        # 词根自己在括号里：`note[user[pwd][0]=X]` —— 从外层 `[` 起算
+        if i > 0 and wl[i - 1] == "[":
+            close = _close_of(i - 1)
+            if close < 0:
+                continue
+            p = close + 1
+            saw_index = True
+        while True:
+            q = _skip(p)
+            if q < n and wl[q] == "[":
+                close = _close_of(q)
+                if close < 0:
+                    break
+                saw_index = True
+                p = close + 1
+                continue
+            # 后缀链：`_prod` / `.prod` / `_v2`，之后还可以再接下标的
+            r = p
+            if r < n and wl[r] in "_-.":
+                r += 1
+                while r < n and wl[r] in _ID_PREFIX_CHARS:
+                    r += 1
+                p = r
+                continue
+            break
+        if not saw_index:
+            continue
+        q = _skip(p)
+        while q < n and wl[q] in ")]}":
+            q = _skip(q + 1)
+        if q < n and wl[q] in "=:":
+            return True
+    return False
 
 
 def _scan_candidates(s: str, prot: str = "") -> bool:
