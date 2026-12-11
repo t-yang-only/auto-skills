@@ -2216,6 +2216,12 @@ def _key_occurrence_exempt(joined: str, spans, start: int, end: int,
         return True
     if hit_text != "tokens":
         return False
+    # 统计前缀豁免只在前面的**每一段**都是统计前缀时成立：`user_max_tokens` /
+    # `password_max_tokens` 里 `user`/`password` 不是统计词，整名按凭据判
+    # （codex / agy 第三十四、三十七轮；dict 路径与自由文本必须同口径）。
+    _pre_toks = [joined[ts:te] for ts, te in spans if te <= start and joined[ts:te]]
+    if any(t not in _SAFE_KEY_PREFIXES for t in _pre_toks):
+        return False
     if pre:
         return pre in _SAFE_KEY_PREFIXES
     if prev_tok:
@@ -2244,15 +2250,16 @@ def _is_sensitive_key_name(key: Any) -> bool:
     """
     if not isinstance(key, str):
         return False
-    for _vi, v in enumerate(_key_variants(key)):
+    # 安全名单只按**原始键名**判一次：变体会剥掉前缀（`user_max_tokens` → `max_tokens`），
+    # 拿变体去查名单会把真字段名整条放行（codex 第三十四/三十七轮、agy 第三十四轮）。
+    _orig_flat = _norm_key(key).replace("_", "")
+    if _orig_flat in _SAFE_KEY_NAMES:
+        return False
+    for v in _key_variants(key):
         norm = _norm_key(v)
         if not norm:
             continue
         joined = norm.replace("_", "")
-        # 安全名单只对**键名本身**生效：变体会剥掉前缀（`user_max_tokens` → `max_tokens`），
-        # 拿变体去查名单会把这把真字段名整条放行（codex / agy 第三十四轮）。
-        if _vi == 0 and joined in _SAFE_KEY_NAMES:
-            return False
         _raw_low = re.sub(r"[^a-z0-9]", "", str(v).lower())
         _alnum_pos = [i for i, ch in enumerate(str(v).lower()) if ch.isalnum()]
         for _safe in _SAFE_KEY_NAMES:
