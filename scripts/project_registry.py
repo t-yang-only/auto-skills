@@ -1422,7 +1422,7 @@ def _indexed_assignment_hides(wl: str) -> bool:
         if any(flat == _safe or (flat.endswith(_safe) and len(flat) > len(_safe))
                for _safe in _SAFE_KEY_NAMES):
             continue
-        if not (_is_sensitive_key_name(ident) or _INDEXED_ROOT_SUFFIX_RE.search(ident)):
+        if not (_is_sensitive_key_name(ident) or _INDEXED_ROOT_LIT_RE.search(ident)):
             continue
         p = j
         groups = 0
@@ -1432,7 +1432,21 @@ def _indexed_assignment_hides(wl: str) -> bool:
                 q += 1
             if q >= n or wl[q] != "[":
                 break
-            close = wl.find("]", q, n)
+            # 按深度配对：`dbpass[a[0]]=1` 的内层 `]` 不算结束（agy 第三十四轮 B2）。
+            depth = 0
+            r = q
+            close = -1
+            while r < n:
+                if wl[r] == "[":
+                    depth += 1
+                elif wl[r] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        close = r
+                        break
+                elif wl[r] == "\n":
+                    break
+                r += 1
             if close < 0:
                 break
             groups += 1
@@ -1443,6 +1457,24 @@ def _indexed_assignment_hides(wl: str) -> bool:
         while q < n and wl[q] in " \t":
             q += 1
         if q < n and wl[q] in "=:":
+            return True
+    return False
+
+
+_SAFE_TAIL_ASSIGN_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?P<pre>[A-Za-z0-9_\-]{1,24}_)"
+    r"(?P<safe>max_tokens|token_count|token_counts|token_saving_mode)"
+    r"\s*[:=]\s*[\"\']?(?P<val>[^\s\"\',;]{1,64})")
+
+
+def _safe_tail_holds_credential(wl: str) -> bool:
+    """`user_max_tokens=DemoOnly42`：安全尾 + 显式前缀 + **非数值**值 ⇒ 按凭据判。
+
+    统计字段的值是数字（`max_tokens: 4096`），带显式前缀却给非数值时字段语义已经不成立
+    （codex / agy 第三十四轮一致判定该隐）。
+    """
+    for m in _SAFE_TAIL_ASSIGN_RE.finditer(wl):
+        if not re.fullmatch(r"\d+(?:\.\d+)?", m.group("val")):
             return True
     return False
 
@@ -1464,6 +1496,8 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # 保护位与文本错位：不能猜，按「有候选」处理（fail-closed）。
         return True
     if _indexed_assignment_hides(wl):
+        return True
+    if _safe_tail_holds_credential(wl):
         return True
     if _QUERY_STRONG_RE.search(wl):
         return True
@@ -1537,7 +1571,11 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
         # （agy 第三十三轮阻断 5，实测 n=400 已达 2.7 秒）。512 字符足够覆盖任何
         # 真实凭据值，同时把每处开销钉成常数。
         v, _vpos = _value_run(wl, _pend)
+        _vtail = ""
         if len(v) > 512:
+            # 只截断会 fail-open（agy 第三十四轮 B3：`dbpass=alpha <510×a> M8kP3qZ9xL`
+            # 的凭据落在截断之后）。尾部再取 128 字符参与词元判定，代价是常数。
+            _vtail = v[-128:]
             _vpos = _vpos - (len(v) - 512)
             v = v[:512]
         if not v:
@@ -1568,8 +1606,10 @@ def _scan_candidates(s: str, prot: str = "") -> bool:
             return True
         vprot = (prot[_vpos - len(v):_vpos]
                  if prot and len(prot) == len(wl) else "")
-        if any(_looks_like_secret_value(t)
-               for t in _pass_value_token(v, vprot).split()):
+        _toks = _pass_value_token(v, vprot).split()
+        if _vtail:
+            _toks = _toks + _vtail.split()
+        if any(_looks_like_secret_value(t) for t in _toks):
             return True
     return False
 
@@ -2124,12 +2164,14 @@ def _is_sensitive_key_name(key: Any) -> bool:
     """
     if not isinstance(key, str):
         return False
-    for v in _key_variants(key):
+    for _vi, v in enumerate(_key_variants(key)):
         norm = _norm_key(v)
         if not norm:
             continue
         joined = norm.replace("_", "")
-        if joined in _SAFE_KEY_NAMES:
+        # 安全名单只对**键名本身**生效：变体会剥掉前缀（`user_max_tokens` → `max_tokens`），
+        # 拿变体去查名单会把这把真字段名整条放行（codex / agy 第三十四轮）。
+        if _vi == 0 and joined in _SAFE_KEY_NAMES:
             return False
         _raw_low = re.sub(r"[^a-z0-9]", "", str(v).lower())
         _alnum_pos = [i for i, ch in enumerate(str(v).lower()) if ch.isalnum()]

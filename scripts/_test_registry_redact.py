@@ -3469,6 +3469,10 @@ def main():
         "x" * 65 + "pwd[0]=X",                 # 第三十四轮：前缀不设界
         "dbpass[0][1][2][3][4]=X",             # 第三十四轮：下标层数不设界
         "pwd[" + "0" * 121 + "]=X",            # 第三十四轮：单层下标宽度不设界
+        "dbpass[a[0]]=1",                      # 第三十四轮 agy：嵌套下标按深度配对
+        "dbpass[0][a[0]]=X", "pwd[a[0]]=X",
+        "pwd_prod[0]=X", "a" * 25 + "pwd[0]=X",  # 词根在标识符内部命中
+        "dbpass=alpha " + "a" * 510 + " M8kP3qZ9xL",  # 长值尾部不 fail-open
     ]
     _keep48 = [
         "max_tokens[0]=4096", "pwd: /home/user",
