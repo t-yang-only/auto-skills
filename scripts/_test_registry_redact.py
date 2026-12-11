@@ -2317,7 +2317,8 @@ def main():
                    + r"*secret)")
     _OLD_KV = r"\s*[\"'`]?\s*[:=：＝]"
     _save_kv = (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
-                pr._iter_pass_assignments, pr._iter_key_assignments)
+                pr._iter_pass_assignments, pr._iter_key_assignments,
+                pr._iter_strong_key_assignments)
     pr._STRONG_KEY_RE = _re.compile(
         r"(?i)(?<![A-Za-z0-9])(?P<key>" + _OLD_STRONG + r")" + _OLD_KV)
     pr._STRONG_KEY_PREFIXED_RE = _re.compile(
@@ -2328,6 +2329,7 @@ def main():
     # 契约，只退其中三条会让新守卫兜住、判据变绿（假绿）。扫描器置空 = 完整键名不再参与
     # 判定（`password[1000]` / `password["prod"]` 这类形状就此放行）。
     pr._iter_key_assignments = lambda text: ()
+    pr._iter_strong_key_assignments = lambda text: ()
     try:
         _m54 = [pr._redact(x) for x in ("**password**: M8kP3qZ9xL",
                                         'cfg["password"]=M8kP3qZ9xL',
@@ -2335,7 +2337,8 @@ def main():
                                         "dbpass1=M8kP3qZ9xL")]
     finally:
         (pr._STRONG_KEY_RE, pr._STRONG_KEY_PREFIXED_RE,
-         pr._iter_pass_assignments, pr._iter_key_assignments) = _save_kv
+         pr._iter_pass_assignments, pr._iter_key_assignments,
+         pr._iter_strong_key_assignments) = _save_kv
     ck("M54 键名包裹符/下标/点分退回旧口径时四条原样",
        all(x != W for x in _m54), [x[:24] for x in _m54])
 
@@ -3291,6 +3294,116 @@ def main():
         pr._is_bare_pass_key_name = _orig_bare42
     ck("M84 关掉裸 pass 判定时 T42-H0 原样（证明它在片段前瞻里是唯一守卫）",
        _m84 != W, repr(_m84)[:40])
+
+    # ------------------------------------------------- T45 第 30 轮三处漏判
+    section("T45 长前缀强键 / 方括号内赋值 / Unicode 小写偏移")
+    L45 = "M8kP3qZ9xL"
+    hide45 = [
+        ("65 字符前缀 + 空格强键", "x" * 65 + " api key=" + L45),
+        ("65 字符前缀 + pass word", "x" * 65 + " pass word=" + L45),
+        ("160 字符前缀（远超旧设界 64）", "y" * 160 + "_api_key=" + L45),
+        ("70 前缀 + 制表符强键", "z" * 70 + " api\tkey=" + L45),
+        ("方括号内 password", "note[password[0]=" + L45 + "]"),
+        ("方括号内 api_key", "cfg[api_key[0]=" + L45 + "]"),
+        ("方括号内 db_secret", "a[db_secret[0]=" + L45 + "]"),
+        ("方括号内 cfg_secret", "items[cfg_secret[0]=" + L45 + "]"),
+        ("下标本身仍判（正向对照）", "password[1000]=" + L45),
+        ("İ 前缀裸 pass", "\u0130 pass=" + L45),
+        ("İ 前缀强键", "\u0130 api key=" + L45),
+        ("裸 userinfo 非安全前缀（对照）", "deploy:LEAKPW123@10.1.2.3"),
+    ]
+    for _nm, _raw in hide45:
+        _got = pr._redact(_raw)
+        ck("T45 整条隐去：%s" % _nm, _got == W, repr(_got)[:48])
+    keep45 = [
+        ("文档锚点未误伤", "https://docs.example/guide#sections%3Btoken:overview"),
+        ("mailto 本地部分带数字", "mailto:alice2026@example.com"),
+        ("author 带数字", "author:bob1984@example.com"),
+        ("npm 作用域包", "npm:lodash@4.17.21"),
+    ]
+    for _nm, _raw in keep45:
+        _got = pr._redact(_raw)
+        ck("T45 原样保留：%s" % _nm, _got == _raw, repr(_got)[:56])
+
+    # 写入级：长前缀强键必须真的落盘前就隐去（不进 JSONL 任何字段）
+    _w45 = _WORK / "work-t45"
+    _w45.mkdir(parents=True, exist_ok=True)
+    pr.register_event("note",
+                      project={"path": str(_w45), "top": str(_w45),
+                               "remote_normalized": "github.com/plain/repo"},
+                      name="前缀 " + "x" * 65 + " api key=" + L45,
+                      result="方括号 note[password[0]=" + L45 + "]")
+    _t45 = tree_text(_TMP)
+    ck("T45 写入级：长前缀/方括号内凭据零落盘", L45 not in _t45,
+       repr([ln for ln in _t45.splitlines() if L45 in ln][:2]))
+    # 控制：该字段确实进过事件流，但它本身含凭据候选，所以整条被换成占位符
+    # （这正是期望行为）。因此「写进去了」的判据只能落在占位符出现，
+    # 不能要求原文出现——原文出现反而是缺陷。
+    ck("T45 写入级：占位符确实写进事件流（而非字段被丢弃）",
+       _t45.count(W) >= 2, "placeholder x%d" % _t45.count(W))
+
+    # 变异自检 1：强键扫描器置空 → 长前缀两条必须明文（证明它是唯一守卫）
+    _save_si = pr._iter_strong_key_assignments
+    pr._iter_strong_key_assignments = lambda text: ()
+    try:
+        _m45a = [pr._redact("x" * 65 + " api key=" + L45),
+                 pr._redact("y" * 160 + "_api_key=" + L45)]
+    finally:
+        pr._iter_strong_key_assignments = _save_si
+    # 实测结论：置空后两条**仍然隐去**——长前缀还会被「展平后全文强键搜索」
+    # （`_flatten_tracked` 抹掉空白后 `apikey=` 命中 `_STRONG_KEY_RE`）兜住。
+    # 所以这一层是冗余的防御层、不是唯一守卫：这里按判据方法论**记录冗余**，
+    # 不把「删掉它仍是绿的」硬说成判据不足。
+    ck("M85 强键扫描器置空仍隐去（被展平全文搜索兜住，属冗余防御层）",
+       all(x == W for x in _m45a), [x[:26] for x in _m45a])
+
+    # 该守卫真正要保证的性质是「前缀不设界」，用单元级判据直接锁住：
+    # 旧实现的前缀量词是 {0,64}，65 字符前缀就会整条漏判（第三十轮两家共同报出）。
+    _long45 = "q" * 4096 + "api key=" + L45
+    _gen45 = list(pr._iter_strong_key_assignments(_long45))
+    ck("T45 前缀不设界：4096 字符前缀仍产出完整键名",
+       bool(_gen45) and len(_gen45[0][0]) > 64,
+       "命中 %d 条，键名长 %d" % (len(_gen45), len(_gen45[0][0]) if _gen45 else -1))
+    ck("T45 前缀不设界：该条整条隐去", pr._redact(_long45) == W,
+       repr(pr._redact(_long45))[:32])
+
+    # 变异自检 2：方括号配对不判内部赋值 → 方括号四条必须明文
+    _save_kre = pr._key_run_end
+
+    def _kre_no_inner(text, i, match=None):
+        m = pr._bracket_matches(text) if match is None else match
+        j = i
+        limit = len(text)
+        while j < limit and text[j] in pr._ID_CHARS:
+            j += 1
+        while j < limit:
+            if text[j] != "[":
+                break
+            close = m.get(j, -1)
+            if close < 0 or close >= limit:
+                break
+            j = close + 1
+            while j < limit and text[j] in pr._ID_CHARS:
+                j += 1
+        return j
+
+    pr._key_run_end = _kre_no_inner
+    try:
+        _m45b = [pr._redact(x) for x in
+                 ("note[password[0]=" + L45 + "]", "cfg[api_key[0]=" + L45 + "]")]
+    finally:
+        pr._key_run_end = _save_kre
+    ck("M86 方括号不判内部赋值时两条明文（唯一守卫）",
+       all(x != W for x in _m45b), [x[:26] for x in _m45b])
+
+    # 变异自检 3：裸 pass 扫描器置空 → İ 前缀那条必须明文
+    _save_pa = pr._iter_pass_assignments
+    pr._iter_pass_assignments = lambda text: ()
+    try:
+        _m45c = pr._redact("\u0130 pass=" + L45)
+    finally:
+        pr._iter_pass_assignments = _save_pa
+    ck("M87 裸 pass 扫描器置空时 İ 前缀明文（唯一守卫）", _m45c != W, _m45c[:26])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
