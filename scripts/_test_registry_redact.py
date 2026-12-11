@@ -3519,6 +3519,25 @@ def main():
        all(pr._redact(x) == x for x in _keep48),
        [x[:24] for x in _keep48 if pr._redact(x) != x])
 
+    # ---- T49 第三十五/三十六轮：长值中段、安全尾扫描、下标夹在键名里 ----
+    _hide49 = [
+        "dbpass=alpha " + "a" * 2000 + " M8kP3qZ9xL",   # 第 2000 字符后的凭据也得判
+        "dbpass=" + "a" * 3000 + "M8kP3qZ9xL",
+        "user_max_tokens=DemoOnly42", "user_max_tokens: DemoOnly42",
+        "user_max_tokens[0]=X", "a" * 25 + "_max_tokens=DemoOnly42",
+    ]
+    _keep49 = [
+        "max_tokens: 4096", "user_max_tokens: 4096", "max_tokens[0]=4096",
+        "token_count: 1200", "token_counts: 1200", "tokensavingmode: X",
+        "token_saving_mode: true", "pass=1;" * 3,
+    ]
+    ck("T49 长值中段与安全尾带前缀都判",
+       all(pr._redact(x) == W for x in _hide49),
+       [x[:20] for x in _hide49 if pr._redact(x) != W])
+    ck("T49 数值型统计字段与裸开关仍保留",
+       all(pr._redact(x) == x for x in _keep49),
+       [x[:20] for x in _keep49 if pr._redact(x) != x])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1
