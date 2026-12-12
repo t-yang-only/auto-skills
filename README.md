@@ -148,6 +148,7 @@ auto-skills/
 │   ├── config.example.yaml # 完整配置说明与注释范本
 │   └── db.password.example # 数据库密码文件范本 (复制为 db.password 并填真值)
 ├── scripts/
+│   ├── skill_catalog.py    # 路由与项目说明共用的内置成员、私有扩展和多根寻址
 │   ├── auto_router.py      # v3.0 智能多根自适应寻址、任务分级与协同命令分发器
 │   ├── db_sync.py          # 数据库存储与全链路自动落库引擎 (MySQL 8.4 专有子账户支持)
 │   ├── experience_mining.py# 历史工具链调用与经验挖掘沉淀引擎 (30天滚动清理)

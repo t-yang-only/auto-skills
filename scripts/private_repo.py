@@ -460,8 +460,8 @@ def _skill_one_liner() -> str:
 
 def _members_by_category() -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
-    import auto_router as ar
-    for name, _label, cat, mode, pat, _stage in ar.get_all_members():
+    from skill_catalog import get_all_members
+    for name, _label, cat, mode, pat, _stage in get_all_members():
         if mode == "baseline" or not pat:
             continue
         out.setdefault(str(cat), []).append(str(name))
