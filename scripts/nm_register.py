@@ -56,6 +56,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import log_db_error, note_optional_failure
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from runtime_io import log_db_error, note_optional_failure
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -97,15 +107,7 @@ def _n_items(v) -> int:
 
 def _db_note(where: str, exc: BaseException) -> None:
     """落库失败留痕，替代原来的 `except Exception: pass`。"""
-    try:
-        log_dir = Path(__file__).resolve().parent.parent / ".evolution"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        from datetime import datetime as _dt
-        with open(log_dir / "db_sync_errors.log", "a", encoding="utf-8") as f:
-            f.write(f"{_dt.now().isoformat(timespec='seconds')} [nm_register:{where}] "
-                    f"{type(exc).__name__}: {exc}\n")
-    except Exception:
-        pass
+    log_db_error(f"nm_register:{where}", exc)
 
 
 def _bump_skill_usage(action: str) -> None:

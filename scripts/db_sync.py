@@ -44,6 +44,8 @@ except ImportError:
     sys.path.insert(0, str(SCRIPT_DIR))
     import config_manager
 
+from runtime_io import log_db_error
+
 try:
     import pymysql
 except ImportError:
@@ -763,17 +765,8 @@ def _log_db_error(where: str, exc: BaseException) -> None:
     发现。这里统一写到 .evolution/db_sync_errors.log：stdout 保持干净（agent 在
     读 stdout），但失败可追溯。
     """
-    try:
-        # 落点必须跟状态文件同源（_state_dir 在隔离时指向临时目录）。写死
-        # .evolution 的后果是「隔离库里的失败被记进真实生产日志」——真实日志
-        # 被测试噪音污染，而库本身没问题：2026-11-13 那 50 行全是这个来源。
-        log_dir = _state_dir()
-        log_dir.mkdir(parents=True, exist_ok=True)
-        with open(log_dir / "db_sync_errors.log", "a", encoding="utf-8") as f:
-            f.write(f"{datetime.now().isoformat(timespec='seconds')} [{where}] "
-                    f"{type(exc).__name__}: {exc}\n")
-    except Exception:
-        pass
+    # 隔离时日志与临时库的状态文件同目录。
+    log_db_error(where, exc, _state_dir)
 
 
 @contextlib.contextmanager

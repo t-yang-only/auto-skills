@@ -94,6 +94,16 @@ nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与�
 """
 
 from __future__ import annotations
+
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import note_optional_failure
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from runtime_io import note_optional_failure
 from functools import lru_cache
 
 import argparse
@@ -2658,40 +2668,12 @@ def sanitize_slug(text: str, limit: int = 40) -> str:
 # --------------------------------------------------------------------------- #
 
 def _cfg_registry_enabled() -> Optional[bool]:
-    """读 .evolution/config.yaml 的 registry.enabled。读不到就返回 None（按默认开）。
-
-    刻意不强依赖 PyYAML：技能链路上跑的可能是不带 yaml 的解释器（已有先例），
-    而这里只需要一个布尔量。有 yaml 就用 yaml（更准），没有就走行扫描。
-    """
-    cfg = EVOLUTION_DIR / "config.yaml"
-    if not cfg.exists():
-        return None
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return None
-    try:
-        import yaml  # type: ignore
-        data = yaml.safe_load(text) or {}
-        node = data.get("registry") if isinstance(data, dict) else None
-        if isinstance(node, dict) and "enabled" in node:
-            return bool(node.get("enabled"))
-        return None
-    except Exception:
-        pass
-    # 行扫描兜底：只认「registry: 段落下缩进的 enabled:」
-    in_reg = False
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        if not raw.startswith((" ", "\t")):
-            in_reg = raw.split(":")[0].strip() == "registry"
-            continue
-        if in_reg:
-            k, _, v = raw.strip().partition(":")
-            if k.strip() == "enabled":
-                return v.strip().lower() in ("true", "1", "yes", "on")
-    return None
+    """保留登记库独立的覆盖层路径和三态返回值。"""
+    if __package__:  # python -m scripts.project_registry 时 scripts/ 不在 sys.path
+        from .config_manager import registry_enabled_override
+    else:
+        from config_manager import registry_enabled_override
+    return registry_enabled_override(EVOLUTION_DIR / "config.yaml")
 
 
 def is_enabled() -> bool:
@@ -3275,7 +3257,11 @@ def register_event(
         _rotate_events_if_needed(pdir, ep)
         if not _append_jsonl(ep, event):
             # 事实源写失败必须出声：否则接手方看到的时间线缺一段，却以为那段时间没人干活。
-            _note_error("append_event(%s)" % stage, OSError("append failed: %s" % ep))
+            # 这里是**返回值**失败（写不进去的对象是目录/磁盘满等），不抛异常，
+            # 所以不能只靠下面的 except 分支——两处都要报。
+            _append_failure = OSError("append failed: %s" % ep)
+            _note_error("append_event(%s)" % stage, _append_failure)
+            note_optional_failure("项目登记(%s)" % stage, _append_failure)
             return False
 
         # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件
@@ -3308,6 +3294,9 @@ def register_event(
             _note_error("register_event(%s)" % stage, e)
         except Exception:
             pass
+        # 错误日志是给人查的，调用方看不到；旁路失败必须同时在 stderr 留一行，
+        # 否则「登记没生效」只能靠事后翻 .errors 日志才发现。
+        note_optional_failure("项目登记(%s)" % stage, e)
         return False
 
 
@@ -4279,6 +4268,7 @@ def hook_route(query: str, plan: Dict[str, Any], actor: str = "auto_router",
             _note_error("hook_route", e)
         except Exception:
             pass
+        note_optional_failure("项目登记(hook_route)", e)
         return False
 
 

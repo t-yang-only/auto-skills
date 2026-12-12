@@ -46,6 +46,16 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import masked_display
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from runtime_io import masked_display
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -184,12 +194,8 @@ def save_channels_config(cfg: Dict[str, Any]) -> bool:
 
 
 def mask_secret(val: str) -> str:
-    """脱敏展示密钥"""
-    if not val:
-        return "<未配置>"
-    if len(val) <= 8:
-        return "***"
-    return f"{val[:4]}...{val[-4:]}"
+    """脱敏显示，保留当前渠道的空值提示和截断格式。"""
+    return masked_display(val, empty="<未配置>", edge=4, separator="...")
 
 
 # ==============================================================================

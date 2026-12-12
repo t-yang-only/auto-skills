@@ -32,12 +32,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
-import socket
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    from runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -64,15 +71,6 @@ EVENTS: Dict[str, str] = {
 }
 
 
-def _hostname() -> str:
-    """主机名做文件名：只保留 [A-Za-z0-9_.-]，其余换 _，避免路径非法。"""
-    try:
-        raw = socket.gethostname() or "unknown-host"
-    except Exception:
-        raw = "unknown-host"
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", raw) or "unknown-host"
-
-
 def journal_dir() -> Path:
     """日志目录：默认 .evolution/journal/，被 AUTO_SKILLS_JOURNAL_DIR 覆盖时用它。"""
     override = (os.environ.get(JOURNAL_DIR_ENV) or "").strip()
@@ -89,26 +87,13 @@ def record(event: str, **fields: Any) -> bool:
     """
     if not event:
         return False
-    entry: Dict[str, Any] = {
-        "ts": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-        "host": _hostname(),
-        "pid": os.getpid(),
-        "event": event,
-    }
+    entry = event_header(event)
     for k, v in fields.items():
         if v is None:
             continue
         entry[k] = v
     try:
-        # json.dumps 必须在 try 内：传入不可序列化的值时它自己就会抛，
-        # 而「写日志永不抛异常」是这个模块对调用方的唯一承诺（回归用例钉着这条）。
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
-        path = journal_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # O_APPEND + 单次 write：多进程并发时整行不撕裂（行远小于 4KB）。
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
-            f.write(line)
-        return True
+        return append_jsonl(journal_file(), entry)
     except Exception:
         return False
 

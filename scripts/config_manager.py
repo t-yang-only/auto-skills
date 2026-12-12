@@ -450,16 +450,14 @@ def get_default_config() -> Dict[str, Any]:
     }
 
 
-def load_config() -> Dict[str, Any]:
-    # 缓存命中：两份配置文件签名未变就直接返回副本（见文件头 _CACHE 说明）。
-    sig = _config_sig()
-    if _CACHE["cfg"] is not None and _CACHE["key"] == sig:
-        return copy.deepcopy(_CACHE["cfg"])
+def _clear_override_error() -> None:
+    """错误和产生它的文件签名必须成对失效。"""
+    _LOAD_ERRORS.pop("override", None)
+    _LOAD_ERROR_SIG.pop("override", None)
 
-    # 技能根漂移或本身是链接时，基础层（读、首次初始化、写）一律不可信：
-    # `a/.dist/snapshot -> b/.dist/snapshot` 下 `_is_link_like(CONFIG_FILE)`
-    # 会穿过外层链接看到普通文件、返回 False，于是能跨副本读/建/写
-    # （agy 第 92 轮 R92-1）。这里一次性拦住，后面不必逐层重复。
+
+def _reject_untrusted_root() -> bool:
+    """两次检查共用同一条拒绝路径，避免缓存漂移后的基础层。"""
     if _skill_root_drifted() or _is_link_like(SKILL_ROOT) or _is_link_like(SKILL_ROOT.parent):
         # 必须记错误（agy 第 93 轮 R93-2）：`run_auto_setup` 只认
         # `_LOAD_ERRORS["override"]`，不记的话它会照旧拉人格、连 7 个 Agent，
@@ -472,8 +470,12 @@ def load_config() -> Dict[str, Any]:
         invalidate_config_cache()
         print(f"[WARN] 技能根 {SKILL_ROOT} 在运行期已解析到别处或本身是链接/重解析点，"
               "拒绝读写基础层（只使用内置默认配置）。", file=sys.stderr)
-        return get_default_config()
+        return True
+    return False
 
+
+def _prepare_base() -> tuple:
+    """仅在可信目录中初始化基础配置，读失败仍由调用方决定如何回退。"""
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -509,11 +511,11 @@ def load_config() -> Dict[str, Any]:
                       file=sys.stderr)
         else:
             save_config(get_default_config(), target="base")  # 首次初始化才写基础层
+    return base_dir_sig
 
-    # 基础层签名必须在**读取之前**采样（agy 第 83 轮）：读之后才采样会把
-    # 「解析窗口内被改过」的文件记成新签名，于是缓存一直命中、永远返回旧内容。
-    base_sig = _file_sig(CONFIG_FILE)
 
+def _load_base() -> Dict[str, Any]:
+    """读基础层。缺依赖时仍返回默认值，由入口跳过覆盖层。"""
     base = get_default_config()
     if not yaml:
         # 缺 pyyaml 时必须显式报出来，不能静默降级。
@@ -537,8 +539,7 @@ def load_config() -> Dict[str, Any]:
         # 必须在这里清掉，否则修好漂移后同进程仍被判覆盖层不可解析、永久拒写
         # （agy 第 95 轮新缺陷 3）。
         if _is_skill_root_err(_LOAD_ERRORS.get("override")):
-            _LOAD_ERRORS.pop("override", None)
-            _LOAD_ERROR_SIG.pop("override", None)
+            _clear_override_error()
         return base
     if CONFIG_FILE.exists() and (_is_link_like(CONFIG_DIR) or _is_link_like(CONFIG_FILE)
                                  or _is_hardlinked(CONFIG_FILE)):
@@ -557,46 +558,32 @@ def load_config() -> Dict[str, Any]:
             print(f"[WARN] 解析 config.yaml 失败: {e}，将采用默认空配置。",
                   file=sys.stderr)
 
-    # 覆盖层签名只采样一次并复用（agy 第 82 轮）：`_LOAD_ERROR_SIG` 与
-    # `_CACHE["key"]` 若各采一次，两次之间文件被改写就会把「旧错误签名 +
-    # 新缓存签名」配成一对 —— save_config 的重判永远对不上、错误永不清除。
-    # 基准点取在**解析之前**：解析期间文件又被改时缓存键仍是旧签名，
-    # 下次必然重读，属安全侧。
-    ov_sig = _file_sig(EVOLUTION_OVERRIDE)
-    ov_dir_sig = _dir_sig(EVOLUTION_OVERRIDE.parent)
-    ov_target_sig = _override_target_dir_sig()
-    root_sig = (_dir_sig(SKILL_ROOT), _dir_sig(SKILL_ROOT.parent))
+    return base
 
-    # 检查是否有 .evolution/ 私有层覆盖
-    _ov_unsafe = ""
-    # 技能根这一层必须挂在**文件级**守卫之前，与 save_config 同序（agy 第 98 轮 Low #2）：
-    # 入口处已判过一次，但入口到此之间技能根仍可能被换（TOCTOU）——
-    # 那时先命中文件级分支会把「病根在 SKILL_ROOT」说成「这个文件是硬链接」，
-    # 提示指向另一份副本里的文件，照做解不开。
-    #
-    # 而且这一支必须**与入口同口径直接早退**（agy 第 99 轮 Low #2）：只记错误继续往下走，
-    # 会把（可能已从漂移副本读入的）base 连同 `_skill_root_drifted()==True` 一起写进缓存；
-    # 缓存键里那一项还是 True，下次调用在缓存命中处返回这份 base，
-    # 绕过入口的 `invalidate_config_cache()` + `get_default_config()` 回退 ——
-    # 等于同一状态在两条路径上给出两种结果。
-    if _skill_root_drifted() or _is_link_like(SKILL_ROOT) or _is_link_like(SKILL_ROOT.parent):
-        _LOAD_ERRORS["override"] = "技能根不可信（运行期漂移或本身是链接/重解析点）"
-        _LOAD_ERROR_SIG["override"] = _file_sig(EVOLUTION_OVERRIDE)
-        invalidate_config_cache()
-        print(f"[WARN] 技能根 {SKILL_ROOT} 在运行期已解析到别处或本身是链接/重解析点，"
-              "拒绝读写基础层（只使用内置默认配置）。", file=sys.stderr)
-        return get_default_config()
+
+def _override_path_problem() -> str:
+    """按文件形态、父目录的顺序检查；每层只判一次。"""
     if _is_link_like(EVOLUTION_OVERRIDE):
-        _ov_unsafe = "路径本身是链接/重解析点"
-    elif _is_hardlinked(EVOLUTION_OVERRIDE):
-        _ov_unsafe = "路径本身是硬链接（同一内容还有层外入口）"
-    else:
-        # 只调一次（agy 第 97 轮 Low #2）：两次调用之间技能根状态若恢复，
-        # `_ov_unsafe` 会被记成空串 —— 判到了不可信却放行一次跨副本读写。
-        _dir_unsafe = _override_dir_unsafe()
-        if _dir_unsafe:
-            _ov_unsafe = _dir_unsafe
-    if _ov_unsafe:
+        return "路径本身是链接/重解析点"
+    if _is_hardlinked(EVOLUTION_OVERRIDE):
+        return "路径本身是硬链接（同一内容还有层外入口）"
+    return _override_dir_unsafe()
+
+
+def _read_override_mapping() -> Dict[str, Any]:
+    """读合并和写前校验共享相同的空文档与类型规则，不触碰缓存。"""
+    data = yaml.safe_load(EVOLUTION_OVERRIDE.read_text(encoding="utf-8"))
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("覆盖层顶层不是映射（mapping）")
+    return data
+
+
+def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
+    """使用读取前的签名记录错误，保护损坏的覆盖层不被后续写入覆盖。"""
+    problem = _override_path_problem()
+    if problem:
         # 链接形态一律不读也不写：读会读到层外内容，写会穿链在层外落文件。
         # 硬链接（mklink /H，同卷免管理员）**没有**链接形态却与层外同一 inode，
         # 原地写等于改层外那份 —— 只查链接会让 run_auto_setup 先拉人格、连 Agent，
@@ -604,16 +591,16 @@ def load_config() -> Dict[str, Any]:
         # 技能根类错误**不加前缀**（agy 第 97 轮 Low #2）：`_is_skill_root_err` 按
         # 「技能根」开头判定，加了前缀会让 set_value / run_auto_setup / 缺 pyyaml 的
         # 清除分支都把它当普通解析失败 —— 提示指向「移走文件」，清除也算错分支。
-        _LOAD_ERRORS["override"] = (_ov_unsafe if _is_skill_root_err(_ov_unsafe)
-                                    else f"覆盖层不可用：{_ov_unsafe}")
+        _LOAD_ERRORS["override"] = (problem if _is_skill_root_err(problem)
+                                    else f"覆盖层不可用：{problem}")
         # 变异检查结论（agy 第 81 轮 M82-3）：这行对"链接"分支而言**功能上冗余**
         # —— save_config 会先用实时 `_is_link_like` 直接拒绝，走不到签名比对。
         # 保留它只为让 `_LOAD_ERRORS` 与 `_LOAD_ERROR_SIG` 成对出现（读代码时
         # 不必担心某一侧漏记），以及将来若把拒绝顺序改成"先比对签名"时仍然自洽。
         _LOAD_ERROR_SIG["override"] = ov_sig
-        print(f"[WARN] 覆盖层 {EVOLUTION_OVERRIDE} 不可用：{_ov_unsafe}（可能指向层外）:"
+        print(f"[WARN] 覆盖层 {EVOLUTION_OVERRIDE} 不可用：{problem}（可能指向层外）:"
               " 拒绝读取与写入。", file=sys.stderr)
-        if _is_skill_root_err(_ov_unsafe):
+        if _is_skill_root_err(problem):
             # 技能根漂移时「删链接/换普通文件」照做也解不开（agy 第 98 轮 Low #1）：
             # 病根在 SKILL_ROOT，提示必须指向恢复真源，与 save_config / set_value /
             # run_auto_setup 同口径。
@@ -626,22 +613,8 @@ def load_config() -> Dict[str, Any]:
                   "硬链接先复制出内容再删）后重跑。", file=sys.stderr)
     elif EVOLUTION_OVERRIDE.exists():
         try:
-            priv_content = EVOLUTION_OVERRIDE.read_text(encoding="utf-8")
-            priv_data = yaml.safe_load(priv_content)
-            if priv_data is None:
-                # 空文件 / 只有注释：等价于「没有覆盖项」。旧实现按「顶层不是映射」
-                # 永久拒绝写入，用户只能删文件（agy 第 84 轮 N6）。
-                priv_data = {}
-            if not isinstance(priv_data, dict):
-                # 合法 YAML 但不是映射（比如写成列表/标量）：不能当"读成功"放过去，
-                # 否则退回默认值继续跑、下一次写入把这份内容整份覆盖掉。
-                # 变异检查结论：功能上**冗余** —— deep_merge 对非映射本身就会抛
-                # AttributeError（'list' object has no attribute 'items'），
-                # 保留它只为把原因说人话（"顶层不是映射"比 AttributeError 可读）。
-                raise ValueError("覆盖层顶层不是映射（mapping）")
-            base = deep_merge(base, priv_data)
-            _LOAD_ERRORS.pop("override", None)
-            _LOAD_ERROR_SIG.pop("override", None)
+            base = deep_merge(base, _read_override_mapping())
+            _clear_override_error()
         except Exception as e:
             _LOAD_ERRORS["override"] = str(e)
             _LOAD_ERROR_SIG["override"] = ov_sig
@@ -657,17 +630,42 @@ def load_config() -> Dict[str, Any]:
         # ⚠️ 这里必须是 `if` 的 else（4 空格），不能写成 `try` 的 else：
         # try/else 只在"没抛异常"时执行，而"文件不存在"这个分支根本不会进 try，
         # 于是删掉坏文件后旧错误仍在、写入被自己锁死（agy 第 78 轮实测）。
-        _LOAD_ERRORS.pop("override", None)
-        _LOAD_ERROR_SIG.pop("override", None)
+        _clear_override_error()
 
-    # 落缓存。签名叫「现在」重取一次：首次初始化可能刚创建了配置文件，
-    # 用入口处那份签名会把「文件不存在」记成缓存键，导致下次永远不命中。
+    return base
+
+
+def load_config() -> Dict[str, Any]:
+    """返回默认值、基础层和私有覆盖层合并后的独立副本。"""
+    sig = _config_sig()
+    if _CACHE["cfg"] is not None and _CACHE["key"] == sig:
+        return copy.deepcopy(_CACHE["cfg"])
+    if _reject_untrusted_root():
+        return get_default_config()
+
+    base_dir_sig = _prepare_base()
+    # 文件签名必须在初始化后、解析前采样，解析期间变化留待下次重读。
+    base_sig = _file_sig(CONFIG_FILE)
+    base = _load_base()
+    if not yaml:
+        return base
+
+    # 覆盖层签名只采样一次并复用（agy 第 82 轮）：`_LOAD_ERROR_SIG` 与
+    # `_CACHE["key"]` 若各采一次，两次之间文件被改写就会把「旧错误签名 +
+    # 新缓存签名」配成一对 —— save_config 的重判永远对不上、错误永不清除。
+    # 基准点取在**解析之前**：解析期间文件又被改时缓存键仍是旧签名，
+    # 下次必然重读，属安全侧。
+    ov_sig = _file_sig(EVOLUTION_OVERRIDE)
+    ov_dir_sig = _dir_sig(EVOLUTION_OVERRIDE.parent)
+    ov_target_sig = _override_target_dir_sig()
+    root_sig = (_dir_sig(SKILL_ROOT), _dir_sig(SKILL_ROOT.parent))
+
+    # 两次读之间技能根仍可能换链。必须在文件级检查前早退，不缓存这份 base。
+    if _reject_untrusted_root():
+        return get_default_config()
+    base = _merge_override(base, ov_sig)
     _CACHE["cfg"] = base
-    # 必须与 `_config_sig()` **同构**（agy 第 88 轮 R88-1）：入口按 4 元组比对，
-    # 这里若写 2 元组就永远不相等 → 缓存 0% 命中，而且「缓存从不命中」会让
-    # 「修好目录后立刻读到新值」这类判据假绿。
-    # 必须与 `_config_sig()` **同构**（agy 第 88 轮 R88-1 的教训）：入口按几个
-    # 元素比对，这里就必须写几个；少一项会让缓存 100% 不命中。
+    # 顺序与 _config_sig 对齐，复用两次读取各自的原始签名。
     _CACHE["key"] = (base_sig, ov_sig, base_dir_sig, ov_dir_sig,
                      ov_target_sig, root_sig[0], root_sig[1],
                      _skill_root_drifted(), _BASELINE_ROOT_RESOLVED)
@@ -687,13 +685,9 @@ def _override_problem():
     if not yaml or not EVOLUTION_OVERRIDE.exists():
         return None
     try:
-        data = yaml.safe_load(EVOLUTION_OVERRIDE.read_text(encoding="utf-8"))
+        _read_override_mapping()
     except Exception as e:
         return str(e)
-    if data is None:
-        return None          # 空文件/纯注释 = 没有覆盖项，不是坏文件
-    if not isinstance(data, dict):
-        return "覆盖层顶层不是映射（mapping）"
     return None
 
 
@@ -846,6 +840,55 @@ def get_value(key_path: str, default: Any = None) -> Any:
         else:
             return default
     return curr if curr is not None else default
+
+
+def configured_path(key: str, root: Path, fallback: Path) -> Path:
+    """从合并配置解析路径：相对路径以调用方的技能根为准，不展开或重写绝对路径。"""
+    try:
+        value = get_value(key, "")
+        if value not in (None, ""):
+            path = Path(str(value))
+            return path if path.is_absolute() else root / path
+    except Exception as exc:
+        print(f"[WARN] 无法读取路径配置 {key}（{type(exc).__name__}），使用默认路径。",
+              file=sys.stderr)
+    return fallback
+
+
+def registry_enabled_override(path: Path) -> Optional[bool]:
+    """登记开关只取私有层。不能读合并值或顺带初始化基础层。"""
+    if not path.exists():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        print(f"[WARN] 无法读取登记开关（{type(exc).__name__}），使用默认值。", file=sys.stderr)
+        return None
+    if yaml:
+        try:
+            data = yaml.safe_load(text) or {}
+        except Exception as exc:
+            print(f"[WARN] 登记配置解析失败（{type(exc).__name__}），改用行扫描。", file=sys.stderr)
+        else:
+            node = data.get("registry") if isinstance(data, dict) else None
+            if isinstance(node, dict) and "enabled" in node:
+                return bool(node.get("enabled"))
+            return None
+    else:
+        print("[WARN] 缺少 pyyaml，登记开关改用行扫描。", file=sys.stderr)
+    # 行扫描兜底：只认「registry: 段落下缩进的 enabled:」
+    in_reg = False
+    for raw in text.splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if not raw.startswith((" ", "\t")):
+            in_reg = raw.split(":")[0].strip() == "registry"
+            continue
+        if in_reg:
+            k, _, v = raw.strip().partition(":")
+            if k.strip() == "enabled":
+                return v.strip().lower() in ("true", "1", "yes", "on")
+    return None
 
 
 def set_value(key_path: str, value: Any) -> bool:
