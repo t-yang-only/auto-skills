@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 # 两个 reconfigure 必须**各自** try：stdout 若是 io.StringIO（测试里常见），
 # 它没有 .reconfigure，同一个 try 会让后面的 stderr.reconfigure 被整段跳过
@@ -865,7 +865,7 @@ def _unmask_text(s: str) -> str:
 
 
 def _clauses(text: str, restore: bool = True):
-    # 变异 M50-V8 证实：整句级 URL 掩码（build_smart_plan 的 _q_match）已覆盖当前
+    # 变异 M50-V8 证实：整句级 URL 掩码（build_smart_plan 的 _q_masked）已覆盖当前
     # 全部判据，单独回退这一层 64 条不变红。保留它是防御——子句级消费者（_other、
     # _clause_lost_member、_vetoed_in_composite、_skill_object_mode 的子句回退）都吃它，
     # 一旦整句级掩码被收窄，这里仍是最后一道。
@@ -1626,13 +1626,8 @@ def _make_fallback_member(q: str = ""):
         return None
     for _n, _l, _c, _m, _p, _s in get_all_members():
         if _n == "writing-for-agents":
-            _path, _origin = resolve_member_path(_n)
-            return {
-                "skill": _n, "label": _l, "category": _c, "stage": _s, "mode": _m,
-                "why": "造技能=写给 agent 读的说明书（未命中更贴切成员时的兜底）",
-                "installed": _path is not None, "origin": _origin,
-                "path": str(_path) if _path else None,
-            }
+            return _selection(_n, _l, _c, _s, _m,
+                              "造技能=写给 agent 读的说明书（未命中更贴切成员时的兜底）")
     return None
 
 
@@ -2031,209 +2026,153 @@ def _name_vetoed(name: str, q: str, qm: str) -> bool:
     return True
 
 
-def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
-    # 用户输入若自带 `\x00U<k>\x00` 形态，先清掉：否则与 _mask_urls 的占位符撞车，
-    # restore 会越界（agy 第 50 轮 #6 复现 IndexError）。
-    q = re.sub(r"\x00U\d+\x00", " ", str(query or ""))
-    # 路由决策耗时基准。三条落库点（fast / full / cmd_trace）共用它——
-    # 以前它们直接调 record_tool_trace_db 而不传 duration_ms，走默认值 0，
-    # 于是 experience_mining 的「平均耗时」恒为 0.0ms（库里 489 行全 0）。
-    _t0 = time.time()
-    # 字段必须与「人格成员是否真被剔除」同口径：URL 里的 `/退出女友`
-    # 会报 persona_off=True 却仍派 talk-like-girlfriend（agy 第 54 轮缺陷 #4 第三例）。
-    persona_off = bool(PERSONA_OFF.search(_mask_urls(q)[0]))
-    persona_off_names = _persona_off_members(q)
-    tier, tier_reason = classify_task_tier(q, explicit_mode=mode)
+class _RouteInput(NamedTuple):
+    """本轮分发的输入。正文用于否定判断，匹配用掩码及其归一文本。"""
+    query: str
+    masked: str
+    normalized: str
+    members: List[Member]
+    persona_off_names: frozenset
+    skill_mode: str
+    make_extra: frozenset
 
-    all_members = get_all_members()
-    # 匹配用归一文本；q 保持原句（落库 / 回显 / 长度判定都用原句）
-    # URL 必须先掩码再归一：`_match_text` 会在中英交界插空格（`测试code-review` →
-    # `测试 code-review`），把 URL 截断成两半，后半段的成员名与否决词直接暴露给
-    # 词表与 `_vetoed`（agy 第 51 轮 #1 复现）。
-    _q_masked = _mask_urls(q)[0]
-    qm = _match_text(_q_masked)
-    # 句子在问「技能」本身时，描述里的领域词不构成本轮的领域工作（见 _skill_object_mode）
-    skill_mode = _skill_object_mode(q, qm)
-    # 造技能句里另有一件指对象的真活时，那件活的成员不许被 make 白名单吞掉
-    # （`写个 skill 顺便审一下这段代码`，agy 第 62 轮 1b）。
-    _make_extra = _make_extra_members(q, qm) if skill_mode == "make" else frozenset()
-    # 「找技能」模式下，URL/路径里的成员名是**被分析的对象**，不是本轮要用的能力
-    # （`有没有能分析 https://a.co/skillnet?id=1 的 skill` 曾把 skillnet 派进流水线，
-    # agy 第 49 轮 M-6-3）。匹配一律用 URL 掩码文本。
-    # URL 里的成员名在任何模式下都只是**被指向的东西**，不是本轮要用的能力：
-    # `帮我看看 https://a.co/x?ref=code-review 这个链接打不开` 曾因此派了 code-review。
-    # 「找技能」模式下尤其致命（URL 里的 skillnet/skill-discovery 会被当成能力）。
-    _q_match = _q_masked
-    _qm_match = qm
-    # 对比/选型问句要**两个**成员才能回答：极速档只派一个等于替用户做决定
-    # （agy 第 50 轮 #5：`code-review 跟 retro 的区别是什么` 落 FAST 只给了 code-review）。
-    if tier == "FAST_PATH" and mode not in ("explicit", "fast"):
-        _names_q = _distinct_named(q, [m[0] for m in all_members])
-        if len(_names_q) >= 2 and _CMP_Q.search(_q_match):
-            tier = "FULL_SDLC"
-            tier_reason = "对比/选型问句：句中同时出现两个成员名，必须两个都给出"
-    # 含「找/造技能」的子句、但整句另有活要干时，极速通道会只取「最长命中」那一个
-    # 成员（实测 `找个 debug skill 修报错` 在 auto 档只派 find-skills），把它误判成
-    # 轻量请求就等于把另一半工作丢掉。这类复合请求升回完整流水线。
-    # `fast` 与 `explicit` 一样是**用户显式命令**，不能被复合句守卫改判：
-    # 判据写成 `mode != "explicit"` 时，`--mode fast` 永远满足条件而被强行升档
-    # （agy 第 45 轮 E2）。
-    if tier == "FAST_PATH" and mode not in ("explicit", "fast") and (
-            (not skill_mode
-             and (_skill_clause_present(q, qm) or _micro_clause_present(q, qm)
-                  or _clause_lost_member(q, qm)))
-            # skill_mode 为 find/make 时，只要另有子句在干别的活，同样不许被截断：
-            # `有没有能做代码评审的skill，顺便帮我建个worktree` 曾只派 find-skills，
-            # 建 worktree 那半句整段消失（agy 第 55 轮第 6 项）。
-            or (skill_mode and _clause_lost_member(q, qm))):
-        tier = "FULL_SDLC"
-        tier_reason = "复合请求：含找/造技能或单件微任务的子句且另有活要干，不按极速通道截断"
+
+def _selection(name: str, label: str, category: str, stage: str, member_mode: str,
+               why: str) -> Dict[str, Any]:
+    """只有实际选中的成员才触发路径查找。"""
+    path, origin = resolve_member_path(name)
+    return {
+        "skill": name, "label": label, "category": category, "stage": stage,
+        "mode": member_mode, "why": why, "installed": path is not None,
+        "origin": origin, "path": str(path) if path else None,
+    }
+
+
+def _pipeline(selected: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """只暴露 CLI 约定的字段；两个档位都从零开始编号。"""
+    return [
+        {"order": i, "skill": item["skill"], "stage": item["stage"],
+         "role": item["label"], "why": item["why"], "origin": item["origin"],
+         "path": item["path"]}
+        for i, item in enumerate(selected)
+    ]
+
+
+def _add_skill_fallback(req: _RouteInput, selected: List[Dict[str, Any]]) -> None:
+    """极速未命中或完整模式未选到相应成员时，保留找/造技能的出口。"""
+    q, qm, skill_mode = req.query, req.normalized, req.skill_mode
+    # `_SKILL_FIND` 比 find-skills 的成员词表宽：差集里的问法（`帮我查一下能做代码评审的skill`）
+    # 会把领域成员压掉、find-skills 自己又没命中 → 空流水线（agy 第 51 轮 #2）。
+    # 只要判成 find 就必须有 find-skills 这个出口。
+    if (skill_mode == "find"
+            and not any(s["skill"] == "find-skills" for s in selected)
+            # 兜底不能绕过否决：`用 skillnet 搜一下有没有现成的技能` 里 find-skills
+            # 本就被 _VETO 否掉，硬加回来等于把用户的指名顶掉。
+            and not _vetoed("find-skills", q, qm)
+            and not _name_vetoed("find-skills", q, qm)):
+        selected.append(_selection(
+            "find-skills", "通过 npx skills (skills.sh) 快速检索并立即安装技能",
+            "acquire", "acquire", "match", "找技能请求的固定出口（skill_mode=find 兜底）"))
+    # 变异 M4 实测：同 M2，去掉 `_name_vetoed` 一行不改变判据（与 `_vetoed` 重叠），
+    # 保留为兜底闸。
+    if (skill_mode == "make"
+            and not any(s["stage"] not in ("pre-flight", "coordination") for s in selected)
+            and not _vetoed("writing-for-agents", q, qm)
+            and not _name_vetoed("writing-for-agents", q, qm)):
+        _fb = _make_fallback_member(q)
+        if _fb:
+            selected.append(_fb)
+
+
+def _fast_plan(req: _RouteInput, tier_reason: str) -> Dict[str, Any]:
+    """点名优先，其次是显式口令与最长命中；极速计划最多派发一项。"""
+    q, qm = req.query, req.normalized
     selected = []
+    # 寻找是否有强相关的单个专精技能（如 ponytail 或 cli）
+    # 最多选 1 个，但取**命中最长**的那条，不是列表里第一个命中的：
+    # 按顺序取首个命中时，靠前的宽泛成员会抢走更具体的成员（实测
+    # 「这个分支做完了，准备合并收尾」被 codex-project-closeout 的「收尾」抢走，
+    # 而不是更贴切的 finishing-a-development-branch 的「准备合并」）。
+    _best = None
+    for _idx, (_name, _label, _cat, _mode, _pat, _stage) in enumerate(req.members):
+        # 点名的成员即使没有词表（baseline / pat 为空）也要能被派到（按名字可调用）
+        _nh = _name_hit(_name, req.masked, qm)
+        # 「不用 X」「别用 /X」是显式否定：名字点到也不派，而且这条要压过**词表**命中
+        # （只把 _nh 置空不够——`不用 /retro` 仍会被 retro 自己的词表命中）
+        if _name_vetoed(_name, q, qm):
+            continue
+        if (_mode == "baseline" or not _pat) and _nh is None:
+            continue
+        if _mode == "explicit" and _name in req.persona_off_names:
+            continue
+        if _vetoed(_name, q, qm):
+            continue
+        # 变异检查（第 41 轮 M41-2 + 22 条查询对照）证实：本守卫当前**功能上冗余**——
+        # mode=="find" 的句子必然命中 find-skills 自己的宽词表，而本分支按「命中最长」取胜，
+        # 它总会盖过领域成员。保留它是防御：一旦 find-skills 的词表被收窄，这里仍能挡住误派。
+        # 真正兜住该回归的是下面 FULL_SDLC 分支的同名守卫（M41-3/M41-4 均被抓）。
+        # 显式点名（/caveman、@name）不受 find 抑制：用户问「有没有能帮我用 /caveman
+        # 的 skill」时要的是那个成员本身。只看 mode 不看 _nh 会把点名的成员一起吞掉
+        # ——有没有能帮我用 /caveman的 skill 曾只剩 find-skills（成员契约 C20b 抓出）。
+        # 只认**显式**点名（/caveman、@name）：裸提及（子句里出现成员名）不算，
+        # 否则「找个能审代码的 skill」里的 code-review 会被当点名派出去（成员契约 C24）。
+        if (req.skill_mode == "find" and _name not in _SKILL_META
+                and _name_hit(_name, req.masked, qm, bare=False) is None):
+            continue
+        if (req.skill_mode == "make" and _name not in _SKILL_MAKE_OK
+                and _name not in req.make_extra):
+            continue
+        _m = _search(_pat, req.masked, qm) if _pat else None
+        if not _m and _nh is None:
+            continue
+        # 显式口令优先于普通词表命中：`/gf`、`/caveman` 是用户下达的指令，
+        # 不是任务特征，长度 3~8 字永远比不过别人的长匹配（实测 Fast-Path
+        # 里它们整批被丢掉，pipeline 为空）。按名点单再高一级。
+        # 这一级**不是冗余**（agy 第 46 轮第 1 项给了可复现反例，我上一版注释写错了）：
+        #   `用 /retro 写个小工具函数` → 保留 rank 3 派 retro；删掉则被 ponytail 的
+        #   「写个小工具函数」(7 字) 压过 `/retro`(6 字)；
+        #   `快速看下 /retro 的代码评审` → 保留派 retro；删掉则被 code-review 抢走。
+        _rank = (3 if _nh is not None else (2 if _mode == "explicit" else 1),
+                 len((_nh or _m).group(0)), -_idx)
+        if _best is None or _rank > _best[0]:
+            _best = (_rank, _name, _label, _cat, _mode, _stage, _nh or _m)
+    if _best is not None:
+        _rank, name, label, cat, m_mode, stage, m = _best
+        selected.append(_selection(name, label, cat, stage, m_mode,
+                                   f"极速直达: 命中 '{_unmask_text(m.group(0))}'"))
+    else:
+        _add_skill_fallback(req, selected)
 
-    # 如果是 FAST_PATH：只匹配 1 个最关键的实施/回答技能（或空），绝对跳过 baseline (using-superpowers) 与 design 门禁！
-    if tier == "FAST_PATH":
-        # 寻找是否有强相关的单个专精技能（如 ponytail 或 cli）
-        # 最多选 1 个，但取**命中最长**的那条，不是列表里第一个命中的：
-        # 按顺序取首个命中时，靠前的宽泛成员会抢走更具体的成员（实测
-        # 「这个分支做完了，准备合并收尾」被 codex-project-closeout 的「收尾」抢走，
-        # 而不是更贴切的 finishing-a-development-branch 的「准备合并」）。
-        _best = None
-        for _idx, (_name, _label, _cat, _mode, _pat, _stage) in enumerate(all_members):
-            # 点名的成员即使没有词表（baseline / pat 为空）也要能被派到（按名字可调用）
-            _nh = _name_hit(_name, _q_match, _qm_match)
-            # 「不用 X」「别用 /X」是显式否定：名字点到也不派，而且这条要压过**词表**命中
-            # （只把 _nh 置空不够——`不用 /retro` 仍会被 retro 自己的词表命中）
-            if _name_vetoed(_name, q, qm):
-                continue
-            if (_mode == "baseline" or not _pat) and _nh is None:
-                continue
-            if _mode == "explicit" and _name in persona_off_names:
-                continue
-            if _vetoed(_name, q, qm):
-                continue
-            # 变异检查（第 41 轮 M41-2 + 22 条查询对照）证实：本守卫当前**功能上冗余**——
-            # mode=="find" 的句子必然命中 find-skills 自己的宽词表，而本分支按「命中最长」取胜，
-            # 它总会盖过领域成员。保留它是防御：一旦 find-skills 的词表被收窄，这里仍能挡住误派。
-            # 真正兜住该回归的是下面 FULL_SDLC 分支的同名守卫（M41-3/M41-4 均被抓）。
-            # 显式点名（/caveman、@name）不受 find 抑制：用户问「有没有能帮我用 /caveman
-            # 的 skill」时要的是那个成员本身。只看 mode 不看 _nh 会把点名的成员一起吞掉
-            # ——有没有能帮我用 /caveman的 skill 曾只剩 find-skills（成员契约 C20b 抓出）。
-            # 只认**显式**点名（/caveman、@name）：裸提及（子句里出现成员名）不算，
-            # 否则「找个能审代码的 skill」里的 code-review 会被当点名派出去（成员契约 C24）。
-            if (skill_mode == "find" and _name not in _SKILL_META
-                    and _name_hit(_name, _q_match, _qm_match, bare=False) is None):
-                continue
-            if (skill_mode == "make" and _name not in _SKILL_MAKE_OK
-                    and _name not in _make_extra):
-                continue
-            _m = _search(_pat, _q_match, _qm_match) if _pat else None
-            if not _m and _nh is None:
-                continue
-            # 显式口令优先于普通词表命中：`/gf`、`/caveman` 是用户下达的指令，
-            # 不是任务特征，长度 3~8 字永远比不过别人的长匹配（实测 Fast-Path
-            # 里它们整批被丢掉，pipeline 为空）。按名点单再高一级。
-            # 这一级**不是冗余**（agy 第 46 轮第 1 项给了可复现反例，我上一版注释写错了）：
-            #   `用 /retro 写个小工具函数` → 保留 rank 3 派 retro；删掉则被 ponytail 的
-            #   「写个小工具函数」(7 字) 压过 `/retro`(6 字)；
-            #   `快速看下 /retro 的代码评审` → 保留派 retro；删掉则被 code-review 抢走。
-            _rank = (3 if _nh is not None else (2 if _mode == "explicit" else 1),
-                     len((_nh or _m).group(0)), -_idx)
-            if _best is None or _rank > _best[0]:
-                _best = (_rank, _name, _label, _cat, _mode, _stage, _nh or _m)
-        if _best is not None:
-            _rank, name, label, cat, m_mode, stage, m = _best
-            path_obj, origin = resolve_member_path(name)
-            selected.append({
-                "skill": name,
-                "label": label,
-                "category": cat,
-                "stage": stage,
-                "mode": m_mode,
-                "why": f"极速直达: 命中 '{_unmask_text(m.group(0))}'",
-                "installed": path_obj is not None,
-                "origin": origin,
-                "path": str(path_obj) if path_obj else None
-            })
-        elif (skill_mode == "find" and not selected
-              and not _vetoed("find-skills", q, qm)
-              and not _name_vetoed("find-skills", q, qm)):
-            # `_SKILL_FIND` 比成员词表宽：差集里的问法会压掉领域成员又落空 → 空流水线
-            # （agy 第 51 轮 #2，`帮我查一下能做代码评审的skill`）。
-            _fs_path, _fs_org = resolve_member_path("find-skills")
-            selected.append({
-                "skill": "find-skills",
-                "label": "通过 npx skills (skills.sh) 快速检索并立即安装技能",
-                "category": "acquire",
-                "stage": "acquire",
-                "mode": "match",
-                "why": "找技能请求的固定出口（skill_mode=find 兜底）",
-                "installed": _fs_path is not None,
-                "origin": _fs_org,
-                "path": str(_fs_path) if _fs_path else None,
-            })
-        elif skill_mode == "make":
-            # 兜底不是免死金牌：用户显式否掉 writing-for-agents 时不得强行派回
-            # （agy 第 52 轮问题 1）。
-            # 变异 M2 实测：去掉下面那行 `_name_vetoed` 不改变任何判据结果
-            # （与 `_vetoed` 的同名否决重叠）。保留是防 `_vetoed` 将来收窄。
-            if (not _vetoed("writing-for-agents", q, qm)
-                    and not _name_vetoed("writing-for-agents", q, qm)):
-                _fb = _make_fallback_member(q)
-                if _fb:
-                    selected.append(_fb)
+    return {
+        "query": q,
+        "task_tier": "FAST_PATH",
+        "tier_reason": tier_reason,
+        "token_saving_mode": True,
+        "pipeline": _pipeline(selected),
+        "primary_focus": selected[0]["skill"] if selected else "direct_reply",
+        "pipeline_empty_reason": None if selected else "no_member_matched",
+        "advisory_notes": [
+            "⚡ 已启用极速模式 (Fast Path)：跳过 using-superpowers 前置扫描与设计门禁，直达实施或回答，节省 90%+ Token！"
+        ],
+        "execution_rule": "直接完成用户所需小任务，无需复杂的流程报告与形式化卡片。"
+    }
 
-        plan_fast = {
-            "query": q,
-            "task_tier": "FAST_PATH",
-            "tier_reason": tier_reason,
-            "token_saving_mode": True,
-            "pipeline": [
-                {
-                    "order": i,
-                    "skill": s["skill"],
-                    "stage": s["stage"],
-                    "role": s["label"],
-                    "why": s["why"],
-                    "origin": s["origin"],
-                    "path": s["path"]
-                }
-                for i, s in enumerate(selected)
-            ],
-            "primary_focus": selected[0]["skill"] if selected else "direct_reply",
-            "pipeline_empty_reason": None if selected else "no_member_matched",
-            "advisory_notes": [
-                "⚡ 已启用极速模式 (Fast Path)：跳过 using-superpowers 前置扫描与设计门禁，直达实施或回答，节省 90%+ Token！"
-            ],
-            "execution_rule": "直接完成用户所需小任务，无需复杂的流程报告与形式化卡片。"
-        }
-        try:
-            import db_sync
-            db_sync.record_router_audit_db(q, plan_fast)
-            db_sync.record_tool_trace_db(
-                "auto-skills", "auto_router", action="route_dispatch",
-                user_query=q, stage="pre-flight", input_params={"mode": mode},
-                output_summary=_trace_summary(plan_fast),
-                duration_ms=int((time.time() - _t0) * 1000),
-                project_root=str(Path.cwd()))
-        except Exception as _e:
-            _db_note("route_trace(fast)", _e)
-        # 内部技能调用留痕：落库关闭（database.enabled=false）后，这里成了唯一
-        # 还在数「这次派发给了哪几个成员」的地方——db_sync_errors.log 只记失败。
-        _bump_usage(plan_fast, mode, q)
-        return plan_fast
 
-    # FULL_SDLC 完整模式：
-    for name, label, cat, m_mode, pat, stage in all_members:
+def _full_selection(req: _RouteInput) -> List[Dict[str, Any]]:
+    """完整模式允许多个成员；对复合请求逐子句判断否决和能力描述。"""
+    q, qm = req.query, req.normalized
+    selected = []
+    for name, label, cat, m_mode, pat, stage in req.members:
         # 被用户明确退出的人格层不再参与本轮（`退出 /talk-like-girlfriend` 仍被派成头条，
         # agy 第 49 轮 M-4）。
-        if m_mode == "explicit" and name in persona_off_names:
+        if m_mode == "explicit" and name in req.persona_off_names:
             continue
         if _vetoed_in_composite(name, q, qm):
             continue
         # 「不用 X」「别用 /X」是用户明确否定，哪怕名字被点到也不派（agy 第 46 轮第 2 项）
         if _name_vetoed(name, q, qm):
             continue
-        if skill_mode == "find" and name not in _SKILL_META:
+        if req.skill_mode == "find" and name not in _SKILL_META:
             # 按**子句**判：只有当这个成员仅出现在「找技能」那一句里时才抑制。
             # `有没有能做代码评审的skill，顺便帮我建个worktree` 的第二子句是真实工作，
             # 整句级抑制会把 using-git-worktrees 一起吞掉（agy 第 55 轮第 6 项）。
@@ -2256,101 +2195,47 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
                     _name_hit(name, c, _match_text(c), bare=False)
                     for c in _clauses(q, restore=False)):
                 continue
-        if (skill_mode == "make" and name not in _SKILL_MAKE_OK
-                and name not in _make_extra):
+        if (req.skill_mode == "make" and name not in _SKILL_MAKE_OK
+                and name not in req.make_extra):
             continue
         why = None
         if m_mode == "baseline":
             why = "流程基座：动手前先全盘扫描可用技能，杜绝盲目实施"
         elif m_mode == "explicit":
-            m = _search(pat, _q_match, _qm_match) if pat else None
-            _nh = _name_hit(name, _q_match, _qm_match)
+            m = _search(pat, req.masked, qm) if pat else None
+            _nh = _name_hit(name, req.masked, qm)
             if not m and _nh is None:
                 continue
             m = m or _nh
-            if name in persona_off_names:
+            if name in req.persona_off_names:
                 why = f"用户要求退出模式 ({_unmask_text(m.group(0))})"
             else:
                 why = f"显式口令触发: '{_unmask_text(m.group(0))}'"
         else:
-            m = _search(pat, _q_match, _qm_match) if pat else None
-            _nh = _name_hit(name, _q_match, _qm_match)
+            m = _search(pat, req.masked, qm) if pat else None
+            _nh = _name_hit(name, req.masked, qm)
             if not m and _nh is None:
                 continue
             # 按名点单要说清楚是「点名」而不是「命中特征」，排障时才能分辨
             why = (f"按名点单: '{_nh.group(0)}'" if _nh is not None
                    else f"命中任务特征: '{_unmask_text(m.group(0))}'")
 
-        path_obj, origin = resolve_member_path(name)
-        selected.append({
-            "skill": name,
-            "label": label,
-            "category": cat,
-            "stage": stage,
-            "mode": m_mode,
-            "why": why,
-            "installed": path_obj is not None,
-            "origin": origin,
-            "path": str(path_obj) if path_obj else None
-        })
+        selected.append(_selection(name, label, cat, stage, m_mode, why))
+    _add_skill_fallback(req, selected)
+    return selected
 
-    # `_SKILL_FIND` 比 find-skills 的成员词表宽：差集里的问法（`帮我查一下能做代码评审的skill`）
-    # 会把领域成员压掉、find-skills 自己又没命中 → 空流水线（agy 第 51 轮 #2）。
-    # 只要判成 find 就必须有 find-skills 这个出口。
-    if (skill_mode == "find"
-            and not any(s["skill"] == "find-skills" for s in selected)
-            # 兜底不能绕过否决：`用 skillnet 搜一下有没有现成的技能` 里 find-skills
-            # 本就被 _VETO 否掉，硬加回来等于把用户的指名顶掉。
-            and not _vetoed("find-skills", q, qm)
-            and not _name_vetoed("find-skills", q, qm)):
-        _fs_path, _fs_org = resolve_member_path("find-skills")
-        selected.append({
-            "skill": "find-skills",
-            "label": "通过 npx skills (skills.sh) 快速检索并立即安装技能",
-            "category": "acquire",
-            "stage": "acquire",
-            "mode": "match",
-            "why": "找技能请求的固定出口（skill_mode=find 兜底）",
-            "installed": _fs_path is not None,
-            "origin": _fs_org,
-            "path": str(_fs_path) if _fs_path else None,
-        })
-    # 变异 M4 实测：同 M2，去掉 `_name_vetoed` 一行不改变判据（与 `_vetoed` 重叠），
-    # 保留为兜底闸。
-    if (skill_mode == "make"
-            and not any(s["stage"] not in ("pre-flight", "coordination") for s in selected)
-            and not _vetoed("writing-for-agents", q, qm)
-            and not _name_vetoed("writing-for-agents", q, qm)):
-        _fb = _make_fallback_member(q)
-        if _fb:
-            selected.append(_fb)
 
-    # 检查是否永远默认启用 nm-skills 协同排他台账 (Flagship Priority)
-    always_nm = config_manager.get_value("nm_skills.always_enable_project_ledger", True)
-    # 强制注入也必须尊重显式否决：「不用nm-skills，直接重构这个认证模块」此前会把
-    # nm-skills 硬塞回 pipeline，_VETO 形同虚设（agy 第 45 轮 A1）。
-    if always_nm and not _vetoed("nm-skills", q, qm) and not _name_vetoed("nm-skills", q, qm):
-        if not any(s["skill"] == "nm-skills" for s in selected):
-            nm_path, nm_origin = resolve_member_path("nm-skills")
-            selected.append({
-                "skill": "nm-skills",
-                "label": "【旗舰协同门禁】多 Agent 原子任务认领、租约排他防撞与项目台账 (agent_word/)",
-                "category": "handoff",
-                "stage": "coordination",
-                "mode": "baseline",
-                "why": "协同铁律：修改代码前必须通过 auto_router.py claim 抢占排他锁，杜绝多 Agent 任务冲突与同号覆盖",
-                "installed": nm_path is not None,
-                "origin": nm_origin,
-                "path": str(nm_path) if nm_path else None
-            })
+def _stage_priority(item: Dict[str, Any]) -> int:
+    if item["mode"] == "baseline" and item["stage"] == "pre-flight":
+        return -1
+    if item["stage"] == "coordination":
+        return 0
+    return STAGE_ORDER.get(item["stage"], 8)
 
-    # 按生命周期阶段排序
-    selected.sort(key=lambda s: (-1 if s["mode"] == "baseline" and s["stage"] == "pre-flight" else (0 if s["stage"] == "coordination" else STAGE_ORDER.get(s["stage"], 8))))
-    for i, s in enumerate(selected):
-        s["order"] = i
 
-    non_base = [s for s in selected if s["stage"] not in ("pre-flight", "coordination")]
-    primary = non_base[0]["skill"] if non_base else "using-superpowers"
+def _primary_focus(req: _RouteInput, selected: List[Dict[str, Any]], primary: str) -> str:
+    """用点名和对比问句修正默认焦点，不恢复已被否决的成员。"""
+    q, qm = req.query, req.normalized
     # 唯一一个被 `/<name>` 点名的成员要成为 primary_focus——否则名长的成员会被自己名字里的
     # 连字符子词抢走头条（`/incremental-implementation` 曾报 brainstorming、
     # `/receiving-code-review` 曾报 ponytail，agy 第 46 轮第 2 项）。
@@ -2358,31 +2243,53 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
     # 对比/参照语义（`对比一下 code-review 和 retro 哪个好`、`有没有类似 /X 的`）里
     # 没有「以谁为主」，覆盖头条等于替用户选了其中一个（agy 第 48 轮 2.3）。
     try:
-        _slash_named = [n for n, _lb, _c, _mo, _p, _st in all_members
-                        if _name_hit(n, _q_match, _qm_match) is not None
+        _slash_named = [n for n, _lb, _c, _mo, _p, _st in req.members
+                        if _name_hit(n, req.masked, qm) is not None
                         and not _name_vetoed(n, q, qm)
                         # 用户明确要求退出的人格层不许当头条：`退出 /talk-like-girlfriend`
                         # 曾被判成「他要人格层」，把真实工程任务挤掉（agy 第 48 轮 2.3）。
-                        and not (_mo == "explicit" and n in persona_off_names)]
+                        and not (_mo == "explicit" and n in req.persona_off_names)]
     except Exception:
         _slash_named = []
     # 句子里同时出现**两个成员名**就是在对比/选型（`在 code-review 和 retro 里选哪个`），
     # 此时替用户选中其一等于替他做了决定（agy 第 50 轮 #5：retro 这类短名不满足 bare
     # 规则，只靠 _slash_named 计数会漏）。
-    _named_any = _distinct_named(q, [m[0] for m in all_members])
+    _named_any = _distinct_named(q, [m[0] for m in req.members])
     # 对比/选型问句里「以谁为主」本身没有答案：头条若正好是被对比的成员之一，
     # 等于替用户选了边（C29b/C36 回归）。改指向第一个不在对比集合里的成员，
     # 没有这样的成员就保持原样。
-    if _CMP_Q.search(_q_match) and primary in _named_any:
+    if _CMP_Q.search(req.masked) and primary in _named_any:
         _alt = next((s["skill"] for s in selected if s["skill"] not in _named_any), None)
         if _alt:
             primary = _alt
-    if len(_slash_named) == 1 and not (_CMP_Q.search(_q_match) or len(_named_any) >= 2):
+    if len(_slash_named) == 1 and not (_CMP_Q.search(req.masked) or len(_named_any) >= 2):
         _only = _slash_named[0]
         # 只要求「在 selected 里」，不限阶段：`/nm-skills` 这种只出现在 coordination 的
         # 唯一点名，头条也必须指向它（agy 第 47 轮第 3 项）。
         if any(s["skill"] == _only for s in selected):
             primary = _only
+    return primary
+
+
+def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[str, Any]:
+    """加入协同门禁，按阶段排序，再计算焦点和提示。"""
+    q, qm = req.query, req.normalized
+    selected = _full_selection(req)
+    # 检查是否永远默认启用 nm-skills 协同排他台账 (Flagship Priority)
+    always_nm = config_manager.get_value("nm_skills.always_enable_project_ledger", True)
+    # 强制注入也必须尊重显式否决：「不用nm-skills，直接重构这个认证模块」此前会把
+    # nm-skills 硬塞回 pipeline，_VETO 形同虚设（agy 第 45 轮 A1）。
+    if always_nm and not _vetoed("nm-skills", q, qm) and not _name_vetoed("nm-skills", q, qm):
+        if not any(s["skill"] == "nm-skills" for s in selected):
+            selected.append(_selection(
+                "nm-skills", "【旗舰协同门禁】多 Agent 原子任务认领、租约排他防撞与项目台账 (agent_word/)",
+                "handoff", "coordination", "baseline",
+                "协同铁律：修改代码前必须通过 auto_router.py claim 抢占排他锁，杜绝多 Agent 任务冲突与同号覆盖"))
+
+    selected.sort(key=_stage_priority)
+    non_base = [s for s in selected if s["stage"] not in ("pre-flight", "coordination")]
+    primary = non_base[0]["skill"] if non_base else "using-superpowers"
+    primary = _primary_focus(req, selected, primary)
 
     notes = []
     acquire = [s["skill"] for s in selected if s["category"] == "acquire"]
@@ -2418,7 +2325,7 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
             "pipeline 仅含流程基座与协同门禁，请按 pipeline 实际内容执行"
         )
 
-    plan_result = {
+    return {
         "query": q,
         "task_tier": "FULL_SDLC",
         "tier_reason": tier_reason,
@@ -2438,40 +2345,90 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
                 "done": "python scripts/auto_router.py done --task-id <ID> --changes <CHANGES> --files <FILES>"
             }
         },
-        "pipeline": [
-            {
-                "order": s["order"],
-                "skill": s["skill"],
-                "stage": s["stage"],
-                "role": s["label"],
-                "why": s["why"],
-                "origin": s["origin"],
-                "path": s["path"]
-            }
-            for s in selected
-        ],
+        "pipeline": _pipeline(selected),
         "primary_focus": primary,
         "persona_off": persona_off,
         "missing_members": missing,
         "advisory_notes": notes,
         "execution_rule": "严格按照 pipeline 顺序依序执行各成员技能规范，各成员 SKILL.md 为单一事实源。"
     }
-    # 路由调用全链路自动落库：审计流水 + 工具链调用轨迹
+
+
+def _record_plan(plan: Dict[str, Any], mode: str, started: float) -> None:
+    """审计与执行轨迹共用失败边界，调用统计独立于数据库。"""
+    q = plan["query"]
     try:
         import db_sync
-        db_sync.record_router_audit_db(q, plan_result)
+        db_sync.record_router_audit_db(q, plan)
         db_sync.record_tool_trace_db(
             "auto-skills", "auto_router", action="route_dispatch",
             user_query=q, stage="pre-flight", input_params={"mode": mode},
-            output_summary=_trace_summary(plan_result),
-            duration_ms=int((time.time() - _t0) * 1000),
+            output_summary=_trace_summary(plan),
+            duration_ms=int((time.time() - started) * 1000),
             project_root=str(Path.cwd()))
     except Exception as _e:
-        _db_note("route_trace(full)", _e)
+        branch = "fast" if plan["task_tier"] == "FAST_PATH" else "full"
+        _db_note(f"route_trace({branch})", _e)
+    _bump_usage(plan, mode, q)
 
-    # 同 fast 路径：这一次完整流程派发了哪些成员，记进本地账本。
-    _bump_usage(plan_result, mode, q)
-    return plan_result
+
+def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
+    """生成路由计划并记录一次派发；mode 决定是否允许自动升级为完整模式。"""
+    # 用户输入若自带 `\x00U<k>\x00` 形态，先清掉：否则与 _mask_urls 的占位符撞车，
+    # restore 会越界（agy 第 50 轮 #6 复现 IndexError）。
+    q = re.sub(r"\x00U\d+\x00", " ", str(query or ""))
+    # 两个档位共用同一个计时起点。
+    _t0 = time.time()
+    # 字段必须与「人格成员是否真被剔除」同口径：URL 里的 `/退出女友`
+    # 会报 persona_off=True 却仍派 talk-like-girlfriend（agy 第 54 轮缺陷 #4 第三例）。
+    persona_off = bool(PERSONA_OFF.search(_mask_urls(q)[0]))
+    persona_off_names = _persona_off_members(q)
+    tier, tier_reason = classify_task_tier(q, explicit_mode=mode)
+
+    all_members = get_all_members()
+    # 匹配用归一文本；q 保持原句（落库 / 回显 / 长度判定都用原句）
+    # URL 必须先掩码再归一：`_match_text` 会在中英交界插空格（`测试code-review` →
+    # `测试 code-review`），把 URL 截断成两半，后半段的成员名与否决词直接暴露给
+    # 词表与 `_vetoed`（agy 第 51 轮 #1 复现）。
+    _q_masked = _mask_urls(q)[0]
+    qm = _match_text(_q_masked)
+    # 句子在问「技能」本身时，描述里的领域词不构成本轮的领域工作（见 _skill_object_mode）
+    skill_mode = _skill_object_mode(q, qm)
+    # 造技能句里另有一件指对象的真活时，那件活的成员不许被 make 白名单吞掉
+    # （`写个 skill 顺便审一下这段代码`，agy 第 62 轮 1b）。
+    _make_extra = _make_extra_members(q, qm) if skill_mode == "make" else frozenset()
+
+    # 对比/选型问句要**两个**成员才能回答：极速档只派一个等于替用户做决定
+    # （agy 第 50 轮 #5：`code-review 跟 retro 的区别是什么` 落 FAST 只给了 code-review）。
+    if tier == "FAST_PATH" and mode not in ("explicit", "fast"):
+        _names_q = _distinct_named(q, [m[0] for m in all_members])
+        if len(_names_q) >= 2 and _CMP_Q.search(_q_masked):
+            tier = "FULL_SDLC"
+            tier_reason = "对比/选型问句：句中同时出现两个成员名，必须两个都给出"
+    # 含「找/造技能」的子句、但整句另有活要干时，极速通道会只取「最长命中」那一个
+    # 成员（实测 `找个 debug skill 修报错` 在 auto 档只派 find-skills），把它误判成
+    # 轻量请求就等于把另一半工作丢掉。这类复合请求升回完整流水线。
+    # `fast` 与 `explicit` 一样是**用户显式命令**，不能被复合句守卫改判：
+    # 判据写成 `mode != "explicit"` 时，`--mode fast` 永远满足条件而被强行升档
+    # （agy 第 45 轮 E2）。
+    if tier == "FAST_PATH" and mode not in ("explicit", "fast") and (
+            (not skill_mode
+             and (_skill_clause_present(q, qm) or _micro_clause_present(q, qm)
+                  or _clause_lost_member(q, qm)))
+            # skill_mode 为 find/make 时，只要另有子句在干别的活，同样不许被截断：
+            # `有没有能做代码评审的skill，顺便帮我建个worktree` 曾只派 find-skills，
+            # 建 worktree 那半句整段消失（agy 第 55 轮第 6 项）。
+            or (skill_mode and _clause_lost_member(q, qm))):
+        tier = "FULL_SDLC"
+        tier_reason = "复合请求：含找/造技能或单件微任务的子句且另有活要干，不按极速通道截断"
+
+    req = _RouteInput(q, _q_masked, qm, all_members, persona_off_names, skill_mode, _make_extra)
+    if tier == "FAST_PATH":
+        plan = _fast_plan(req, tier_reason)
+    else:
+        plan = _full_plan(req, tier_reason, persona_off)
+    _record_plan(plan, mode, _t0)
+    return plan
 
 
 def _db_note(where: str, exc: BaseException) -> None:
