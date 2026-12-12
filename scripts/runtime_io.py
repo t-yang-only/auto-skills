@@ -42,6 +42,15 @@ def append_jsonl(path: Path, entry: dict[str, Any]) -> bool:
         return False
 
 
+def masked_display(value: str, *, empty: str, edge: int, separator: str) -> str:
+    """仅供短字段展示。长度不超过八时全遮盖；长值两端最多各露四位。"""
+    if not value:
+        return empty
+    if len(value) <= 8 or not 1 <= edge <= 4:
+        return "***"
+    return f"{value[:edge]}{separator}{value[-edge:]}"
+
+
 def log_db_error(where: str, exc: BaseException, directory: Callable[[], Path] | None = None) -> None:
     """保留调用方的日志位置和格式。日志本身不可写时只向 stderr 报告异常类型。"""
     try:

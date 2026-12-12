@@ -46,6 +46,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
+from runtime_io import masked_display
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -184,12 +186,8 @@ def save_channels_config(cfg: Dict[str, Any]) -> bool:
 
 
 def mask_secret(val: str) -> str:
-    """脱敏展示密钥"""
-    if not val:
-        return "<未配置>"
-    if len(val) <= 8:
-        return "***"
-    return f"{val[:4]}...{val[-4:]}"
+    """脱敏显示，保留当前渠道的空值提示和截断格式。"""
+    return masked_display(val, empty="<未配置>", edge=4, separator="...")
 
 
 # ==============================================================================

@@ -61,5 +61,17 @@ class RuntimeLogs(unittest.TestCase):
             self.assertNotIn("private detail", err.getvalue())
 
 
+class DisplayMasks(unittest.TestCase):
+    def test_empty_short_and_boundary(self):
+        from notify_push import mask_secret
+        from obsidian_bridge import mask_token
+        self.assertEqual(mask_secret(""), "<未配置>")
+        self.assertEqual(mask_token(""), "<未配置 / 留空>")
+        for mask in (mask_secret, mask_token):
+            self.assertEqual(mask("abcdefgh"), "***")
+        self.assertEqual(mask_secret("abcdefghi"), "abcd...fghi")
+        self.assertEqual(mask_token("abcdefghi"), "abc***ghi")
+
+
 if __name__ == "__main__":
     unittest.main()

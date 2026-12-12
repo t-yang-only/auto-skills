@@ -39,6 +39,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
 
+from runtime_io import masked_display
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 except Exception:
@@ -60,11 +62,8 @@ DEFAULT_CANDIDATE_PATHS = [
 
 
 def mask_token(token: str) -> str:
-    if not token:
-        return "<未配置 / 留空>"
-    if len(token) <= 8:
-        return "***"
-    return f"{token[:3]}***{token[-3:]}"
+    """脱敏显示，保留当前渠道的空值提示和截断格式。"""
+    return masked_display(token, empty="<未配置 / 留空>", edge=3, separator="***")
 
 
 def auto_detect_obsidian_env(
