@@ -40,9 +40,13 @@ def private_evolution_tools() -> Path:
 
 
 def candidate_roots() -> List[Path]:
-    """固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。"""
+    """固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。
+
+    按规范化路径去重、保留首次出现：`custom_skills_dir` 指向本来就在这张表里的
+    目录（如 `.codex/skills`）时，否则同一个根会出现两次、命中来源也会被算两遍。
+    """
     home = user_home()
-    return [
+    roots = [
         INTERNAL_TOOLS,
         private_evolution_tools(),
         SKILL_ROOT.parent,
@@ -51,6 +55,14 @@ def candidate_roots() -> List[Path]:
         home / ".dsh" / "skills",
         home / ".workbuddy-ai" / "skills",
     ]
+    out: List[Path] = []
+    seen = set()
+    for root in roots:
+        key = os.path.normcase(os.path.abspath(str(root)))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
 
 
 # 兼容读取者：导入期快照。动态取用请调上面的函数（重载后才会刷新）。

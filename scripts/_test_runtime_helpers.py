@@ -232,7 +232,7 @@ sync_evolution.auto_sync_private_evolution(reason="probe")
         )
         self.assertEqual(done.returncode, 0, done.stderr[-400:])
         self.assertIn("False", done.stdout)
-        self.assertEqual(done.stderr.strip(), "")  # 跳过连无关噪声都不许有
+        self.assertEqual(done.stderr, "")  # 跳过连空白行都不许有
 
 
 class CatalogState(unittest.TestCase):
@@ -303,7 +303,7 @@ class PathLoadAndCache(unittest.TestCase):
             {"AUTO_SKILLS_STATS_DIR": "x", "AUTO_SKILLS_SYNC_DISABLE": "1"})
         self.assertEqual(done.returncode, 0, done.stderr[-400:])
         self.assertIn("False", done.stdout)
-        self.assertEqual(done.stderr.strip(), "")  # 跳过连无关噪声都不许有
+        self.assertEqual(done.stderr, "")  # 跳过连空白行都不许有
 
     CODE = r"""
 import os, sys, tempfile
@@ -424,17 +424,65 @@ ar.discover_skill_roots()
 point(home / '.h2' / 'skills')
 ks = [os.path.normcase(os.path.abspath(str(p))) for p in ar.all_skill_roots()]
 out.append(('F4', len(ks) == len(set(ks)) and any('.h2' in p for p in ks) and any('.h1' in p for p in ks)))
-# F4b：私有库成员分类也要读新根（不是只把根列表算对）
+# F4b/F4c：根列表与成员分类都要读新根（不是只把根列表算对）
 out.append(('F4b', str(home / '.h2') in str(ar.router_private_root())))
+(home / '.h2' / 'skills' / 'probe-second').mkdir(parents=True, exist_ok=True)
+(home / '.h2' / 'skills' / 'probe-second' / 'SKILL.md').write_text('x', encoding='utf-8')
+(home / '.h2' / 'skills' / 'registry.json').write_text(
+    '{"tools": {"probe-second": {"category": "implement"}}}', encoding='utf-8')
+import private_repo as _pr
+_cats = _pr._members_by_category()
+out.append(('F4c', 'probe-second' in _cats.get('implement', [])))
 cm.configured_path = real_cfg
+# F5：用户目录必须现算（换 home 后候选根跟着走）
+import skill_catalog as _sc2
+_sc2.USER_HOME = _sc2._USER_HOME_AT_IMPORT  # 先撤掉前面的显式覆盖
+_h3 = Path(tempfile.mkdtemp())
+_real_home = Path.home
+Path.home = staticmethod(lambda: _h3)
+try:
+    _got = [str(p) for p in _sc2.candidate_roots()]
+finally:
+    Path.home = _real_home
+out.append(('F5', any(str(_h3) in p for p in _got)))
 
+# F6：路由层旁路告警用同一记号
+buf2 = io.StringIO()
+with contextlib.redirect_stderr(buf2):
+    ar._warn_optional('探针阶段', OSError('x'))
+_w = buf2.getvalue()
+out.append(('F6', '[可选能力失败] 探针阶段' in _w and '[WARN]' not in _w))
 print(' '.join('%s=%s' % (k, v) for k, v in out))
 """
+
+    def test_real_deleted_engine_stays_silent(self):
+        """真的移走 sync_evolution.py（包与顶层两种模式）都必须静默。"""
+        import shutil
+        import subprocess
+        import sys as _sys
+        tmp = Path(tempfile.mkdtemp())
+        shutil.copytree(ROOT / "scripts", tmp / "scripts",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        (tmp / "scripts" / "sync_evolution.py").unlink()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AUTO_SKILLS_")}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for code in (
+            "import sys; sys.path.insert(0,'scripts'); import skill_usage; "
+            "print(skill_usage.maybe_auto_sync('probe'))",
+            "import scripts.skill_usage as su; print(su.maybe_auto_sync('probe'))",
+        ):
+            done = subprocess.run([_sys.executable, "-B", "-c", code],
+                                  cwd=tmp, env=env, capture_output=True,
+                                  text=True, timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr[-600:])
+            self.assertIn("False", done.stdout)
+            self.assertEqual(done.stderr, "")  # 能力没装＝一个字节都不许有
 
     def test_edges_report_and_roots_stay_live(self):
         done = run_code(self.CODE)
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
-        for tag in ("F1=True", "F2=True", "F3a=True", "F3b=True", "F4=True", "F4b=True"):
+        for tag in ("F1=True", "F2=True", "F3a=True", "F3b=True", "F4=True", "F4b=True",
+                    "F4c=True", "F5=True", "F6=True"):
             with self.subTest(tag=tag):
                 self.assertIn(tag, done.stdout)
 
