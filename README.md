@@ -9,6 +9,7 @@
 [![MIT 许可证](https://img.shields.io/badge/License-MIT-5EEAD4?labelColor=111827)](LICENSE)
 
 <picture>
+  <source type="image/webp" srcset="assets/hero.webp">
   <source type="image/png" srcset="assets/hero.png">
   <img src="assets/hero.svg" width="608" alt="三个编程终端接入同一份任务清单，沿共享流水线完成验证">
 </picture>
