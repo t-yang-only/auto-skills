@@ -94,6 +94,11 @@ nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与�
 """
 
 from __future__ import annotations
+
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import note_optional_failure
+else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+    from runtime_io import note_optional_failure
 from functools import lru_cache
 
 import argparse
@@ -2659,7 +2664,10 @@ def sanitize_slug(text: str, limit: int = 40) -> str:
 
 def _cfg_registry_enabled() -> Optional[bool]:
     """保留登记库独立的覆盖层路径和三态返回值。"""
-    from config_manager import registry_enabled_override
+    if __package__:  # python -m scripts.project_registry 时 scripts/ 不在 sys.path
+        from .config_manager import registry_enabled_override
+    else:
+        from config_manager import registry_enabled_override
     return registry_enabled_override(EVOLUTION_DIR / "config.yaml")
 
 
@@ -3277,6 +3285,9 @@ def register_event(
             _note_error("register_event(%s)" % stage, e)
         except Exception:
             pass
+        # 错误日志是给人查的，调用方看不到；旁路失败必须同时在 stderr 留一行，
+        # 否则「登记没生效」只能靠事后翻 .errors 日志才发现。
+        note_optional_failure("项目登记(%s)" % stage, e)
         return False
 
 
@@ -4248,6 +4259,7 @@ def hook_route(query: str, plan: Dict[str, Any], actor: str = "auto_router",
             _note_error("hook_route", e)
         except Exception:
             pass
+        note_optional_failure("项目登记(hook_route)", e)
         return False
 
 

@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -134,6 +135,150 @@ class RouterCLI(unittest.TestCase):
         for kind in ("OSError", "RuntimeError", "ValueError"):
             self.assertIn(kind, err.getvalue())
         self.assertNotIn("sensitive detail", err.getvalue())
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run_py(args, env_extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("AUTO_SKILLS_")}
+    env.pop("PYTHONPATH", None)
+    env.update(env_extra or {})
+    return subprocess.run([sys.executable, "-B", *args], cwd=str(ROOT), capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", env=env, timeout=300)
+
+
+def run_code(code, env_extra=None):
+    return run_py(["-c", code], env_extra)
+
+
+class ModuleEntryPoints(unittest.TestCase):
+    """B2：`python -m scripts.<x>` 在 main 上可用，抽出兄弟模块后不得回退。"""
+
+    def test_dash_m_entry_points(self):
+        for mod in ("op_journal", "skill_usage", "nm_register", "notify_push", "obsidian_bridge"):
+            with self.subTest(mod=mod):
+                done = run_py(["-m", "scripts." + mod, "--help"])
+                self.assertEqual(done.returncode, 0, done.stderr[-400:])
+                self.assertNotIn("ModuleNotFoundError", done.stderr)
+                self.assertIn("usage", (done.stdout + done.stderr).lower())
+
+    def test_registry_delayed_import(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            done = run_py(["-m", "scripts.project_registry", "event", "--stage", "note",
+                           "--project", ".", "--note", "fixture"],
+                          {"AUTO_SKILLS_REGISTRY_DIR": tmp})
+            self.assertEqual(done.returncode, 0, done.stderr[-400:])
+            self.assertNotIn("ModuleNotFoundError", done.stderr)
+            self.assertIn("OK", done.stdout)
+
+
+class SidePathFailures(unittest.TestCase):
+    """B1：内层把异常翻成 False 之后，旁路失败必须仍能在 stderr 看见。"""
+
+    CODE = r"""
+import contextlib, io, os, sys, tempfile
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / "scripts"))
+tmp = Path(tempfile.mkdtemp())
+
+# (a) 登记目录是普通文件：register_event 内部 FileExistsError
+regfile = tmp / "regfile"
+regfile.write_text("x", encoding="utf-8")
+os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(regfile)
+import project_registry
+project_registry.hook_route("hello", {"task_tier": "FAST_PATH"}, actor="probe")
+os.environ.pop("AUTO_SKILLS_REGISTRY_DIR", None)
+
+# (b) 提醒限频戳写不进去：notice_if_unconfigured 内部 OSError
+notafile = tmp / "notafile"
+notafile.write_text("x", encoding="utf-8")
+os.environ["AUTO_SKILLS_NOTICE_STATE"] = str(notafile / "notice")
+import private_repo
+private_repo.notice_if_unconfigured(today="2099-01-01")
+os.environ.pop("AUTO_SKILLS_NOTICE_STATE", None)
+
+# (c) 同步调度抛异常：maybe_auto_sync 内部 catch
+import skill_usage, sync_evolution
+real_sync = sync_evolution.auto_sync_private_evolution
+sync_evolution.auto_sync_private_evolution = lambda **kw: (_ for _ in ()).throw(PermissionError("probe"))
+skill_usage.maybe_auto_sync("probe")
+sync_evolution.auto_sync_private_evolution = real_sync
+
+# (d) 同步进程启动失败：auto_sync_private_evolution 内部 Popen 抛异常
+(tmp / "evolution").mkdir(parents=True, exist_ok=True)
+sync_evolution.EVOLUTION_DIR = tmp / "evolution"
+sync_evolution._probe_private_remote = lambda: ("https://example.invalid/x/y.git", "configured")
+sync_evolution.subprocess.Popen = lambda *a, **k: (_ for _ in ()).throw(PermissionError("probe"))
+sync_evolution.auto_sync_private_evolution(reason="probe")
+"""
+
+    def test_four_silent_paths_now_report(self):
+        done = run_code(self.CODE)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        for step in ("项目登记", "私有库提醒状态写入", "自动同步调度", "私有库同步调度"):
+            with self.subTest(step=step):
+                self.assertIn(step, done.stderr)
+
+    def test_skip_is_still_silent(self):
+        """正常跳过（隔离/未启用）不得刷 stderr——否则告警就失去区分力。"""
+        done = run_code(
+            "import sys; sys.path.insert(0, 'scripts');"
+            "import sync_evolution;"
+            "print(sync_evolution.auto_sync_private_evolution(reason='probe'))\n",
+            {"AUTO_SKILLS_STATS_DIR": "x"},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        self.assertIn("False", done.stdout)
+        self.assertNotIn("可选能力失败", done.stderr)
+
+
+class CatalogState(unittest.TestCase):
+    """B3：目录状态在导入期固化的回归（配置改了 reload 不生效、根替换后来源翻转）。"""
+
+    CODE = r"""
+import importlib, json, os, sys, tempfile
+from pathlib import Path
+root = Path.cwd()
+sys.path.insert(0, str(root / "scripts"))
+tmp = Path(tempfile.mkdtemp())
+os.environ["AUTO_SKILLS_STATS_DIR"] = str(tmp / "stats")
+
+sel = tmp / "selected"
+(sel / "review-fixture").mkdir(parents=True)
+(sel / "review-fixture" / "SKILL.md").write_text(
+    "---\nname: review-fixture\ndescription: pinwheel fixture\n---\n", encoding="utf-8")
+(sel / "registry.json").write_text(json.dumps(
+    {"tools": {"review-fixture": {"description": "pinwheel fixture", "keywords": ["pinwheel"]}}}),
+    encoding="utf-8")
+
+import auto_router, config_manager
+real = config_manager.configured_path
+config_manager.configured_path = lambda key, r, d=None: (
+    sel if key == "evolution_vault.custom_skills_dir" else real(key, r, d))
+importlib.reload(auto_router)
+print("DIR", auto_router.PRIVATE_EVOLUTION_TOOLS.name)
+print("MEMBERS", len(auto_router.get_all_members()) - len(auto_router.MEMBERS))
+print("DISPATCH", "review-fixture" in json.dumps(auto_router.build_smart_plan("pinwheel", "fast"),
+                                                ensure_ascii=False))
+config_manager.configured_path = real
+
+alt = tmp / "altroot"
+(alt / "retro").mkdir(parents=True)
+(alt / "retro" / "SKILL.md").write_text("---\nname: retro\ndescription: alt\n---\n", encoding="utf-8")
+auto_router.INTERNAL_TOOLS, auto_router.CANDIDATE_ROOTS = alt, [alt]
+print("ORIGIN", auto_router.resolve_member_path("retro")[1])
+"""
+
+    def test_reload_follows_config_and_roots(self):
+        done = run_code(self.CODE)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertIn("DIR selected", done.stdout)
+        self.assertIn("MEMBERS 1", done.stdout)
+        self.assertIn("DISPATCH True", done.stdout)
+        self.assertIn("ORIGIN internal_tools", done.stdout)
 
 
 if __name__ == "__main__":

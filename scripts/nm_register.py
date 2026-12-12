@@ -56,7 +56,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
-from runtime_io import log_db_error
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import log_db_error, note_optional_failure
+else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+    from runtime_io import log_db_error, note_optional_failure
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

@@ -54,9 +54,15 @@ import config_manager
 import skill_catalog
 from runtime_io import log_db_error
 from skill_catalog import (
-    CANDIDATE_ROOTS, INTERNAL_TOOLS, MEMBERS, PRIVATE_EVOLUTION_TOOLS, SELF_DIR,
-    SKILL_ROOT, USER_HOME, Member, _desc_keywords, discover_skill_roots,
+    INTERNAL_TOOLS, MEMBERS, SELF_DIR, SKILL_ROOT, USER_HOME, Member,
+    _desc_keywords, discover_skill_roots,
 )
+
+# 目录状态在导入/重载时由 config_manager 现算，不再从 skill_catalog 抄导入期常量：
+# 常驻调用方 set_value 之后 importlib.reload(auto_router) 就能生效（抄常量时重载
+# 路由不会刷新它，配置读到新值而成员仍按旧目录算）。
+PRIVATE_EVOLUTION_TOOLS = skill_catalog.private_evolution_tools()
+CANDIDATE_ROOTS = skill_catalog.candidate_roots()
 
 
 def all_skill_roots() -> List[Path]:
@@ -1841,7 +1847,8 @@ def classify_task_tier(query: str, explicit_mode: str = "auto") -> Tuple[str, st
 
 
 def resolve_member_path(name: str) -> Tuple[Optional[Path], str]:
-    return skill_catalog.resolve_member_path(name, all_skill_roots(), PRIVATE_EVOLUTION_TOOLS)
+    return skill_catalog.resolve_member_path(
+        name, all_skill_roots(), PRIVATE_EVOLUTION_TOOLS, INTERNAL_TOOLS)
 
 
 def get_custom_private_members() -> List[Member]:

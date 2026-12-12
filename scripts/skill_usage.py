@@ -28,7 +28,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-from runtime_io import append_jsonl, event_header, hostname as _hostname
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
+else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+    from runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -118,7 +121,10 @@ def maybe_auto_sync(source: str = "invoke") -> bool:
     try:
         import sync_evolution
         return bool(sync_evolution.auto_sync_private_evolution(reason=source or "invoke"))
-    except Exception:
+    except Exception as error:
+        # 「未启用 / 被隔离 / 撞锁」走的是 return False 的正常跳过分支，不经过这里；
+        # 能到这里就是真实故障，必须让调用方在 stderr 看见。
+        note_optional_failure("自动同步调度", error)
         return False
 
 

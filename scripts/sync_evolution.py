@@ -33,6 +33,11 @@ sync_evolution.py — 用户个人私有进化仓库自动同步与 Git 推送�
 import os
 import re
 import sys
+
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import note_optional_failure
+else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+    from runtime_io import note_optional_failure
 import json
 import time
 import uuid
@@ -1885,8 +1890,9 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
             kwargs["start_new_session"] = True
         subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--auto"], **kwargs)
         return True
-    except Exception:
+    except Exception as error:
         # 这里没有锁要归还：父进程从头到尾没碰过 auto_sync.lock。
+        note_optional_failure("私有库同步调度", error)
         return False
     finally:
         # 子进程拿到的是自己的句柄副本，父进程这里必须关，否则每次调用漏一个 fd

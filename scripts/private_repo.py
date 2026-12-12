@@ -28,6 +28,11 @@
 """
 from __future__ import annotations
 
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import note_optional_failure
+else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+    from runtime_io import note_optional_failure
+
 import json
 import os
 import re
@@ -326,10 +331,12 @@ def notice_if_unconfigured(today: Optional[str] = None) -> bool:
         try:
             state.parent.mkdir(parents=True, exist_ok=True)
             state.write_text(stamp, encoding="utf-8")
-        except OSError:
-            pass
+        except OSError as error:
+            # 限频戳没写成功 = 下次还会重复提醒：这是故障，不是正常跳过。
+            note_optional_failure("私有库提醒状态写入", error)
         return True
-    except Exception:
+    except Exception as error:
+        note_optional_failure("私有库提醒", error)
         return False
 
 

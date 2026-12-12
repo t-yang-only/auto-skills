@@ -14,20 +14,37 @@ SELF_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SELF_DIR.parent
 INTERNAL_TOOLS = SKILL_ROOT / "tools"
 
-PRIVATE_EVOLUTION_TOOLS = config_manager.configured_path(
-    "evolution_vault.custom_skills_dir", SKILL_ROOT, SKILL_ROOT / ".evolution" / "custom_skills")
-
 USER_HOME = Path.home()
-# 固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。
-CANDIDATE_ROOTS = [
-    INTERNAL_TOOLS,
-    PRIVATE_EVOLUTION_TOOLS,
-    SKILL_ROOT.parent,
-    USER_HOME / ".codex" / "skills",
-    USER_HOME / ".agents" / "skills",
-    USER_HOME / ".dsh" / "skills",
-    USER_HOME / ".workbuddy-ai" / "skills",
-]
+
+
+def private_evolution_tools() -> Path:
+    """私有技能根：**每次调用都重读配置**。
+
+    目录状态不能在导入期固化：常驻调用方改完 `evolution_vault.custom_skills_dir`
+    再重载路由入口时，导入期算出的旧值会继续生效（实测：配置读到新值、成员数
+    仍按旧目录算、派发直接落空）。
+    """
+    return config_manager.configured_path(
+        "evolution_vault.custom_skills_dir", SKILL_ROOT,
+        SKILL_ROOT / ".evolution" / "custom_skills")
+
+
+def candidate_roots() -> List[Path]:
+    """固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。"""
+    return [
+        INTERNAL_TOOLS,
+        private_evolution_tools(),
+        SKILL_ROOT.parent,
+        USER_HOME / ".codex" / "skills",
+        USER_HOME / ".agents" / "skills",
+        USER_HOME / ".dsh" / "skills",
+        USER_HOME / ".workbuddy-ai" / "skills",
+    ]
+
+
+# 兼容读取者：导入期快照。动态取用请调上面的函数（重载后才会刷新）。
+PRIVATE_EVOLUTION_TOOLS = private_evolution_tools()
+CANDIDATE_ROOTS = candidate_roots()
 
 _DISCOVERED_ROOTS_CACHE: Optional[List[Path]] = None
 
@@ -53,7 +70,7 @@ def discover_skill_roots() -> List[Path]:
     def _key(x: Path) -> str:
         return os.path.normcase(os.path.abspath(str(x)))
 
-    fixed = {_key(r) for r in CANDIDATE_ROOTS}
+    fixed = {_key(r) for r in candidate_roots()}
     found: List[Path] = []
     seen = set(fixed)
     try:
@@ -77,7 +94,7 @@ def discover_skill_roots() -> List[Path]:
 
 def all_skill_roots() -> List[Path]:
     """固定根优先，其后是动态发现的根（顺序稳定，便于排查命中来源）。"""
-    return list(CANDIDATE_ROOTS) + discover_skill_roots()
+    return list(candidate_roots()) + discover_skill_roots()
 
 # 成员定义：(id, 说明, 类别, 激活模式, 匹配正则, 推荐阶段)
 Member = Tuple[str, str, str, str, str, str]
@@ -535,14 +552,22 @@ MEMBERS: List[Member] = [
 
 
 def resolve_member_path(name: str, roots: Optional[List[Path]] = None,
-                        private_tools: Path = PRIVATE_EVOLUTION_TOOLS) -> Tuple[Optional[Path], str]:
-    """按根顺序取第一个存在的成员，保留原有来源分类。"""
+                        private_tools: Optional[Path] = None,
+                        internal_tools: Optional[Path] = None) -> Tuple[Optional[Path], str]:
+    """按根顺序取第一个存在的成员，保留原有来源分类。
+
+    `internal_tools` / `private_tools` 由调用方传入它自己那份（嵌入方会替换路由
+    模块里的根）；默认值在调用期才解析——退回导入期常量会让「替换根之后来源
+    分类」翻成 external_hub。
+    """
+    private_root = private_evolution_tools() if private_tools is None else private_tools
+    internal_root = INTERNAL_TOOLS if internal_tools is None else internal_tools
     for root in all_skill_roots() if roots is None else roots:
         target = root / name / "SKILL.md"
         if target.exists():
-            if root == INTERNAL_TOOLS:
+            if root == internal_root:
                 origin = "internal_tools"
-            elif root == private_tools:
+            elif root == private_root:
                 origin = "private_evolution"
             else:
                 origin = "external_hub"
@@ -585,12 +610,14 @@ def _desc_keywords(skill_md: Path, limit: int = 12) -> List[str]:
 
 
 def get_custom_private_members(
-    private_tools: Path = PRIVATE_EVOLUTION_TOOLS,
+    private_tools: Optional[Path] = None,
     resolve: Callable[[str], Tuple[Optional[Path], str]] = resolve_member_path,
 ) -> List[Member]:
     """
     动态扫描 .evolution/custom_skills/ 注册台账，加载用户个人自安装与私有技能
     """
+    if private_tools is None:
+        private_tools = private_evolution_tools()
     custom_reg = private_tools / "registry.json"
     if not custom_reg.exists():
         return []

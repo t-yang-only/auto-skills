@@ -65,3 +65,18 @@ def log_db_error(where: str, exc: BaseException, directory: Callable[[], Path] |
         except Exception:
             # 无可用的诊断通道时，不能让日志异常覆盖原始错误。
             return
+
+
+def note_optional_failure(step: str, exc: BaseException | None = None) -> None:
+    """可选能力的**真实失败**：只在 stderr 留一行，绝不抛、绝不动 stdout。
+
+    与「正常跳过」（功能没启用 / 被隔离 / 撞锁）严格区分：跳过不调用这里。
+    调用点必须是「已经确认这是异常」的位置，这样既不会把跳过当故障，
+    也不会让异常在内层被 return False 吞掉之后彻底消失。
+    """
+    try:
+        detail = f": {type(exc).__name__}" if exc is not None else ""
+        sys.stderr.write(f"[可选能力失败] {step}{detail}\n")
+        sys.stderr.flush()
+    except Exception:
+        return
