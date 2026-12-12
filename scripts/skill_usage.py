@@ -30,7 +30,12 @@ from typing import Any, Dict, Iterable, List, Optional
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
     from .runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
-else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
     from runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
 
 try:
@@ -119,8 +124,18 @@ def maybe_auto_sync(source: str = "invoke") -> bool:
     失败一律吞掉：上传是副产品，不能把调用方拖下水。
     """
     try:
-        import sync_evolution
+        if __package__:  # python -m scripts.<x> / from scripts import x：包内相对导入
+            from . import sync_evolution
+        else:
+            import sync_evolution
         return bool(sync_evolution.auto_sync_private_evolution(reason=source or "invoke"))
+    except ModuleNotFoundError as error:
+        # 「同步引擎模块不在」＝这个可选能力没装，属正常跳过（与未启用同类），不刷 stderr；
+        # 只有模块存在但内部依赖缺失/出错才算真实故障，走下面那支。
+        if (error.name or "").split(".")[-1] == "sync_evolution":
+            return False
+        note_optional_failure("自动同步调度", error)
+        return False
     except Exception as error:
         # 「未启用 / 被隔离 / 撞锁」走的是 return False 的正常跳过分支，不经过这里；
         # 能到这里就是真实故障，必须让调用方在 stderr 看见。

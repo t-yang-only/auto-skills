@@ -36,7 +36,12 @@ import sys
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
     from .runtime_io import note_optional_failure
-else:  # 直接运行脚本或按路径加载：sys.path 里有 scripts/，按顶层导入
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    import os as _os
+    import sys as _sys
+    _here = _os.path.dirname(_os.path.abspath(__file__))
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
     from runtime_io import note_optional_failure
 import json
 import time

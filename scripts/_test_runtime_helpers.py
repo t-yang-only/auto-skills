@@ -281,5 +281,72 @@ print("ORIGIN", auto_router.resolve_member_path("retro")[1])
         self.assertIn("ORIGIN internal_tools", done.stdout)
 
 
+class PathLoadAndCache(unittest.TestCase):
+    """第二轮复评抓到的三处回退（按路径加载 / 包内跳过静默 / 发现缓存随根失效）。"""
+
+    def test_path_load_entry_points(self):
+        """按文件路径加载是既有能力（main 上 8 个都可用）：兄弟导入必须自己补 sys.path。"""
+        for mod in ("op_journal", "skill_usage", "nm_register", "notify_push",
+                    "obsidian_bridge", "private_repo", "project_registry", "sync_evolution"):
+            with self.subTest(mod=mod):
+                done = run_py(["-c", (
+                    "import importlib.util;"
+                    "s=importlib.util.spec_from_file_location('m','scripts/%s.py');"
+                    "m=importlib.util.module_from_spec(s);"
+                    "s.loader.exec_module(m)" % mod)])
+                self.assertEqual(done.returncode, 0, done.stderr[-400:])
+
+    def test_package_mode_skip_is_silent(self):
+        """包模式下「同步引擎没装/被隔离」是正常跳过，不得刷 stderr。"""
+        done = run_py(
+            ["-c", "from scripts import skill_usage; print(skill_usage.maybe_auto_sync('probe'))"],
+            {"AUTO_SKILLS_STATS_DIR": "x", "AUTO_SKILLS_SYNC_DISABLE": "1"})
+        self.assertEqual(done.returncode, 0, done.stderr[-400:])
+        self.assertIn("False", done.stdout)
+        self.assertNotIn("可选能力失败", done.stderr)
+
+    CODE = r"""
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+home = Path(tempfile.mkdtemp())
+for name, skill in (('.h1', 'a'), ('.h2', 'b')):
+    d = home / name / 'skills' / skill
+    d.mkdir(parents=True)
+    (d / 'SKILL.md').write_text('x', encoding='utf-8')
+import config_manager as cm, skill_catalog as sc
+sc.USER_HOME = home
+real = cm.configured_path
+
+
+def point(at):
+    cm.configured_path = lambda k, r, d=None: at if k == 'evolution_vault.custom_skills_dir' else real(k, r, d)
+
+
+def keys():
+    return [os.path.normcase(os.path.abspath(str(p))) for p in sc.all_skill_roots()]
+
+
+# 先预热缓存（固定根 .h1），再把私有根切到「会被动态发现的 .h1/skills」——两者必须不重叠
+point(home / '.h1' / 'skills')
+sc.discover_skill_roots()
+point(home / '.h1' / 'skills')
+ks = keys()
+print('DUP', len(ks) - len(set(ks)))
+# 再把私有根切走：旧根必须重新被发现，而不是永久缺失
+point(home / '.h2' / 'skills')
+ks = keys()
+print('UNIQUE', len(ks) - len(set(ks)))
+print('H2', any('.h2' in p for p in ks))
+"""
+
+    def test_discovery_cache_follows_fixed_roots(self):
+        done = run_code(self.CODE)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        self.assertIn("DUP 0", done.stdout)
+        self.assertIn("UNIQUE 0", done.stdout)
+        self.assertIn("H2 True", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

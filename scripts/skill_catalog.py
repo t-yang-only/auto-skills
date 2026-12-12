@@ -47,6 +47,11 @@ PRIVATE_EVOLUTION_TOOLS = private_evolution_tools()
 CANDIDATE_ROOTS = candidate_roots()
 
 _DISCOVERED_ROOTS_CACHE: Optional[List[Path]] = None
+_DISCOVERED_ROOTS_KEY: Optional[str] = None
+
+
+def _root_key(x: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(x)))
 
 
 def discover_skill_roots() -> List[Path]:
@@ -60,26 +65,28 @@ def discover_skill_roots() -> List[Path]:
     判定：<home>/*/skills 与 <home>/.*/skills 中，目录里至少有一个子目录带
     SKILL.md 才算技能根（避免把恰好叫 skills 的无关目录当成根）。
     结果按路径排序后缓存，避免每次解析都扫目录。
+
+    缓存必须随「当前固定根集合」失效：固定根在运行期可变（配置改了
+    `evolution_vault.custom_skills_dir`），只认「算过一次」会让动态根与新的固定根
+    重叠（同一根出现两次），或把让位出去的旧根永久漏掉。
     """
-    global _DISCOVERED_ROOTS_CACHE
-    if _DISCOVERED_ROOTS_CACHE is not None:
-        return _DISCOVERED_ROOTS_CACHE
+    global _DISCOVERED_ROOTS_CACHE, _DISCOVERED_ROOTS_KEY
+    fixed = {_root_key(r) for r in candidate_roots()}
+    cache_key = "|".join(sorted(fixed))
+    if _DISCOVERED_ROOTS_CACHE is not None and _DISCOVERED_ROOTS_KEY == cache_key:
+        return list(_DISCOVERED_ROOTS_CACHE)
 
     # Windows 上 glob 对同一目录可能返回大小写不同的多个条目，必须按规范化键去重，
-    # 否则同一根会被解析两遍（实测 20 个根被算成 33 个）。
-    def _key(x: Path) -> str:
-        return os.path.normcase(os.path.abspath(str(x)))
-
-    fixed = {_key(r) for r in candidate_roots()}
+    # 否则同一根会被解析两遍（实测 20 个根被算成 33 个）；_root_key 就是那个键。
     found: List[Path] = []
     seen = set(fixed)
     try:
         candidates = list(USER_HOME.glob("*/skills")) + list(USER_HOME.glob(".*/skills"))
     except Exception:
         candidates = []
-    for cand in sorted(candidates, key=lambda x: _key(x)):
+    for cand in sorted(candidates, key=_root_key):
         try:
-            k = _key(cand)
+            k = _root_key(cand)
             if not cand.is_dir() or k in seen:
                 continue
             if any((sub / "SKILL.md").exists() for sub in cand.iterdir() if sub.is_dir()):
@@ -89,7 +96,8 @@ def discover_skill_roots() -> List[Path]:
             continue
 
     _DISCOVERED_ROOTS_CACHE = found
-    return found
+    _DISCOVERED_ROOTS_KEY = cache_key
+    return list(found)
 
 
 def all_skill_roots() -> List[Path]:
