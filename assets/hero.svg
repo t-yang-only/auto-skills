@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc" font-family="system-ui, sans-serif">
+  <title id="title">多个编程代理，共用一份任务台账</title>
+  <desc id="desc">左侧三个终端通过青蓝色线路汇入中央的分层任务清单，沿同一条流水线通向右侧的验证勾号。</desc>
+  <defs>
+    <radialGradient id="night" cx=".49" cy=".5" r=".64">
+      <stop stop-color="#0e314e"/>
+      <stop offset=".65" stop-color="#0b192c"/>
+      <stop offset="1" stop-color="#081221"/>
+    </radialGradient>
+    <pattern id="grid" width="160" height="92" patternUnits="userSpaceOnUse" x="40" y="26">
+      <path d="M0 0 160 92M0 92 160 0" stroke="#38bdf8" stroke-opacity=".14" fill="none"/>
+    </pattern>
+    <linearGradient id="face" x1="0" y1="0" x2=".78" y2="1">
+      <stop stop-color="#17527a"/>
+      <stop offset=".45" stop-color="#112945"/>
+      <stop offset="1" stop-color="#0a1930"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1=".5" x2="1" y2=".5">
+      <stop stop-color="#1b83ae"/>
+      <stop offset=".11" stop-color="#0c2f4e"/>
+      <stop offset=".42" stop-color="#08162c"/>
+      <stop offset=".5" stop-color="#18537b"/>
+      <stop offset=".64" stop-color="#0a2038"/>
+      <stop offset=".92" stop-color="#103a59"/>
+      <stop offset="1" stop-color="#148bb4"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2=".7">
+      <stop stop-color="#f0f9ff"/>
+      <stop offset=".45" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#54f4ff"/>
+    </linearGradient>
+    <linearGradient id="signal">
+      <stop stop-color="#38bdf8"/>
+      <stop offset=".48" stop-color="#34edff"/>
+      <stop offset="1" stop-color="#5eead4"/>
+    </linearGradient>
+    <filter id="light" x="-40%" y="-60%" width="180%" height="220%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
+    <radialGradient id="aura">
+      <stop stop-color="#2dd4bf" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#2dd4bf" stop-opacity="0"/>
+    </radialGradient>
+    <path id="cross" d="M-8 0H8M0-8V8" stroke="#7dd3fc" opacity=".65"/>
+    <g id="plate" stroke-linejoin="round">
+      <path d="M-182 0V25Q-182 36-166 45L-26 126Q0 141 26 126L166 45Q182 36 182 25V0Z" fill="url(#rim)" stroke="#38bdf8" stroke-width="1.6"/>
+      <path d="M-166-20-26-101Q0-116 26-101L166-20Q198 0 166 20L26 101Q0 116-26 101L-166 20Q-198 0-166-20Z" fill="url(#face)" stroke="url(#edge)" stroke-width="2.4"/>
+      <path d="M-175 13-26 101Q0 116 26 101L175 13" stroke="#22d3ee" opacity=".75" stroke-width="6" fill="none" filter="url(#light)"/>
+    </g>
+    <g id="terminal">
+      <use xlink:href="#plate" transform="scale(.39 .39)"/>
+      <path d="M-23-10-6 0-23 10M4 11H27" fill="none" stroke="#f8fafc" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path id="rails" d="M231 92H303Q351 92 351 140V151Q351 210 416 210M231 210H416M231 328H303Q351 328 351 280V269Q351 210 416 210M758 210H1036"/>
+    <g id="item" fill="none" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-59 0l10 9 18-18" stroke="#22e5fa"/>
+      <path d="M-9 1H65" stroke="#f8fafc"/>
+    </g>
+  </defs>
+  <rect width="1200" height="420" fill="url(#night)"/>
+  <rect width="1200" height="420" fill="url(#grid)"/>
+  <use xlink:href="#cross" x="40" y="26"/><use xlink:href="#cross" x="1160" y="26"/>
+  <use xlink:href="#cross" x="40" y="394"/><use xlink:href="#cross" x="1160" y="394"/>
+  <g fill="none" stroke="url(#signal)" stroke-linecap="round">
+    <use xlink:href="#rails" stroke-width="10" filter="url(#light)" opacity=".64"/>
+    <use xlink:href="#rails" stroke-width="3.5"/>
+  </g>
+  <use xlink:href="#terminal" x="167" y="86"/>
+  <use xlink:href="#terminal" x="167" y="204"/>
+  <use xlink:href="#terminal" x="167" y="322"/>
+  <g transform="translate(592 164)">
+    <use xlink:href="#plate" y="66"/>
+    <use xlink:href="#plate" y="33"/>
+    <use xlink:href="#plate"/>
+    <g fill="#67e8f9">
+      <ellipse cy="-89" rx="5" ry="3"/>
+      <ellipse cy="89" rx="5" ry="3"/>
+      <ellipse cx="-151" rx="5" ry="3"/>
+      <ellipse cx="151" rx="5" ry="3"/>
+    </g>
+    <use xlink:href="#item" y="-33"/><use xlink:href="#item"/><use xlink:href="#item" y="33"/>
+  </g>
+  <g fill="#67e8f9">
+    <circle cx="410" cy="210" r="6"/>
+    <circle cx="826" cy="210" r="5"/><circle cx="881" cy="210" r="5"/><circle cx="936" cy="210" r="5"/>
+  </g>
+  <g transform="translate(1036 210)">
+    <circle r="113" fill="url(#aura)"/>
+    <circle r="49" fill="#5eead4" stroke="#99f6e4" stroke-width="2"/>
+    <path d="M-22 1-7 16 23-16" fill="none" stroke="#082338" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

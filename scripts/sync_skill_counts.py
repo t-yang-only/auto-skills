@@ -31,7 +31,7 @@ RULES = [
     ("README.md", "**给多个 coding agent 共用的一套技能与状态。** ", " 个工程技能"),
     ("README.md", "badge/Members-", "%20Self--Contained"),
     ("README.md", "自洽收拢 ", " 个高星通用技能"),
-    ("README.md", "## 🏗️ 架构与 ", " 大内置成员"),
+    ("README.md", "## 架构与 ", " 个内置成员"),
     ("README.md", "内部收拢的 ", " 大核心专业工具集"),
     ("README.md", "# ", " 大成员能力全景映射表与冲突优先级"),
     ("references/capability-map.md", "# auto-skills ", " 大核心成员能力映射矩阵"),
