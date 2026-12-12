@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import socket
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
+
+from runtime_io import append_jsonl, event_header, hostname as _hostname
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -49,17 +49,8 @@ STATS_DIR_ENV = "AUTO_SKILLS_STATS_DIR"
 # 与 memory/ 层同一个口径（那一层默认还不随私有库走）。只留长度做量级参考。
 
 
-def _hostname() -> str:
-    """主机名做文件名：只保留 [A-Za-z0-9_.-]，其余换 _，避免路径非法。"""
-    try:
-        raw = socket.gethostname() or "unknown-host"
-    except Exception:
-        raw = "unknown-host"
-    return re.sub(r"[^A-Za-z0-9_.-]", "_", raw) or "unknown-host"
-
-
 def stats_dir() -> Path:
-    """账本目录。优先级：AUTO_SKILLS_STATS_DIR > 跟随 AUTO_SKILLS_JOURNAL_DIR > .evolution/stats/
+    """账本目录。优先级：显式统计目录 > 登记库 > 操作日志 > 绝对数据库路径 > 默认目录。
 
     为什么要「跟随日志隔离」：`_test_project_registry.py` 与 `_test_registry.py` 会真跑
     `auto_router.py route`，而它们现成的隔离手段是 isolate_journal()。让账本落进同一个
@@ -162,11 +153,8 @@ def record_invocation(
             if name and name not in names:
                 names.append(name)
 
-        entry: Dict[str, Any] = {
-            "ts": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-            "host": _hostname(),
-            "pid": os.getpid(),
-            "event": "route.dispatch",
+        entry = event_header("route.dispatch")
+        entry.update({
             "source": source or None,
             "tier": (tier or None),
             "mode": (mode or None),
@@ -174,14 +162,8 @@ def record_invocation(
             "skills": names,
             "n_skills": len(names),
             "query_len": len(str(query or "")),
-        }
-        line = json.dumps(entry, ensure_ascii=False) + "\n"
-        path = stats_file()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        # O_APPEND + 单次 write：多进程并发时整行不撕裂（行远小于 4KB）。
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
-            f.write(line)
-        return True
+        })
+        return append_jsonl(stats_file(), entry)
     except Exception:
         return False
 

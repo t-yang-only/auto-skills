@@ -55,6 +55,7 @@ INTERNAL_TOOLS = SKILL_ROOT / "tools"
 
 
 import config_manager
+from runtime_io import log_db_error
 
 PRIVATE_EVOLUTION_TOOLS = config_manager.configured_path(
     "evolution_vault.custom_skills_dir", SKILL_ROOT, SKILL_ROOT / ".evolution" / "custom_skills")
@@ -3067,15 +3068,7 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
 def _db_note(where: str, exc: BaseException) -> None:
     """落库失败留痕。以前这里是 `except Exception: pass`——「没报错」被当成「在写」，
     正是 record_tool_trace_db 长期没被调用却无人发现的原因。"""
-    try:
-        log_dir = Path(__file__).resolve().parent.parent / ".evolution"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        from datetime import datetime as _dt
-        with open(log_dir / "db_sync_errors.log", "a", encoding="utf-8") as f:
-            f.write(f"{_dt.now().isoformat(timespec='seconds')} [auto_router:{where}] "
-                    f"{type(exc).__name__}: {exc}\n")
-    except Exception:
-        pass
+    log_db_error(f"auto_router:{where}", exc)
 
 
 def _bump_usage(plan: Dict[str, Any], mode: str = "", query: str = "") -> None:

@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import config_manager as cm
+import runtime_io
 
 
 class ConfigReads(unittest.TestCase):
@@ -35,6 +36,29 @@ class ConfigReads(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
             self.assertIn("pyyaml", err.getvalue())
             merged.assert_not_called()
+
+
+class RuntimeLogs(unittest.TestCase):
+    def test_failed_serialization_creates_no_partial_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "new" / "rows.jsonl"
+            self.assertFalse(runtime_io.append_jsonl(path, {"item": object()}))
+            self.assertFalse(path.parent.exists())
+            self.assertTrue(runtime_io.append_jsonl(path, {"item": "日志"}))
+            self.assertEqual(path.read_bytes(), '{"item": "日志"}\n'.encode("utf-8"))
+
+    def test_db_log_destination_and_failed_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "db_sync_errors.log"
+            runtime_io.log_db_error("source:trace", ValueError("invalid"), lambda: Path(tmp))
+            self.assertTrue(path.read_text(encoding="utf-8").endswith(
+                " [source:trace] ValueError: invalid\n"))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                runtime_io.log_db_error("trace", ValueError("private detail"), lambda: path)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("WARN", err.getvalue())
+            self.assertNotIn("private detail", err.getvalue())
 
 
 if __name__ == "__main__":

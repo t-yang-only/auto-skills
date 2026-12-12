@@ -158,6 +158,7 @@ auto-skills/
 │   ├── sync_evolution.py   # 用户个人私有 Git 仓库自动同步与推送引擎（--pull 拉取 / 默认推送）
 │   ├── private_repo.py     # 私有库可选能力：PROJECT.md + TIMELINE.md + 首次提醒/同意才建
 │   ├── _test_private_repo.py  # 回归：私有库项目说明与时间线、提醒限频、未同意不建
+│   ├── runtime_io.py       # 操作日志与技能统计的公共字段、JSONL 追加及落库错误记录
 │   ├── op_journal.py       # 操作日志：私有库拉取、技能下载、技能卸载、上传私有库、记忆五类动作的追加记录与查询
 │   ├── skill_usage.py      # 内部子技能调用统计：每次路由派发了哪几个成员、各被派发多少次（--days/--json/--top），落 .evolution/stats/；每记一次即自动推送私有库（sync_evolution.auto_sync_private_evolution，后台执行不阻塞调用）
 │   ├── agent_memory.py     # 跨 agent 私有记忆层：五轨（user/memory/key/project/daily）读写 + 分层注入 + 分支过滤 + 归档/删除 + 导入导出
