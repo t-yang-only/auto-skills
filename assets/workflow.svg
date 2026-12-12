@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="title desc" xml:lang="zh-CN" font-family="Microsoft YaHei, system-ui, PingFang SC, Noto Sans CJK SC, sans-serif">
+  <title id="title">从任务描述到交付的协作流程</title>
+  <desc id="desc">多个 agent 提交任务，由路由选择技能和档位。实施前在共享台账认领，按计划通过 SDLC 门禁。私有层独立管理配置和项目记录，落库与通知可选。</desc>
+  <defs>
+    <linearGradient id="surface" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#101e33"/>
+      <stop offset="1" stop-color="#081221"/>
+    </linearGradient>
+    <linearGradient id="tile" x1="0" y1="0" x2=".5" y2="1">
+      <stop stop-color="#18476b"/>
+      <stop offset="1" stop-color="#102740"/>
+    </linearGradient>
+    <pattern id="grid" width="96" height="56" patternUnits="userSpaceOnUse">
+      <path d="M0 0 96 56M0 56 96 0" stroke="#38bdf8" stroke-opacity=".065" fill="none"/>
+    </pattern>
+  </defs>
+  <rect width="1200" height="440" fill="url(#surface)"/>
+  <rect width="1200" height="440" fill="url(#grid)"/>
+
+  <g stroke="#38bdf8" stroke-width="3" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M223 88H378m-11-10 11 10-11 10M513 88H668m-11-10 11 10-11 10"/>
+    <path d="M803 88H958m-11-10 11 10-11 10" stroke="#5eead4"/>
+    <g stroke-width="2" fill="url(#tile)">
+      <rect x="111" y="44" width="88" height="88" rx="24"/>
+      <rect x="401" y="44" width="88" height="88" rx="24"/>
+      <rect x="691" y="44" width="88" height="88" rx="24"/>
+      <rect x="981" y="44" width="88" height="88" rx="24" fill="#10383d" stroke="#5eead4"/>
+    </g>
+    <g stroke="#e0f2fe" stroke-width="4">
+      <rect x="129" y="68" width="52" height="40" rx="7"/>
+      <path d="m141 80 8 8-8 8m15 0h12"/>
+      <path d="M427 88H435Q445 88 445 78T455 68H461M435 88Q445 88 445 98T455 108H461M438 88H461"/>
+      <g fill="#38bdf8" stroke="none">
+        <circle cx="425" cy="88" r="6"/><circle cx="465" cy="68" r="5"/>
+        <circle cx="465" cy="88" r="5"/><circle cx="465" cy="108" r="5"/>
+      </g>
+      <rect x="714" y="63" width="42" height="50" rx="6"/>
+      <path d="M735 79h11m-11 17h11"/>
+      <path d="m722 78 3 3 5-6m-8 20 3 3 5-6" stroke="#38bdf8"/>
+      <path d="M1025 62 1047 71V86Q1047 103 1025 115Q1003 103 1003 86V71Z" stroke="#5eead4"/>
+      <path d="m1015 87 7 7 14-15"/>
+    </g>
+  </g>
+  <g text-anchor="middle" fill="#f8fafc" font-size="31" font-weight="700">
+    <text x="155" y="183">多个 agent</text>
+    <text x="445" y="183">技能路由</text>
+    <text x="735" y="183">任务台账</text>
+    <text x="1025" y="183">SDLC 门禁</text>
+  </g>
+  <g text-anchor="middle" fill="#c2d8ed" font-size="24">
+    <text x="155" y="225">提交任务描述</text>
+    <text x="445" y="225">选择技能与档位</text>
+    <text x="735" y="225">claim 认领并加锁</text>
+    <text x="1025" y="225">按计划验证与收尾</text>
+  </g>
+
+  <rect x="38" y="270" width="548" height="132" rx="19" fill="#12263d" stroke="#305477" stroke-width="2"/>
+  <rect x="614" y="270" width="548" height="132" rx="19" fill="#0f2335" stroke="#428697" stroke-width="2" stroke-dasharray="9 7"/>
+  <g fill="none" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round">
+    <g stroke="#7dd3fc">
+      <rect x="76" y="329" width="38" height="31" rx="6"/>
+      <path d="M83 329V321a12 12 0 0 1 24 0V329M95 342v6"/>
+    </g>
+    <g stroke="#5eead4">
+      <ellipse cx="671" cy="318" rx="21" ry="8"/>
+      <path d="M650 318V353a21 8 0 0 0 42 0V318M650 335a21 8 0 0 0 42 0"/>
+    </g>
+  </g>
+  <g font-size="27" font-weight="650">
+    <text x="146" y="326" fill="#7dd3fc">私有层隔离</text>
+    <text x="722" y="326" fill="#5eead4">可选落库与通知</text>
+  </g>
+  <g font-size="22" fill="#d3e5f6">
+    <text x="146" y="368">.evolution/ 单独存放配置与项目记录</text>
+    <text x="722" y="368">MySQL 记录事件，微信、飞书等推送</text>
+  </g>
+</svg>
