@@ -232,7 +232,7 @@ sync_evolution.auto_sync_private_evolution(reason="probe")
         )
         self.assertEqual(done.returncode, 0, done.stderr[-400:])
         self.assertIn("False", done.stdout)
-        self.assertNotIn("可选能力失败", done.stderr)
+        self.assertEqual(done.stderr.strip(), "")  # 跳过连无关噪声都不许有
 
 
 class CatalogState(unittest.TestCase):
@@ -303,7 +303,7 @@ class PathLoadAndCache(unittest.TestCase):
             {"AUTO_SKILLS_STATS_DIR": "x", "AUTO_SKILLS_SYNC_DISABLE": "1"})
         self.assertEqual(done.returncode, 0, done.stderr[-400:])
         self.assertIn("False", done.stdout)
-        self.assertNotIn("可选能力失败", done.stderr)
+        self.assertEqual(done.stderr.strip(), "")  # 跳过连无关噪声都不许有
 
     CODE = r"""
 import os, sys, tempfile
@@ -368,7 +368,7 @@ ep.unlink(); ep.mkdir()
 buf = io.StringIO()
 with contextlib.redirect_stderr(buf):
     pr.register_event('note', project_dir='.')
-out.append(('F1', '项目登记(note)' in buf.getvalue()))
+out.append(('F1', '[可选能力失败] 项目登记(note)' in buf.getvalue()))
 os.environ.pop('AUTO_SKILLS_REGISTRY_DIR', None)  # 隔离变量会让 F2 提前 return
 
 # F2：远端配置读不出来（state=error）不是「没配远端」
@@ -379,7 +379,7 @@ se._probe_private_remote = lambda: ('', 'error')
 buf = io.StringIO()
 with contextlib.redirect_stderr(buf):
     se.auto_sync_private_evolution(reason='probe')
-out.append(('F2', '私有库同步调度' in buf.getvalue()))
+out.append(('F2', '[可选能力失败] 私有库同步调度' in buf.getvalue()))
 
 # F3a：引擎在、内部依赖缺失（异常名里带 sync_evolution）必须报
 import skill_usage as su
@@ -395,7 +395,7 @@ buf = io.StringIO()
 with contextlib.redirect_stderr(buf):
     su.maybe_auto_sync('probe')
 se.auto_sync_private_evolution = real
-out.append(('F3a', '自动同步调度' in buf.getvalue()))
+out.append(('F3a', '[可选能力失败] 自动同步调度' in buf.getvalue()))
 
 # F3b：引擎文件不在（同形异常）必须静默
 real_installed = su._sync_engine_installed
@@ -424,6 +424,8 @@ ar.discover_skill_roots()
 point(home / '.h2' / 'skills')
 ks = [os.path.normcase(os.path.abspath(str(p))) for p in ar.all_skill_roots()]
 out.append(('F4', len(ks) == len(set(ks)) and any('.h2' in p for p in ks) and any('.h1' in p for p in ks)))
+# F4b：私有库成员分类也要读新根（不是只把根列表算对）
+out.append(('F4b', str(home / '.h2') in str(ar.router_private_root())))
 cm.configured_path = real_cfg
 
 print(' '.join('%s=%s' % (k, v) for k, v in out))
@@ -432,7 +434,7 @@ print(' '.join('%s=%s' % (k, v) for k, v in out))
     def test_edges_report_and_roots_stay_live(self):
         done = run_code(self.CODE)
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
-        for tag in ("F1=True", "F2=True", "F3a=True", "F3b=True", "F4=True"):
+        for tag in ("F1=True", "F2=True", "F3a=True", "F3b=True", "F4=True", "F4b=True"):
             with self.subTest(tag=tag):
                 self.assertIn(tag, done.stdout)
 
