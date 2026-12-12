@@ -2658,40 +2658,9 @@ def sanitize_slug(text: str, limit: int = 40) -> str:
 # --------------------------------------------------------------------------- #
 
 def _cfg_registry_enabled() -> Optional[bool]:
-    """读 .evolution/config.yaml 的 registry.enabled。读不到就返回 None（按默认开）。
-
-    刻意不强依赖 PyYAML：技能链路上跑的可能是不带 yaml 的解释器（已有先例），
-    而这里只需要一个布尔量。有 yaml 就用 yaml（更准），没有就走行扫描。
-    """
-    cfg = EVOLUTION_DIR / "config.yaml"
-    if not cfg.exists():
-        return None
-    try:
-        text = cfg.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        return None
-    try:
-        import yaml  # type: ignore
-        data = yaml.safe_load(text) or {}
-        node = data.get("registry") if isinstance(data, dict) else None
-        if isinstance(node, dict) and "enabled" in node:
-            return bool(node.get("enabled"))
-        return None
-    except Exception:
-        pass
-    # 行扫描兜底：只认「registry: 段落下缩进的 enabled:」
-    in_reg = False
-    for raw in text.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        if not raw.startswith((" ", "\t")):
-            in_reg = raw.split(":")[0].strip() == "registry"
-            continue
-        if in_reg:
-            k, _, v = raw.strip().partition(":")
-            if k.strip() == "enabled":
-                return v.strip().lower() in ("true", "1", "yes", "on")
-    return None
+    """保留登记库独立的覆盖层路径和三态返回值。"""
+    from config_manager import registry_enabled_override
+    return registry_enabled_override(EVOLUTION_DIR / "config.yaml")
 
 
 def is_enabled() -> bool:
