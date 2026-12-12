@@ -1865,13 +1865,15 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
         _bg_url, _bg_state = _probe_private_remote()
         if _bg_state == "error":
             # 读不出远端 ≠ 没配远端：静默 return 会让调用方以为「没有需要上传的内容」。
-            # 这里不能 print（调用方 stdout 是 JSON 契约），只能写进子进程同款日志。
+            # 日志与 stderr 两处都要留：日志给人事后查，stderr 给本轮调用方当场看见
+            # （stdout 是调用方的 JSON 契约，不能碰）。
             try:
                 with open(EVOLUTION_DIR / "sync_auto.log", "a", encoding="utf-8") as _lg:
                     _lg.write("[!] 无法读取私有远端配置，本轮未派生上传（%s）\n"
                              % datetime.now().isoformat(timespec="seconds"))
             except Exception:
                 pass
+            note_optional_failure("私有库同步调度", OSError("无法读取私有远端配置"))
             return False
         if not _bg_url:
             return False

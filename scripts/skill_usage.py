@@ -114,6 +114,11 @@ def stats_file() -> Path:
     return stats_dir() / f"skill-usage-{_hostname()}.jsonl"
 
 
+def _sync_engine_installed() -> bool:
+    """同步引擎是否装在本目录：不在＝可选能力没装（正常跳过），不是故障。"""
+    return (Path(__file__).resolve().parent / "sync_evolution.py").exists()
+
+
 def maybe_auto_sync(source: str = "invoke") -> bool:
     """把私有库推上去（用户 2026-11-30：调用每轮都要上传私有库）。
 
@@ -129,10 +134,11 @@ def maybe_auto_sync(source: str = "invoke") -> bool:
         else:
             import sync_evolution
         return bool(sync_evolution.auto_sync_private_evolution(reason=source or "invoke"))
-    except ModuleNotFoundError as error:
-        # 「同步引擎模块不在」＝这个可选能力没装，属正常跳过（与未启用同类），不刷 stderr；
-        # 只有模块存在但内部依赖缺失/出错才算真实故障，走下面那支。
-        if (error.name or "").split(".")[-1] == "sync_evolution":
+    except ImportError as error:
+        # 判据是「引擎文件在不在」，不是异常名：包模式 `from . import sync_evolution` 在文件
+        # 缺失时抛 ImportError（name 指向包），而引擎内部缺依赖时也可能抛名字里带
+        # sync_evolution 的 ModuleNotFoundError —— 只看名字两个方向都会判错。
+        if not _sync_engine_installed():
             return False
         note_optional_failure("自动同步调度", error)
         return False

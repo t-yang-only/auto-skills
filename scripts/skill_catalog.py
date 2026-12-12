@@ -15,6 +15,16 @@ SKILL_ROOT = SELF_DIR.parent
 INTERNAL_TOOLS = SKILL_ROOT / "tools"
 
 USER_HOME = Path.home()
+_USER_HOME_AT_IMPORT = USER_HOME
+
+
+def user_home() -> Path:
+    """当前用户目录：没被显式替换时**现算**（同进程切 USERPROFILE 也能跟上）。
+
+    导入期固化的 Path.home() 会让「换 profile 再 reload」仍读旧目录；
+    测试/嵌入方显式改写 USER_HOME 时仍以改写值为准。
+    """
+    return Path.home() if USER_HOME == _USER_HOME_AT_IMPORT else USER_HOME
 
 
 def private_evolution_tools() -> Path:
@@ -31,14 +41,15 @@ def private_evolution_tools() -> Path:
 
 def candidate_roots() -> List[Path]:
     """固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。"""
+    home = user_home()
     return [
         INTERNAL_TOOLS,
         private_evolution_tools(),
         SKILL_ROOT.parent,
-        USER_HOME / ".codex" / "skills",
-        USER_HOME / ".agents" / "skills",
-        USER_HOME / ".dsh" / "skills",
-        USER_HOME / ".workbuddy-ai" / "skills",
+        home / ".codex" / "skills",
+        home / ".agents" / "skills",
+        home / ".dsh" / "skills",
+        home / ".workbuddy-ai" / "skills",
     ]
 
 
@@ -81,7 +92,8 @@ def discover_skill_roots() -> List[Path]:
     found: List[Path] = []
     seen = set(fixed)
     try:
-        candidates = list(USER_HOME.glob("*/skills")) + list(USER_HOME.glob(".*/skills"))
+        home = user_home()
+        candidates = list(home.glob("*/skills")) + list(home.glob(".*/skills"))
     except Exception:
         candidates = []
     for cand in sorted(candidates, key=_root_key):

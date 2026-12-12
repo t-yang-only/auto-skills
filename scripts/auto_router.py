@@ -63,11 +63,39 @@ from skill_catalog import (
 # 路由不会刷新它，配置读到新值而成员仍按旧目录算）。
 PRIVATE_EVOLUTION_TOOLS = skill_catalog.private_evolution_tools()
 CANDIDATE_ROOTS = skill_catalog.candidate_roots()
+# 导入时的快照，只用来判断「嵌入方有没有替换过上面两个常量」：
+# 没替换过就每次现算（配置改了不 reload 也不该给出重复/漏根），
+# 替换过就以替换值为准（`_test_router_routes` 正是靠改写这两个名字注入临时根）。
+_IMPORT_PRIVATE_ROOT = PRIVATE_EVOLUTION_TOOLS
+_IMPORT_CANDIDATE_ROOTS = list(CANDIDATE_ROOTS)
+
+
+def router_private_root() -> Path:
+    if PRIVATE_EVOLUTION_TOOLS == _IMPORT_PRIVATE_ROOT:
+        return skill_catalog.private_evolution_tools()
+    return PRIVATE_EVOLUTION_TOOLS
+
+
+def router_candidate_roots() -> List[Path]:
+    if CANDIDATE_ROOTS == _IMPORT_CANDIDATE_ROOTS:
+        return skill_catalog.candidate_roots()
+    return list(CANDIDATE_ROOTS)
 
 
 def all_skill_roots() -> List[Path]:
-    """保留嵌入方在路由器中替换候选根的能力。"""
-    return list(CANDIDATE_ROOTS) + discover_skill_roots()
+    """固定根优先，动态根按**这一份**根去重：同一个根只出现一次。
+
+    discover_skill_roots() 在目录模块里按它自己的固定根去重；嵌入方可能只改本模块的
+    CANDIDATE_ROOTS，所以在调用侧再比一次，否则同一个根会出现两次、命中来源也被重复计入。
+    """
+    roots = router_candidate_roots()
+    seen = {os.path.normcase(os.path.abspath(str(r))) for r in roots}
+    for root in discover_skill_roots():
+        key = os.path.normcase(os.path.abspath(str(root)))
+        if key not in seen:
+            seen.add(key)
+            roots.append(root)
+    return roots
 
 
 # ── 匹配前的文本归一 ─────────────────────────────────────────────
@@ -1848,11 +1876,11 @@ def classify_task_tier(query: str, explicit_mode: str = "auto") -> Tuple[str, st
 
 def resolve_member_path(name: str) -> Tuple[Optional[Path], str]:
     return skill_catalog.resolve_member_path(
-        name, all_skill_roots(), PRIVATE_EVOLUTION_TOOLS, INTERNAL_TOOLS)
+        name, all_skill_roots(), router_private_root(), INTERNAL_TOOLS)
 
 
 def get_custom_private_members() -> List[Member]:
-    return skill_catalog.get_custom_private_members(PRIVATE_EVOLUTION_TOOLS, resolve_member_path)
+    return skill_catalog.get_custom_private_members(router_private_root(), resolve_member_path)
 
 
 def get_all_members() -> List[Member]:
@@ -2449,7 +2477,9 @@ def _warn_optional(step: str, exc: Optional[BaseException] = None) -> None:
     """旁路故障只报告阶段和异常类型，避免把查询原文写入诊断或污染计划。"""
     detail = f"（{type(exc).__name__}）" if exc is not None else ""
     try:
-        print(f"[WARN] {step}失败{detail}，路由继续。", file=sys.stderr)
+        # 前缀与 runtime_io.note_optional_failure 统一：旁路故障只留一个可检索记号，
+        # 「（路由继续）」是这一步特有的语义（失败不影响主流程），不能省。
+        print(f"[可选能力失败] {step}{detail}（路由继续）", file=sys.stderr)
     except Exception:
         # 无诊断流（例如宿主关闭了 stderr）仍应能返回 JSON。
         return
@@ -2534,7 +2564,7 @@ def cmd_list():
     report = {
         "auto_skills_root": str(SKILL_ROOT),
         "internal_tools_root": str(INTERNAL_TOOLS),
-        "private_evolution_root": str(PRIVATE_EVOLUTION_TOOLS),
+        "private_evolution_root": str(router_private_root()),
         "total_bundled_members": len(all_members),
         "members": []
     }

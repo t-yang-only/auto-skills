@@ -3257,7 +3257,11 @@ def register_event(
         _rotate_events_if_needed(pdir, ep)
         if not _append_jsonl(ep, event):
             # 事实源写失败必须出声：否则接手方看到的时间线缺一段，却以为那段时间没人干活。
-            _note_error("append_event(%s)" % stage, OSError("append failed: %s" % ep))
+            # 这里是**返回值**失败（写不进去的对象是目录/磁盘满等），不抛异常，
+            # 所以不能只靠下面的 except 分支——两处都要报。
+            _append_failure = OSError("append failed: %s" % ep)
+            _note_error("append_event(%s)" % stage, _append_failure)
+            note_optional_failure("项目登记(%s)" % stage, _append_failure)
             return False
 
         # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件

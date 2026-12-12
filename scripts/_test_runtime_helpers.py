@@ -327,16 +327,16 @@ def keys():
     return [os.path.normcase(os.path.abspath(str(p))) for p in sc.all_skill_roots()]
 
 
-# 先预热缓存（固定根 .h1），再把私有根切到「会被动态发现的 .h1/skills」——两者必须不重叠
+# 预热缓存（固定根 .h1），再把私有根切到「会被动态发现的 .h1/skills」——两者必须不重叠
 point(home / '.h1' / 'skills')
 sc.discover_skill_roots()
-point(home / '.h1' / 'skills')
 ks = keys()
 print('DUP', len(ks) - len(set(ks)))
-# 再把私有根切走：旧根必须重新被发现，而不是永久缺失
+# 切走：旧根必须**重新被发现**（不是永久缺失），新根就位，仍无重复
 point(home / '.h2' / 'skills')
 ks = keys()
 print('UNIQUE', len(ks) - len(set(ks)))
+print('H1', any('.h1' in p for p in ks))
 print('H2', any('.h2' in p for p in ks))
 """
 
@@ -345,7 +345,96 @@ print('H2', any('.h2' in p for p in ks))
         self.assertEqual(done.returncode, 0, done.stderr[-600:])
         self.assertIn("DUP 0", done.stdout)
         self.assertIn("UNIQUE 0", done.stdout)
+        self.assertIn("H1 True", done.stdout)
         self.assertIn("H2 True", done.stdout)
+
+
+class FailureEdgesAndLiveRoots(unittest.TestCase):
+    """第三轮复评抓到的边角：返回值失败、远端读不出、名字判据吞错、根不现算。"""
+
+    CODE = r"""
+import contextlib, io, os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+tmp = Path(tempfile.mkdtemp())
+out = []
+
+# F1：事实源 append 失败（目标被换成目录）走的是「返回 False」而不是异常
+os.environ['AUTO_SKILLS_REGISTRY_DIR'] = str(tmp / 'reg')
+import project_registry as pr
+pr.register_event('note', project_dir='.')
+ep = sorted((tmp / 'reg').rglob('events-*.jsonl'))[0]
+ep.unlink(); ep.mkdir()
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    pr.register_event('note', project_dir='.')
+out.append(('F1', '项目登记(note)' in buf.getvalue()))
+os.environ.pop('AUTO_SKILLS_REGISTRY_DIR', None)  # 隔离变量会让 F2 提前 return
+
+# F2：远端配置读不出来（state=error）不是「没配远端」
+import sync_evolution as se
+(tmp / 'evo').mkdir()
+se.EVOLUTION_DIR = tmp / 'evo'
+se._probe_private_remote = lambda: ('', 'error')
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    se.auto_sync_private_evolution(reason='probe')
+out.append(('F2', '私有库同步调度' in buf.getvalue()))
+
+# F3a：引擎在、内部依赖缺失（异常名里带 sync_evolution）必须报
+import skill_usage as su
+real = se.auto_sync_private_evolution
+
+
+def missing_dep(**kw):
+    raise ModuleNotFoundError("No module named 'probe_dep.sync_evolution'", name='probe_dep.sync_evolution')
+
+
+se.auto_sync_private_evolution = missing_dep
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    su.maybe_auto_sync('probe')
+se.auto_sync_private_evolution = real
+out.append(('F3a', '自动同步调度' in buf.getvalue()))
+
+# F3b：引擎文件不在（同形异常）必须静默
+real_installed = su._sync_engine_installed
+su._sync_engine_installed = lambda: False
+se.auto_sync_private_evolution = missing_dep
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    su.maybe_auto_sync('probe')
+se.auto_sync_private_evolution = real
+su._sync_engine_installed = real_installed
+out.append(('F3b', '可选能力失败' not in buf.getvalue()))
+
+# F4：改私有根但**不 reload**，根必须现算且去重、旧根重新发现
+home = Path(tempfile.mkdtemp())
+for n, s in (('.h1', 'a'), ('.h2', 'b')):
+    d = home / n / 'skills' / s
+    d.mkdir(parents=True)
+    (d / 'SKILL.md').write_text('x', encoding='utf-8')
+import config_manager as cm, skill_catalog as sc, auto_router as ar
+sc.USER_HOME = home
+real_cfg = cm.configured_path
+def point(at):
+    cm.configured_path = lambda k, r, d=None: at if k == 'evolution_vault.custom_skills_dir' else real_cfg(k, r, d)
+point(home / '.h1' / 'skills')
+ar.discover_skill_roots()
+point(home / '.h2' / 'skills')
+ks = [os.path.normcase(os.path.abspath(str(p))) for p in ar.all_skill_roots()]
+out.append(('F4', len(ks) == len(set(ks)) and any('.h2' in p for p in ks) and any('.h1' in p for p in ks)))
+cm.configured_path = real_cfg
+
+print(' '.join('%s=%s' % (k, v) for k, v in out))
+"""
+
+    def test_edges_report_and_roots_stay_live(self):
+        done = run_code(self.CODE)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        for tag in ("F1=True", "F2=True", "F3a=True", "F3b=True", "F4=True"):
+            with self.subTest(tag=tag):
+                self.assertIn(tag, done.stdout)
 
 
 if __name__ == "__main__":
