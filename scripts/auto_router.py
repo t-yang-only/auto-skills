@@ -25,6 +25,7 @@ auto_router.py — auto-skills 智能化自适应工作流调度引擎 (v3.0 旗
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import re
@@ -2310,8 +2311,8 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
                 f"[AOCI 认知地图] 当前代码规模已达中大型标准（{m.get('source_files', 0)} 个源码文件 / {m.get('code_lines', 0)} 行代码），"
                 "建议通过 `python scripts/auto_router.py aoci init` 建立 AOCI 全局认知索引。"
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_optional("项目认知检查", exc)
 
     # tier 反映「任务复杂度判定」，pipeline 反映「本次实际派发的成员」——两者允许不等，
     # 但必须说清楚。2026-11-14 实测：一句「补 README 段落」被判 FULL_SDLC，而 pipeline
@@ -2437,6 +2438,16 @@ def _db_note(where: str, exc: BaseException) -> None:
     log_db_error(f"auto_router:{where}", exc)
 
 
+def _warn_optional(step: str, exc: Optional[BaseException] = None) -> None:
+    """旁路故障只报告阶段和异常类型，避免把查询原文写入诊断或污染计划。"""
+    detail = f"（{type(exc).__name__}）" if exc is not None else ""
+    try:
+        print(f"[WARN] {step}失败{detail}，路由继续。", file=sys.stderr)
+    except Exception:
+        # 无诊断流（例如宿主关闭了 stderr）仍应能返回 JSON。
+        return
+
+
 def _bump_usage(plan: Dict[str, Any], mode: str = "", query: str = "") -> None:
     """把这次路由派发给内部技能的账记进 .evolution/stats/。
 
@@ -2450,7 +2461,7 @@ def _bump_usage(plan: Dict[str, Any], mode: str = "", query: str = "") -> None:
         import skill_usage
         steps = plan.get("pipeline") or []
         names = [s.get("skill") for s in steps if isinstance(s, dict)]
-        skill_usage.record_route(
+        recorded = skill_usage.record_route(
             query=(query or plan.get("query") or ""),
             tier=(plan.get("tier") or plan.get("task_tier") or ""),
             skills=names,
@@ -2458,8 +2469,10 @@ def _bump_usage(plan: Dict[str, Any], mode: str = "", query: str = "") -> None:
             focus=plan.get("primary_focus"),
             source="auto_router",
         )
-    except Exception:
-        pass
+        if recorded is False:
+            _warn_optional("调用统计写入")
+    except Exception as exc:
+        _warn_optional("调用统计", exc)
 
 
 def _trace_summary(plan: Dict[str, Any]) -> str:
@@ -2555,7 +2568,42 @@ def _cli_connect_agents() -> int:
     return 1 if (_fails or _pf) else 0
 
 
+# 只有形态相同的委托放入此表。协同保留命令名，连接和 trace 有独立退出码契约。
+_DELEGATES = {
+    alias: (module, label)
+    for aliases, module, label in (
+        (("setup", "wizard"), "wizard_setup", "配置向导"),
+        (("sync-private", "private-sync"), "sync_evolution", "私有同步模块"),
+        (("pull-private", "private-pull"), "sync_evolution", "私有拉取"),
+        (("journal", "oplog"), "op_journal", "操作日志模块"),
+        (("usage", "skill-usage"), "skill_usage", "技能调用统计"),
+        (("install-skill", "onboard-skill"), "tool_onboarder", "工具纳管模块"),
+        (("db", "database"), "db_sync", "数据库模块"),
+        (("experience", "exp"), "experience_mining", "经验挖掘模块"),
+        (("aoci", "cognition"), "aoci_cognition", "AOCI 认知模块"),
+    )
+    for alias in aliases
+}
+
+
+def _delegate(command: str) -> Optional[int]:
+    """只加载选中的子命令。原样传回 main 返回值，不捕获 argparse 的 SystemExit。"""
+    module, label = _DELEGATES[command]
+    try:
+        target = importlib.import_module(module)
+        sys.argv.pop(1)
+        if command in ("pull-private", "private-pull"):
+            sys.argv.insert(1, "--pull")
+        if module == "aoci_cognition":
+            return target.main(sys.argv[1:])
+        return target.main()
+    except Exception as exc:
+        print(f"[ERROR] 调用{label}失败: {exc}")
+        sys.exit(1)
+
+
 def main():
+    """优先处理首次配置和子命令，仅在真正的路由分支生成计划。"""
     # 私有库提醒**不在这里**：本函数在 `--list` / `--help` / claim / db / sync 等十几条
     # 子命令分支之前就会跑，写在这等于「看一眼帮助就把状态文件写了」。提醒挪到真派发处
     # （build_smart_plan 之前），见下面 "私有库是可选能力" 那段。
@@ -2602,18 +2650,11 @@ def main():
                 print(f"[ERROR] 调用 nm-skills 协同模块失败: {e}")
                 sys.exit(1)
 
-    # 2. 检测是否为配置引导子命令 (setup / wizard)
-    if len(sys.argv) > 1 and sys.argv[1] in ("setup", "wizard"):
-        try:
-            import wizard_setup
-            sys.argv.pop(1)
-            return wizard_setup.main()
-        except Exception as e:
-            print(f"[ERROR] 调用配置向导失败: {e}")
-            sys.exit(1)
+    command = sys.argv[1] if len(sys.argv) > 1 else ""
+    if command in _DELEGATES:
+        return _delegate(command)
 
-    # 3. 检测是否为跨 Agent 连接子命令 (connect-agents)
-    if len(sys.argv) > 1 and sys.argv[1] in ("connect-agents", "agent-sync"):
+    if command in ("connect-agents", "agent-sync"):
         # 必须与 `wizard_setup.py --connect-agents` 同口径：清空上一轮残留 →
         # 连接 → 检查失败 → 清凭据并检查 → 才能 exit 0。旧实现无条件 exit 0，
         # 于是 robocopy 返回 16 时进程仍报成功、也不清理已部署副本里的凭据
@@ -2624,94 +2665,10 @@ def main():
             print(f"[ERROR] 跨 Agent 连接失败: {e}")
             sys.exit(1)
 
-    # 4. 检测是否为个人私有进化同步子命令 (sync-private / private-sync)
-    if len(sys.argv) > 1 and sys.argv[1] in ("sync-private", "private-sync"):
-        try:
-            import sync_evolution
-            # 去除首个参数后再转发
-            sys.argv.pop(1)
-            return sync_evolution.main()
-        except Exception as e:
-            print(f"[ERROR] 调用私有同步模块失败: {e}")
-            sys.exit(1)
-
-    # 4.1 从私有库拉取 (pull-private / private-pull)
-    # 与 sync-private 是同一模块的两个方向：一个是把本机改动传上去，一个是把别端改动取回来。
-    if len(sys.argv) > 1 and sys.argv[1] in ("pull-private", "private-pull"):
-        try:
-            import sync_evolution
-            sys.argv.pop(1)
-            sys.argv.insert(1, "--pull")
-            return sync_evolution.main()
-        except Exception as e:
-            print(f"[ERROR] 调用私有拉取失败: {e}")
-            sys.exit(1)
-
-    # 4.2 操作日志 (journal / oplog)：拉取、下载、卸载、上传、记忆五类动作的查看入口
-    if len(sys.argv) > 1 and sys.argv[1] in ("journal", "oplog"):
-        try:
-            import op_journal
-            sys.argv.pop(1)
-            return op_journal.main()
-        except Exception as e:
-            print(f"[ERROR] 调用操作日志模块失败: {e}")
-            sys.exit(1)
-
-    # 4.3 内部技能调用统计 (usage / skill-usage)
-    # 与 journal 的分工：journal 数「对外动作」，这里数「对内派发」。
-    if len(sys.argv) > 1 and sys.argv[1] in ("usage", "skill-usage"):
-        try:
-            import skill_usage
-            sys.argv.pop(1)
-            return skill_usage.main()
-        except Exception as e:
-            print(f"[ERROR] 调用技能调用统计失败: {e}")
-            sys.exit(1)
-
-    # 5. 检测是否为技能自安装/纳管子命令 (install-skill / onboard-skill)
-    if len(sys.argv) > 1 and sys.argv[1] in ("install-skill", "onboard-skill"):
-        try:
-            import tool_onboarder
-            sys.argv.pop(1)
-            return tool_onboarder.main()
-        except Exception as e:
-            print(f"[ERROR] 调用工具纳管模块失败: {e}")
-            sys.exit(1)
-
-    # 6. 检测是否为数据库管理与经验挖掘子命令 (db / experience)
-    if len(sys.argv) > 1 and sys.argv[1] in ("db", "database"):
-        try:
-            import db_sync
-            sys.argv.pop(1)
-            return db_sync.main()
-        except Exception as e:
-            print(f"[ERROR] 调用数据库模块失败: {e}")
-            sys.exit(1)
-
-    if len(sys.argv) > 1 and sys.argv[1] in ("experience", "exp"):
-        try:
-            import experience_mining
-            sys.argv.pop(1)
-            return experience_mining.main()
-        except Exception as e:
-            print(f"[ERROR] 调用经验挖掘模块失败: {e}")
-            sys.exit(1)
-
-    # 7. 显式记录一次工具链调用 (trace)
-    if len(sys.argv) > 1 and sys.argv[1] == "trace":
+    if command == "trace":
         return cmd_trace(sys.argv[2:])
 
-    # 7.5 AOCI-CODE 全局认知地图与规模探测子命令 (aoci / cognition)
-    if len(sys.argv) > 1 and sys.argv[1] in ("aoci", "cognition"):
-        try:
-            import aoci_cognition
-            sys.argv.pop(1)
-            return aoci_cognition.main(sys.argv[1:])
-        except Exception as e:
-            print(f"[ERROR] 调用 AOCI 认知模块失败: {e}")
-            sys.exit(1)
-
-    # 8. 显式路由子命令 (route)：剥离子命令名后再交给 build_smart_plan。
+    # 显式路由子命令 (route)：剥离子命令名后再交给 build_smart_plan。
     #
     # 不加这一段会有一个隐蔽的**档位误判**：`route` 会落进兜底的
     # `" ".join(args.query)`，于是 `auto_router.py route 更新 README 的安装说明`
@@ -2719,7 +2676,7 @@ def main():
     # 让原本 15 字（<=18 阈值，应走 FAST_PATH）的任务变成 21 字，落到
     # 「默认走向完整流程」规则，把省 Token 的极速模式误升成完整 SDLC。
     # 实测确认：函数直调判 FAST_PATH，CLI 判 FULL_SDLC。
-    if len(sys.argv) > 1 and sys.argv[1] == "route":
+    if command == "route":
         sys.argv.pop(1)
     else:
         # 选项写在前面时（`--mode fast route "…"`）route 不在 argv[1]，上面的精确判断
@@ -2760,8 +2717,8 @@ def main():
     try:
         import private_repo as _pr_notice
         _pr_notice.notice_if_unconfigured()
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_optional("私有库提醒", exc)
 
     plan = build_smart_plan(" ".join(args.query), mode=args.mode)
 
@@ -2772,16 +2729,16 @@ def main():
         import project_registry
         project_registry.hook_route(" ".join(args.query), plan,
                                     actor="auto_router/%s" % (args.mode or "auto"))
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_optional("项目登记", exc)
 
     # 每轮调用都上传私有库。必须排在 hook_route 之后：本轮的账本行与登记事件
     # 才会落在同一个提交里，一次调用只推一次。失败静默，绝不影响下面的 JSON 输出。
     try:
         import skill_usage
         skill_usage.maybe_auto_sync("auto_router")
-    except Exception:
-        pass
+    except Exception as exc:
+        _warn_optional("自动同步调度", exc)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
     sys.exit(0)

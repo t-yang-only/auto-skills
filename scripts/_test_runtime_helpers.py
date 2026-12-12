@@ -1,10 +1,13 @@
 """跨模块回归：仅在临时目录里验证配置和运行时契约。"""
 import io
+import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import config_manager as cm
 import runtime_io
@@ -71,6 +74,66 @@ class DisplayMasks(unittest.TestCase):
             self.assertEqual(mask("abcdefgh"), "***")
         self.assertEqual(mask_secret("abcdefghi"), "abcd...fghi")
         self.assertEqual(mask_token("abcdefghi"), "abc***ghi")
+
+
+class RouterCLI(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.enterContext(patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=tmp.name,
+                                     AUTO_SKILLS_DB_ISOLATE=str(Path(tmp.name) / "test.sqlite"),
+                                     AUTO_SKILLS_SYNC_DISABLE="1", AUTO_SKILLS_NOTICE_DISABLE="1"))
+        self.enterContext(patch.object(cm, "is_configured", return_value=True))
+        import auto_router
+        self.router = auto_router
+
+    def test_forwarding_and_exit_status(self):
+        for aliases, name in (
+            (("setup", "wizard"), "wizard_setup"),
+            (("sync-private", "private-sync", "pull-private", "private-pull"), "sync_evolution"),
+            (("journal", "oplog"), "op_journal"),
+            (("usage", "skill-usage"), "skill_usage"),
+            (("install-skill", "onboard-skill"), "tool_onboarder"),
+            (("db", "database"), "db_sync"),
+            (("experience", "exp"), "experience_mining"),
+            (("aoci", "cognition"), "aoci_cognition"),
+        ):
+            for alias in aliases:
+                target = Mock()
+                target.main.return_value = 3
+                argv = ["router", alias, "--help"]
+                with self.subTest(alias=alias), patch.dict(sys.modules, {name: target}), patch.object(sys, "argv", argv):
+                    self.assertEqual(self.router.main(), 3)
+                    expected = ["--pull", "--help"] if "pull" in alias else ["--help"]
+                    self.assertEqual(argv[1:], expected)
+                    if name == "aoci_cognition":
+                        target.main.assert_called_once_with(expected)
+                    else:
+                        target.main.assert_called_once_with()
+        target = Mock()
+        target.main.side_effect = SystemExit(4)
+        with patch.dict(sys.modules, {"skill_usage": target}), patch.object(sys, "argv", ["router", "usage"]):
+            with self.assertRaises(SystemExit) as raised:
+                self.router.main()
+            self.assertEqual(raised.exception.code, 4)
+
+    def test_optional_failures_keep_plan_json(self):
+        registry, usage, notice = Mock(), Mock(), Mock()
+        registry.hook_route.side_effect = OSError("sensitive detail")
+        usage.maybe_auto_sync.side_effect = RuntimeError("sensitive detail")
+        notice.notice_if_unconfigured.side_effect = ValueError("sensitive detail")
+        modules = {"project_registry": registry, "skill_usage": usage, "private_repo": notice}
+        plan = {"pipeline": [], "task_tier": "FAST_PATH"}
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(sys.modules, modules), patch.object(sys, "argv", ["router", "route", "query"]), \
+                patch.object(self.router, "build_smart_plan", return_value=plan), \
+                redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            self.router.main()
+        self.assertEqual(raised.exception.code, 0)
+        self.assertEqual(json.loads(out.getvalue()), plan)
+        for kind in ("OSError", "RuntimeError", "ValueError"):
+            self.assertIn(kind, err.getvalue())
+        self.assertNotIn("sensitive detail", err.getvalue())
 
 
 if __name__ == "__main__":
