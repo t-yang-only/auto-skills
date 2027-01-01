@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import sys
 
-VERSION = "3.0.0+20270101"
+VERSION = "3.0.1+20270101"
 if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
     print("auto-skills " + VERSION)
     raise SystemExit(0)

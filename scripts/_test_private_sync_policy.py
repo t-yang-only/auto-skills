@@ -1135,6 +1135,55 @@ class PrivateSyncTest(unittest.TestCase):
             for value in examples:
                 self.assertIsNone(policy.payload_reason(self.approved, json.dumps({"text": value}).encode()), value)
 
+    def test_personal_mapping_keys_and_handoff_text(self):
+        for rel in ("registry/projects/ab/ab12345678/events-test.jsonl", "stats/skill-usage-test.jsonl"):
+            for key, code in (("/home/sample_person/work", "local-path"),
+                              ("fixture@example.invalid", "personal-contact"),
+                              ("<assistant>sample</assistant>", "raw-prompt")):
+                with self.subTest(rel=rel, key=key):
+                    data = json.dumps({"groups": [{"names": {key: 1}}]}).encode()
+                    self.assertEqual(policy.payload_reason(rel, data), code)
+            self.assertIsNone(policy.payload_reason(rel, b'{"groups":{"query_len":10,"docs/guide.md":2}}'))
+        for value, code in (('{"speaker":"human","text":"fixture"}', "raw-prompt"),
+                            ("messages:\n  - role: user\n    content: sample", "raw-prompt"),
+                            ("//buildhost/team/demo.md", "local-path")):
+            with self.subTest(value=value):
+                self.assertEqual(policy.payload_reason("handoffs/next.md", value.encode()), code)
+        for text in ("//cdn.example.invalid/assets/file.js", "https://docs/api/users", "docs/guide.md"):
+            self.assertIsNone(policy.payload_reason("handoffs/next.md", text.encode()))
+
+    def test_private_history_checks_every_commit_message_before_push(self):
+        self.initialize()
+        base = self.git("rev-parse", "HEAD")
+        self.put("PROJECT.md", "version one\n")
+        self.manual("记录 //buildhost/share/notes.md")
+        self.put("PROJECT.md", "version two\n")
+        self.manual("已核对文档")
+        tip = self.git("rev-parse", "HEAD")
+        report = policy.history(self.root, self.scope, tip, base)
+        self.assertEqual(report["pending_commits"], 2)
+        self.assertTrue(report["history_blocked"])
+        self.assertEqual(report["history_reasons"], {"commit-message": 1})
+        self.assertEqual(self.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.remote), base)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_private_message_and_notification_share_the_full_input_check(self):
+        for value in (r"用 D:\checkout\notes\fixture 复核", '{"speaker":"human","text":"fixture"}',
+                      "联系 fixture@example.invalid", "开头" * 150 + " //buildhost/share/fixture"):
+            with self.subTest(value=value):
+                self.assertIsNotNone(policy.payload_reason("COMMIT_MESSAGE", value.encode()))
+                for ok in (True, False):
+                    title, body = sync.build_sync_notification(
+                        message=value, commit_sha="abc1234", remote_url=None, sync_ok=ok, push_err=value)
+                    self.assertNotIn("fixture", title + body)
+                    self.assertNotIn("开头", body)
+                    self.assertIn("隐去", body)
+        _, body = sync.build_sync_notification(message="更新文档与摘要", commit_sha="abc1234",
+                                               remote_url=None, sync_ok=True)
+        self.assertIn("更新文档与摘要", body)
+        self.assertIsNone(policy.payload_reason("COMMIT_MESSAGE", b"Update guide\n\nRefs: #42\n"))
+
     def test_personal_records_reject_local_details_and_conversation_exports(self):
         examples = {
             "personal-contact": ("联系人alice@example.invalid请核对。", "写信给 qa+daily@example.invalid"),

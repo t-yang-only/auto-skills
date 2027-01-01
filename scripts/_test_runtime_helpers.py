@@ -2568,7 +2568,7 @@ class RouterPreview(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr[-300:])
                     self.assertNotIn("首次调用向导", result.stderr)
                     if expected == "version":
-                        self.assertEqual(result.stdout.strip(), "auto-skills 3.0.0+20270101")
+                        self.assertEqual(result.stdout.strip(), "auto-skills 3.0.1+20270101")
                     elif expected == "help":
                         self.assertIn("usage:", result.stdout.lower())
                     elif expected == "list":

@@ -397,6 +397,20 @@ class TestEntries(unittest.TestCase):
                                                    dry_run=True)["action"], "would_stage")
         self.assertFalse(self.root.exists())
 
+    def test_windows_shared_folder_in_portable_form_stays_local(self):
+        from pathlib import PureWindowsPath
+
+        path = PureWindowsPath(r"\\buildhost\team\docs\notes.md")
+        for value in (str(path), path.as_posix(), "参考 " + path.as_posix()):
+            with self.subTest(value=value):
+                self.assertTrue(ke.requires_local_query(value))
+                with self.assertRaises(ke.KnowledgeError) as caught:
+                    self.store.propose(**dict(EXAMPLE, text=value))
+                self.assertEqual(caught.exception.code, "private_context")
+        self.assertFalse(self.root.exists())
+        for url in ("//cdn.example.invalid/docs/guide.md", "https://docs/team/file.md"):
+            self.assertFalse(ke.requires_local_query(url))
+
     def test_export_formats_and_inline_private_locations_stay_local(self):
         raw = ('{"prompt": "copy this whole exchange into the project"}',
                '{"speaker":"user","text":"a verbatim question"}',

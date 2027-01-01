@@ -32,6 +32,22 @@ python -B scripts/project_registry.py doctor
 
 `doctor` 默认只读。如果需要确认实际写入权限，显式运行 `python -B scripts/project_registry.py doctor --probe-write`，它会创建并清理独占的临时文件。
 
+### 对照当前分支和功能登记
+
+在技能源码目录中运行下列命令，将示例路径换成实际项目。第一条命令列出当前工作树和最近的登记记录。第二条只筛选任务 `EXP-7` 的历史，当前状态仍取自 `--project` 指向的目录。
+
+```sh
+python -B scripts/project_registry.py branch-status --project ../my-project
+python -B scripts/project_registry.py branch-status --project ../my-project --task-id EXP-7 --limit 10 --json
+```
+
+开启登记后，实际派发、认领、完成、释放或手动登记事件会记录当时的分支和短提交号。分支状态取自目标工作树，包含冲突、暂存、未暂存和未跟踪文件标志。新字段不保存文件名、差异正文或上游名称。普通编辑、切换分支和 `--dry-run` 不会自动生成事件。项目中未被 Git 忽略的台账文件也会计入改动。
+
+- `current` 显示查询时的状态。`history` 按时间返回最近 1 至 50 条匹配事件，默认 10 条。同一远端的其他工作树可能共享登记历史，任务认领未成功时 `claimed` 为 `false`。
+- `checkout` 区分普通分支、分离 HEAD、尚无提交、非 Git 目录和未知状态。旧记录没有工作区信息时显示未知。旧版把分支名重复写到提交号字段时，查询会省略不可靠的提交号，原记录保持不变。分支名或任务编号含有个人信息、疑似凭据或非常规字符时隐去名称。
+- `tracking=cached` 时，`ahead` 和 `behind` 仅相对本地上游引用计算。查询不联网，`remote_checked` 为 `false`。显示零差异不能确认最新远端状态，私有库同步回执也不能证明业务代码已推送或 PR 已合并。
+- 查询只读，不创建项目登记。历史损坏时命令保留当前工作树结果，返回非零退出码和 `history-unavailable`，应先核对登记文件再重试。
+
 读取摘要后，回到项目本身核对分支、文件和未完成任务。项目登记库用于找回背景，任务看板负责协调当前的修改范围。多人协作前看 [认领与续约](../tools/nm-skills/SKILL.md)。
 
 ```sh

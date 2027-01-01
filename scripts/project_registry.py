@@ -2812,7 +2812,8 @@ def _scrub_url(url: str) -> str:
     注意用 `[^/\\s]+@` 贪婪到 authority 里**最后一个** `@`：密码本身可能含 `@`
     （`https://u:p@ss@host/x`），只吃到首个 `@` 会把 `ss@host/x` 留成明文。
     """
-    s = str(url or "").strip()
+    # 查询参数和片段不属于项目身份，展示、事件和同步回执也无需携带。
+    s = str(url or "").strip().split("#", 1)[0].split("?", 1)[0]
     return re.sub(r"(?<=://)[^/\s]+@", "", s)
 
 
@@ -2896,63 +2897,130 @@ def normalize_remote(url: str) -> str:
     return ("%s/%s" % (host, path)).lower()
 
 
-def _git_probe(path: Path) -> Dict[str, str]:
-    """拿 toplevel / branch / head。**两次调用**，别合并。
+def _safe_ref_label(value: Any) -> str:
+    """仅展示常规分支名或任务编号，先核对完整文本，不截取敏感字段。"""
+    if (not isinstance(value, str) or not re.fullmatch(r"[\w][\w./+-]{0,159}", value)
+            or ".." in value or "//" in value or _policy._diagnostic(value, personal=True)
+            or _redact(value) != value):
+        return ""
+    return value
 
-    合并成一次 `rev-parse --show-toplevel --abbrev-ref HEAD --short HEAD` 有个隐蔽后果：
-    仓库已配 origin 但**还没有首个 commit** 时 `--short HEAD` 返回 128，整条命令失败，
-    于是连 `--show-toplevel` 也一起丢 —— 身份退化成绝对路径，同一仓库的两个克隆从此
-    分裂成两个项目。
-    """
-    out = {"top": "", "branch": "", "head": ""}
-    # 普通目录占项目登记的大多数。没有 Git 标记时，省掉两个必然失败的子进程。
-    # 工作树的 .git 可以是文件，裸库则直接含 HEAD 和 objects。
-    if path.is_absolute() and not (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
-        try:
-            if not any((p / ".git").exists() or
-                       ((p / "HEAD").is_file() and (p / "objects").is_dir())
-                       for p in (path, *path.parents)):
-                return out
-        except OSError:
-            pass  # 目录元数据不可见时，让 Git 自己判断。
+
+def _branch_snapshot(raw: dict) -> dict:
+    """事件写入、历史读取和终端展示共用白名单。旧事件没有工作区状态。"""
+    def choice(key, values):
+        value = raw.get(key)
+        return value if isinstance(value, str) and value in values else "unknown"
+
+    mode = choice("checkout", ("branch", "detached", "unborn", "not_git"))
+    branch = _safe_ref_label(raw.get("branch"))
+    if mode == "unknown" and branch:
+        mode = "detached" if branch == "HEAD" else "branch"
+    head = raw.get("head")
+    out = {"checkout": mode, "worktree": choice("worktree", ("clean", "dirty", "conflict")),
+           "tracking": choice("tracking", ("cached", "none"))}
+    if mode in ("branch", "unborn") and branch:
+        out["branch"] = branch
+    # 旧版 rev-parse 在两处都返回了分支名。即使分支名恰为十六进制，也不猜测提交。
+    duplicate = not raw.get("checkout") and head == raw.get("branch")
+    if (mode not in ("unborn", "not_git") and not duplicate and isinstance(head, str)
+            and re.fullmatch(r"[a-fA-F0-9]{4,64}", head)):
+        out["head"] = head
+    for key in ("staged", "unstaged", "untracked"):
+        if type(raw.get(key)) is bool:
+            out[key] = raw[key]
+    if out["tracking"] == "cached":
+        if all(type(raw.get(k)) is int and 0 <= raw[k] < 2**63 for k in ("ahead", "behind")):
+            out.update(ahead=raw["ahead"], behind=raw["behind"])
+        else:
+            out["tracking"] = "unknown"
+    return out
+
+
+def _parse_branch_status(data: bytes) -> dict:
+    """按 NUL 记录读 Git porcelain v2，不保留上游名称、文件名和内容。"""
+    fields = {}
+    staged = unstaged = untracked = conflicts = False
+    if not data.endswith(b"\0"):
+        raise ValueError("incomplete-status")
+    for line in data[:-1].split(b"\0"):
+        if line.startswith(b"# "):
+            key, _, value = line[2:].partition(b" ")
+            fields[key] = value
+        elif line.startswith(b"1 ") and len(line) >= 5:
+            staged |= line[2:3] != b"."
+            unstaged |= line[3:4] != b"."
+        elif line.startswith(b"u "):
+            conflicts = True
+        elif line.startswith(b"? "):
+            untracked = True
+        else:
+            # 已禁止重命名折叠。遇到意外格式不把半份清单报成干净。
+            raise ValueError("invalid-status")
+    oid = fields.get(b"branch.oid", b"")
+    name = fields.get(b"branch.head", b"")
+    if not name or (oid != b"(initial)" and not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})", oid)):
+        raise ValueError("missing-head")
+    result = {"staged": staged, "unstaged": unstaged, "untracked": untracked,
+              "worktree": "conflict" if conflicts else "dirty" if staged or unstaged or untracked else "clean",
+              "checkout": "unborn" if oid == b"(initial)" else "detached" if name == b"(detached)" else "branch",
+              "branch": name.decode("utf-8", "replace"), "head": oid[:12].decode("ascii"),
+              "tracking": "none"}
+    if b"branch.upstream" in fields:
+        counts = re.fullmatch(rb"\+(\d{1,18}) -(\d{1,18})", fields.get(b"branch.ab", b""))
+        if counts:
+            result.update(tracking="cached", ahead=int(counts[1]), behind=int(counts[2]))
+        else:
+            result["tracking"] = "unknown"
+    return _branch_snapshot(result)
+
+
+def _project_git(path: Path, *args: str) -> bytes:
+    # 只读目标工作树，不刷新索引，不继承调用方的仓库、暂存区或远端设置。
+    env = _policy.git_environment()
+    env.update(GIT_ALLOW_PROTOCOL="", GIT_CONFIG_COUNT="0")
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    return subprocess.run(
+        ["git", "-C", str(path), "-c", "core.fsmonitor=false", "-c", "maintenance.auto=false", *args],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        check=True, timeout=2.5, env=env,
+    ).stdout
+
+
+def _git_probe(path: Path) -> Dict[str, Any]:
+    """身份与状态分别探测。未提交首版、未配置上游或超时均不会阻断项目登记。"""
+    out = {"top": "", "branch": "", "head": "", "checkout": "unknown"}
     try:
-        p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
-        if p.returncode == 0:
-            lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
-            if lines:
-                out["top"] = lines[0]
-    except Exception:
-        pass
-    try:
-        p = subprocess.run(["git", "-C", str(path), "rev-parse",
-                            "--abbrev-ref", "HEAD", "--short", "HEAD"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
-        if p.returncode == 0:
-            lines = [ln.strip() for ln in (p.stdout or "").splitlines() if ln.strip()]
-            if len(lines) > 0:
-                out["branch"] = lines[0]
-            if len(lines) > 1:
-                out["head"] = lines[1]
-    except Exception:
-        pass
+        if path.is_absolute() and not any((p / ".git").exists() or
+                                          ((p / "HEAD").is_file() and (p / "objects").is_dir())
+                                          for p in (path, *path.parents)):
+            out["checkout"] = "not_git"
+            return out
+        out["top"] = _project_git(path, "rev-parse", "--show-toplevel").decode("utf-8").rstrip("\r\n")
+        data = _project_git(path, "status", "--porcelain=v2", "-z", "--branch", "--ahead-behind",
+                            "--no-renames", "--untracked-files=normal", "--ignore-submodules=none")
+        out.update(_parse_branch_status(data))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # 大仓库的工作区扫描可能超时。保留能独立核实的分支和提交，不猜测干净或已推送。
+        if out["top"]:
+            try:
+                # --abbrev-ref 对其后的全部参数生效，先取完整对象 ID 再取名称。
+                raw = _project_git(path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")
+                head, branch = raw.decode("utf-8").splitlines()
+                if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", head):
+                    out.update(_branch_snapshot({"branch": branch, "head": head[:12],
+                                                 "checkout": "detached" if branch == "HEAD" else "branch"}))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
     return out
 
 
 def _git_remote_via_cli(path: Path) -> str:
-    """`_read_git_url` 读不到时再问 git（worktree / 特殊配置）。只有这条兜底路径
-    才多起一个子进程——热路径上它几乎不会走到。"""
+    """仅在特殊配置或工作树的本机配置解析失败时询问 Git。"""
     try:
-        p = subprocess.run(["git", "-C", str(path), "config", "--get", "remote.origin.url"],
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           text=True, encoding="utf-8", errors="replace", timeout=2.5)
-        if p.returncode == 0:
-            return _scrub_url((p.stdout or "").strip())
-    except Exception:
-        pass
-    return ""
+        return _scrub_url(_project_git(path, "config", "--get", "remote.origin.url").decode("utf-8").strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
 
 
 def _read_text_head(path: Path, limit: int = 8192) -> str:
@@ -3040,8 +3108,7 @@ def detect_project(project_dir: Optional[str] = None) -> Dict[str, Any]:
     g = _git_probe(p)
     top = Path(g["top"]) if g.get("top") else p
     info["top"] = str(top)
-    info["branch"] = g.get("branch", "")
-    info["head"] = g.get("head", "")
+    info.update(_branch_snapshot(g))
 
     gd = _git_dir_of(top)
     if gd is not None:
@@ -3111,7 +3178,7 @@ def _portable_origin(info: Dict[str, Any]) -> Dict[str, str]:
     norm = str(info.get("remote_normalized") or info.get("normalized") or "")
     if _policy.local_locator(raw) or _policy.local_locator(norm):
         raw = norm = ""
-    return {"remote": _redact(_scrub_url(raw), 400), "normalized": _redact(norm, 400)}
+    return {"remote": _redact(_scrub_url(raw), 400), "normalized": _redact(_scrub_url(norm), 400)}
 
 
 def _portable_name(value: Any) -> str:
@@ -3394,7 +3461,7 @@ def register_event(
     project: Optional[Dict[str, Any]] = None,
     force_pid: Optional[Tuple[str, str]] = None,
 ) -> bool:
-    """登记一条事件。hot path 只做：解析项目（可能 1 次 git 子进程）+ 追加 1 行 + 两个小文件。"""
+    """登记一条事件。先核实项目身份和本地分支状态，再追加事件与维护派生视图。"""
     if stage not in STAGES:
         stage = "note"
     if not is_enabled():
@@ -3525,13 +3592,9 @@ def register_event(
                 event["key_points"] = pts
             if als:
                 event["aliases"] = als
-            if info.get("remote") or info.get("head"):
-                event["repo"] = {
-                    **_portable_origin(info),
-                    "branch": info.get("branch", ""),
-                    "head": info.get("head", ""),
-                }
-                event["repo"] = {k: v for k, v in event["repo"].items() if v}
+            if info.get("remote") or info.get("head") or info.get("checkout") in ("branch", "unborn", "detached"):
+                event["repo"] = {k: v for k, v in _portable_origin(info).items() if v}
+                event["repo"].update(_branch_snapshot(info))
             if nm:
                 event["nm"] = {k: _portable_files(v, _top) if k == "files" else v
                                for k, v in nm.items() if v not in (None, "", [], {})}
@@ -4055,6 +4118,89 @@ class _SharedProfiles:
         return {"name": (facts["names"] or [pdir.name])[0], "last_at": facts["last_at"]}
 
 
+def _branch_text(row: dict) -> str:
+    mode = row["checkout"]
+    if mode == "not_git":
+        return "非 Git 工作树"
+    ref = {"unborn": "尚无提交", "detached": "分离 HEAD", "unknown": "分支未知"}.get(mode, "")
+    label = row.get("branch") or ("分支名已隐去" if mode in ("branch", "unborn") else "")
+    fields = [label, ref, row.get("head", "")]
+    fields.append({"clean": "工作区干净", "dirty": "有未提交改动",
+                   "conflict": "存在冲突"}.get(row["worktree"], "工作区状态未知"))
+    fields.extend(text for key, text in (("staged", "已暂存"), ("unstaged", "未暂存"),
+                                         ("untracked", "有未跟踪文件")) if row.get(key))
+    if row.get("tracking") == "cached":
+        fields.append("相对本地上游引用领先 %d、落后 %d" % (row["ahead"], row["behind"]))
+    elif mode != "detached":
+        fields.append("无可用上游引用" if row.get("tracking") == "none" else "上游状态未知")
+    return " · ".join(s for s in fields if s)
+
+
+def _branch_history(pdir: Path, task_id: str, limit: int) -> List[dict]:
+    """逐行筛选所有轮转流，只保留最近的 limit 条。对同秒事件保持原追加顺序。"""
+    import heapq
+
+    decode = StrictJSONDecoder().decode
+
+    def records():
+        for path in _event_files(pdir, strict=True):
+            with open(path, "rb", opener=checked_jsonl_opener) as stream:
+                for line in iter(lambda: stream.readline(_policy.MAX_BYTES + 1), b""):
+                    if len(line) > _policy.MAX_BYTES:
+                        raise ValueError("oversized-event")
+                    if not line.strip():
+                        continue
+                    event = decode(line.decode("utf-8-sig"))
+                    if not isinstance(event, dict):
+                        raise ValueError("invalid-event")
+                    repo, stage = event.get("repo"), event.get("stage")
+                    if (not isinstance(repo, dict) or event.get("pid") != pdir.name
+                            or not isinstance(stage, str) or stage not in STAGES or stage == "push"):
+                        continue
+                    nm = event.get("nm")
+                    tid = nm.get("task_id") if isinstance(nm, dict) else ""
+                    if task_id and tid != task_id:
+                        continue
+                    stamp = event.get("at")
+                    stamp = stamp if isinstance(stamp, str) and _standard_event_time(stamp) else ""
+                    # 只缓存白名单内的候选字段，输出前仍需校验类型、形状与隐私。
+                    keys = ("checkout", "branch", "head", "worktree", "tracking",
+                            "ahead", "behind", "staged", "unstaged", "untracked")
+                    fields = {k: repo[k] for k in keys if k in repo and type(repo[k]) in (str, int, bool)
+                              and len(str(repo[k])) <= 160}
+                    tid = tid if isinstance(tid, str) and len(tid) <= 160 else ""
+                    yield stamp, stage, tid, fields, event.get("result") == "success"
+
+    recent = heapq.nlargest(limit, enumerate(records()), key=lambda pair: (_ts_key(pair[1][0]), pair[0]))
+    history = []
+    for _, (stamp, stage, tid, fields, claimed) in reversed(recent):
+        entry = _branch_snapshot(fields)
+        entry.update(stage=stage, task_id=_safe_ref_label(tid), at=stamp)
+        if stage == "claim":
+            entry["claimed"] = claimed
+        history.append(entry)
+    return history
+
+
+def branch_status(project: Optional[str] = None, *, task_id: str = "", limit: int = 10) -> dict:
+    """对照当前工作树与登记时的分支。只查本机。同一仓库的不同克隆可能共享登记记录。"""
+    if not 1 <= limit <= 50:
+        raise ValueError("invalid-limit")
+    path = Path(project or os.getcwd()).expanduser().resolve(strict=True)
+    if not path.is_dir():
+        raise ValueError("invalid-project")
+    info = detect_project(str(path))
+    pid, _ = pid_of(identity_of(info))
+    report = {"pid": pid, "current": _branch_snapshot(info), "history": [], "remote_checked": False}
+    try:
+        pdir = _find_pdir(pid)
+        if pdir:
+            report["history"] = _branch_history(pdir, task_id, limit)
+    except (OSError, ValueError, RecursionError):
+        report["error"] = "history-unavailable"
+    return report
+
+
 def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> str:
     def field(value):
         return _view_text(value, local=local)
@@ -4091,13 +4237,13 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
     lines.append("| 阶段计数 | %s |" % (", ".join("%s×%d" % (k, v)
                                                   for k, v in sorted(f["stages"].items())) or "-"))
     if f["last_push"]:
-        lines.append("| 已推送 | `%s` @ `%s`（%s） |" % (
+        lines.append("| 私有库同步回执 | `%s` @ `%s`（%s） |" % (
             "本机远端" if _policy.local_locator(f["last_push"].get("repo"))
             else f["last_push"].get("repo", "?"),
             (f["last_push"].get("commit") or "?")[:12],
             f["last_push"].get("at", "?")))
     else:
-        lines.append("| 已推送 | 尚未推送（仅在本地私有库） |")
+        lines.append("| 私有库同步回执 | 暂无回执（业务仓库状态请单独核对） |")
     if f["last_nm"]:
         lines.append("| 最近认领 | `%s`（%s） |" % (
             field(f["last_nm"].get("task_id", "?")), f["last_nm"].get("at", "?")))
@@ -4124,6 +4270,9 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
             if e.get("nm"):
                 desc = ("%s %s" % (desc, field(e["nm"].get("task_id", "")))).strip()
             desc = desc.replace("|", "\\|")[:120]
+            # 仅本机查询追加分支快照；私库同步回执不代表当前项目代码已推送。
+            if local and e.get("stage") != "push" and isinstance(e.get("repo"), dict):
+                desc += " · " + _branch_text(_branch_snapshot(e["repo"]))
             lines.append("| %s | `%s` | %s | %s |" % (
                 e.get("at", ""), e.get("stage", ""), who, desc))
     else:
@@ -4827,6 +4976,7 @@ def flush_push(repo: str = "", branch: str = "", commit: str = "",
                protected=()) -> Dict[str, Any]:
     """只给本次已提交的项目追加回执。人工回填按本机时间水位和追加顺序去重。"""
     repo = "本机远端" if _policy.local_locator(repo) else _redact(_scrub_url(repo), 400)
+    branch = _safe_ref_label(branch)
     commit = _safe_commit_id(commit)
     report = {"pushed_projects": 0, "pids": [], "repo": repo, "commit": commit, "incomplete": False}
     if submitted_events is not None:
@@ -5480,6 +5630,12 @@ def _main(argv: Optional[List[str]] = None) -> int:
     p_ev.add_argument("--alias", action="append", default=[], help="别名，可重复")
     p_ev.add_argument("--result", default="")
 
+    p_branch = sub.add_parser("branch-status", help="只读对照当前分支和任务登记时的 Git 状态，不查询远端")
+    p_branch.add_argument("--project", help="目标项目目录，默认当前目录")
+    p_branch.add_argument("--task-id", default="", help="只筛选该任务的登记记录，当前状态仍取自目标目录")
+    p_branch.add_argument("--limit", type=int, default=10, help="最近 1 至 50 条记录")
+    p_branch.add_argument("--json", action="store_true")
+
     p_find = sub.add_parser("find", help="模糊检索项目")
     p_find.add_argument("query")
     p_find.add_argument("--limit", type=int, default=10)
@@ -5521,6 +5677,34 @@ def _main(argv: Optional[List[str]] = None) -> int:
                             aliases=args.alias, result=args.result)
         print("OK" if ok else "SKIP/FAILED（登记库已停用或写入失败，见 --doctor）")
         return 0 if ok else 1
+
+    if args.cmd == "branch-status":
+        if not 1 <= args.limit <= 50:
+            ap.error("--limit 必须在 1 至 50 之间")
+        try:
+            report = branch_status(args.project, task_id=args.task_id, limit=args.limit)
+        except (OSError, ValueError, RuntimeError):
+            if args.json:
+                print(json.dumps({"error": "project-unavailable", "remote_checked": False}))
+            else:
+                print("无法读取目标项目目录，请核对 --project。", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print("当前工作树  " + _branch_text(report["current"]))
+            print("登记历史（按时间，可能包含同一项目的其他工作树）")
+            if report.get("error"):
+                print("历史记录读取失败，未展示不完整的任务记录。")
+            elif not report["history"]:
+                print("没有匹配的分支记录。")
+            for event in report["history"]:
+                stage = event["stage"]
+                if stage == "claim" and not event["claimed"]:
+                    stage += "（未确认成功）"
+                print("  %s  %s  %s  %s" % (event["at"], stage, event["task_id"], _branch_text(event)))
+            print("未联网。领先与落后以本地引用为准，不能据此确认远端推送或 PR 合并状态。")
+        return 1 if report.get("error") else 0
 
     if args.cmd == "find":
         rows = find_projects(args.query, limit=args.limit)
