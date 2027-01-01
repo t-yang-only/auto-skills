@@ -118,7 +118,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 
 | 字段 | 如何判断 |
 | --- | --- |
-| `selected`、`deletions` | 当前符合提交规则的文件数及其中的删除数 |
+| `selected`、`categories`、`deletions` | 当前符合提交规则的改动总数、分类计数及其中的删除数 |
+| `tracked_in_scope`、`tracked_categories` | 按当前路径、文件类型和撤回标记统计的已跟踪范围及分类，包含用户已暂存删除的原路径。此项不代表内容已核准 |
 | `excluded`、`reasons` | 本轮留在本机的改动与分类原因 |
 | `prestaged`、`conflicts` | 已经由用户暂存的项目、尚未解决的冲突 |
 | `tracked_excluded`、`tracked_reasons` | 已跟踪且路径、文件类型或撤回标记不符合当前规则的条目。工作区干净时也可能大于零 |
@@ -129,6 +130,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 | `auto_ready` | 本机配置、分支和历史是否满足自动同步前提。禁用环境变量会使其为假 |
 | `auto_lock_present` | 本机是否已有自动同步锁。锁文件存在时，先核对占用它的进程 |
 | `remote_checked` | 预览不联网，值为 `false`。本地引用可能落后远端 |
+
+例如，`tracked_categories.memory` 为 10 而 `categories` 为空，说明当前有 10 个已跟踪的记忆路径符合范围，本轮没有选中任何改动。`docs` 表示允许的根目录文档和忽略规则。预览只显示固定分类和计数，未识别的目录名不进入分类。冲突文件只计入 `conflicts`，不会因同一路径有多个索引版本而重复统计。
 
 `tracked_excluded` 不统计历史中所有不合规的正文。预览会检查本轮需要审核的改动，不会逐一读取所有未变化的已跟踪文件。对于具体路径，用 `--explain` 核对当前准入情况。永久排除的文件只查元数据，正文不会出现在结果中。对已暂存删除的排除项，`--explain` 会保留原排除原因并显示 `tracked: true` 和 `staged: true`。其他排除项如显示 `staged: null`，表示未进一步核对工作区状态。
 

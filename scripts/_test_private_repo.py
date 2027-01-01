@@ -69,7 +69,7 @@ os.environ["AUTO_SKILLS_STATS_DIR"] = str(TMP / "stats_iso")
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
-from _test_isolation import make_directory_link, remove_directory_link
+from _test_isolation import git_fixture_diagnostic, make_directory_link, remove_directory_link
 
 RESULTS = []
 SKIPS = []
@@ -227,6 +227,8 @@ _bare = TMP / "bare.git"
 _bare.mkdir()
 _git(_bare, "init", "--bare")
 _git(_work, "remote", "add", "origin", str(_bare))
+_local_check = _git(_work, "ls-remote", "--heads", "--", str(_bare))
+check("本地裸库可查询引用", _local_check.returncode == 0, git_fixture_diagnostic(_local_check))
 _check_ok = pr._push_and_report(_work)
 check("推送回报：有本地远端时 pushed=True 且无错误",
       _check_ok.get("pushed") is True and _check_ok.get("error") is None, _check_ok)

@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import run_checks as checks
-from _test_isolation import make_directory_link, remove_directory_link
+from _test_isolation import git_fixture_diagnostic, make_directory_link, remove_directory_link
 
 
 class OfflineChecks(unittest.TestCase):
@@ -289,6 +289,23 @@ print('private-value')
         self.assertEqual(proc.stdout.count("[git_runtime_denied]"), 1)
         self.assertEqual(proc.stdout.count("[symlink_unavailable]"), 1)
 
+    def test_fixture_and_unittest_diagnostics_keep_private_paths_out(self):
+        denied = "sh.exe NtCreateDirectoryObject(never-echo) failed with 0xC0000022"
+        result = subprocess.CompletedProcess([], 128, stderr=denied)
+        marker = git_fixture_diagnostic(result)
+        self.assertNotIn("never-echo", marker)
+        self.assertEqual(checks._hints(marker.encode()), ["git_runtime_denied"])
+        result.stderr = "never-echo"
+        self.assertEqual(git_fixture_diagnostic(result), "Git fixture exit=128")
+        result.returncode = 0
+        self.assertEqual(git_fixture_diagnostic(result), "")
+        for phrase in ("当前文件系统不支持文件符号链接", "当前环境不允许创建符号链接"):
+            line = "test_abc (Fixture) ... skipped '" + phrase + "'"
+            self.assertEqual(checks._hints(line.encode()), ["symlink_unavailable"])
+            self.assertFalse(checks._hints(("test_abc (Fixture) ... ok " + phrase).encode()))
+        self.assertFalse(checks._hints("test_symlink (Fixture) ... skipped 'unrelated'".encode()))
+        self.assertFalse(checks._hints("test_abc (Fixture) ... skipped '不支持硬链接'".encode()))
+
     def test_snapshot_guidance_requires_the_matching_diagnostic(self):
         self.assertEqual(checks._hints("PermissionError  切回源码目录".encode()), ["snapshot_busy"])
         for line in ("PermissionError", "切回源码目录", "[OK] PermissionError 切回源码目录",
@@ -457,4 +474,4 @@ else:
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)

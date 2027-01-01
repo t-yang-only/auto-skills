@@ -327,6 +327,63 @@ class PrivateSyncTest(unittest.TestCase):
             report = policy.preview(self.root, self.scope)
         self.assertEqual(report["selected"], 0)
         self.assertEqual(report["tracked_reasons"], {"local-private": 1, "local-config": 1})
+        self.assertEqual(report["tracked_categories"], {"custom_skills": 100})
+        self.assertEqual(report["tracked_in_scope"], 100)
+
+    def test_tracked_groups_distinguish_existing_paths_from_new_candidates(self):
+        self.git("init", "-b", "main")
+        for rel in ("README.md", "PROJECT.md", "memory/USER.md", "memory/projects/example/KEY.md",
+                    "custom_skills/fixture/SKILL.md", "handoffs/sample.md", "secrets/private-only.txt",
+                    "registry/index/summary.md", "unlisted-private/private-name.md"):
+            self.put(rel, "private-fixture-never-echoed\n")
+        self.manual("existing files")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("rm", "--cached", "--", "PROJECT.md", "secrets/private-only.txt")
+        self.put("TIMELINE.md", "reviewed example\n")
+        self.put("memory/USER.md", "USER: a private question\nASSISTANT: its answer\n")
+        index = self.root / ".git/index"
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        expected = {"docs": 2, "registry": 1, "custom_skills": 1}
+        for enabled in (True, False):
+            scope = policy.Scope(memory=enabled, sync_handoffs=enabled)
+            with self.subTest(enabled=enabled):
+                report = policy.preview(self.root, scope)
+                groups = dict(expected, memory=2, handoffs=1) if enabled else expected
+                self.assertEqual(report["tracked_categories"], groups)
+                self.assertEqual(report["tracked_in_scope"], sum(groups.values()))
+                self.assertEqual(report["tracked_excluded"] + report["tracked_in_scope"], 9)
+                self.assertEqual(report["tracked_reasons"]["local-private"], 1)
+                self.assertEqual(report["categories"], {"docs": 1})
+                self.assertEqual(report["selected"], 1)
+                self.assertEqual(report["reasons"]["raw-prompt" if enabled else "memory-off"], 1)
+                for name in ("private-only", "private-name", "unlisted-private", "private-fixture", "example"):
+                    self.assertNotIn(name, json.dumps(report))
+        with mock.patch.object(sync, "_memory_sync_status", return_value=(False, "")):
+            rc, preview = self.preview("--plan")
+            self.assertEqual((rc, preview["tracked_categories"]), (0, expected))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(sync.print_status(), 0)
+            self.assertIn("符合范围的已跟踪路径 4 项", out.getvalue())
+            self.assertIn("本轮选中分组", out.getvalue())
+            self.assertNotIn("private-fixture", out.getvalue())
+            self.assertNotIn("unlisted-private", out.getvalue())
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+
+    def test_staged_withdrawal_keeps_the_marker_and_its_original_path_in_scope_report(self):
+        self.git("init", "-b", "main")
+        self.put(self.approved, "old fixture body not needed for metadata\n")
+        self.manual("existing entry")
+        self.git("rm", "--cached", "--", self.approved)
+        self.put("knowledge/decisions/" + self.id + ".json", "do not read\n")
+        before = (self.root / ".git/index").read_bytes()
+        with mock.patch.object(policy, "_disk_bytes", side_effect=AssertionError("staged body")):
+            report = policy.inspect(self.root, policy.Scope(sync_approved=True)).report()
+        self.assertEqual(report["tracked_reasons"], {"withdrawn": 1})
+        self.assertEqual(report["tracked_categories"], {})
+        self.assertEqual((report["selected"], report["prestaged"]), (0, 1))
+        self.assertNotIn(self.id, json.dumps(report))
+        self.assertEqual((self.root / ".git/index").read_bytes(), before)
 
     def legacy_project(self):
         """合成一份含两台机器定位的旧快照、索引和本机事件。"""
@@ -433,6 +490,11 @@ class PrivateSyncTest(unittest.TestCase):
         self.assertEqual(code, 1)
         conflicts = self.git("ls-files", "-u")
         self.assertTrue(conflicts)
+        grouped = policy.inspect(self.root, self.scope).report()
+        self.assertEqual(grouped["conflicts"], 1)
+        self.assertEqual(grouped["tracked_in_scope"], 0)
+        self.assertEqual(grouped["tracked_categories"], {})
+        self.assertEqual(grouped["tracked_excluded"], 0)
         edited = source.read_bytes()
         self.assertFalse(registry.migrate_paths(self.pid, apply=True)["ok"])
         self.assertEqual(conflicts, self.git("ls-files", "-u"))

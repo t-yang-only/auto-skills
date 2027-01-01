@@ -42,6 +42,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import sync_evolution as se  # noqa: E402
+from _test_isolation import git_fixture_diagnostic  # noqa: E402
 
 FAILS = []
 CHECKS = 0
@@ -441,7 +442,8 @@ def main():
             (evo / "stats" / "skill-usage-test.jsonl").write_text(seed_usage, encoding="utf-8")
             _git(["add", "-A"], evo)
             _git(["commit", "-m", "seed"], evo)
-            _git(["push", "-u", "origin", "main"], evo)
+            setup_push = _git(["push", "-u", "origin", "main"], evo)
+            ck("本地测试远端接收首个提交", setup_push.returncode == 0, git_fixture_diagnostic(setup_push))
             se.EVOLUTION_DIR = evo
 
             before = current_head()

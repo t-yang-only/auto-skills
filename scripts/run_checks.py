@@ -286,10 +286,12 @@ _HINTS = {
 def _hints(data: bytes) -> list[str]:
     """Only report observed conditions. Never copy fixture paths or arbitrary output into summaries."""
     found = []
-    if b"NtCreateDirectoryObject(" in data and b"0xc0000022" in data.lower():
+    if (b"[git_runtime_denied]" in data
+            or (b"NtCreateDirectoryObject(" in data and b"0xc0000022" in data.lower())):
         found.append("git_runtime_denied")
     if b"WinError 1314" in data or any(
-        b"[SKIP]" in line and (b"symlink" in line.lower() or "符号链接".encode() in line)
+        (b"[SKIP]" in line and (b"symlink" in line.lower() or "符号链接".encode() in line))
+        or "符号链接".encode() in line.partition(b"... skipped ")[2]
         for line in data.splitlines()
     ):
         found.append("symlink_unavailable")

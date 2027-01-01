@@ -1777,6 +1777,11 @@ def print_status(json_output=False) -> int:
           "已配置" if status["remote_configured"] else "未配置"))
     print("  待提交 %(selected)d 项，含删除 %(deletions)d 项。留在本机 %(excluded)d 项，"
           "其中已暂存 %(prestaged)d 项。" % status)
+    if status["categories"]:
+        print("  本轮选中分组  " + "、".join("%s %d" % x for x in sorted(status["categories"].items())))
+    groups = "、".join("%s %d" % x for x in sorted(status["tracked_categories"].items()))
+    print("  符合范围的已跟踪路径 %d 项%s。此处按路径、类型和撤回标记统计，未逐项审核正文。"
+          % (status["tracked_in_scope"], "（" + groups + "）" if groups else ""))
     print("  已跟踪且受排除规则保护 %(tracked_excluded)d 项，未撤销跟踪，未清理历史。" % status)
     print("  本机跟踪记录显示待推 %(pending_commits)d 个提交，待收 %(incoming_commits)d 个提交。"
           "本次未访问远端。" % status)

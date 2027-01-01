@@ -819,6 +819,12 @@ def _disk_bytes(root, rel):
         return "unreadable", None
 
 
+def _category(rel):
+    # Only call after path_reason has accepted the name. Never expose unknown
+    # directories (which can themselves contain personal information).
+    return rel.split("/", 1)[0] if "/" in rel else "docs"
+
+
 @dataclass
 class Plan:
     scope: Scope
@@ -828,6 +834,7 @@ class Plan:
     selected: Dict[str, Optional[str]] = field(default_factory=dict)
     excluded: Counter = field(default_factory=Counter)
     tracked_excluded: Counter = field(default_factory=Counter)
+    tracked_categories: Counter = field(default_factory=Counter)
     protected: set = field(default_factory=set, repr=False)
     prestaged: int = 0
     conflicts: int = 0
@@ -835,8 +842,9 @@ class Plan:
     def report(self):
         return {"repository": self.repository, "branch_main": self.branch == "main",
                 "selected": len(self.selected),
-                "categories": dict(Counter(k.split("/", 1)[0] if "/" in k else "docs"
-                                           for k in self.selected)),
+                "categories": dict(Counter(map(_category, self.selected))),
+                "tracked_in_scope": sum(self.tracked_categories.values()),
+                "tracked_categories": dict(self.tracked_categories),
                 "deletions": sum(v is None for v in self.selected.values()),
                 "excluded": sum(self.excluded.values()), "reasons": dict(self.excluded),
                 "tracked_excluded": sum(self.tracked_excluded.values()),
@@ -913,6 +921,19 @@ def _selection(root, scope, rel, flags, old_mode):
     return reason, None if reason else _fingerprint(data), True
 
 
+def _tracked_paths(root, pending):
+    """Yield one mode per tracked path, with conflicts counted separately by status."""
+    for rel, (flags, old_mode) in pending.items():
+        if flags[0] == "D":
+            # The index no longer lists a staged deletion. Include its original
+            # path and mode from HEAD even when a new file has the same name.
+            yield rel, old_mode
+    for record in _records(_git(root, "ls-files", "--stage", "-z")[1]):
+        info, _, rel = record.partition("\t")
+        if info.endswith(" 0"):
+            yield rel, info.partition(" ")[0]
+
+
 def inspect(root: Path, scope: Scope, *, tracked=True) -> Plan:
     """只读计划。保留预暂存项，区分已跟踪排除项与本轮实际排除项。"""
     plan = Plan(scope, repository=_check_root(root))
@@ -923,8 +944,6 @@ def inspect(root: Path, scope: Scope, *, tracked=True) -> Plan:
         reason, fingerprint, _ = _selection(root, scope, rel, flags, old_mode)
         if _staged(flags):
             plan.prestaged += 1
-            if tracked and flags[0] == "D" and reason != "user-staged":
-                plan.tracked_excluded[reason] += 1
         if not reason:
             plan.selected[rel] = fingerprint
             continue
@@ -932,10 +951,9 @@ def inspect(root: Path, scope: Scope, *, tracked=True) -> Plan:
         plan.protected.add(rel)
     if tracked:
         decisions = None
-        for record in _records(_git(root, "ls-files", "--stage", "-z")[1]):
-            mode, _, rel = record.partition("\t")
+        for rel, mode in _tracked_paths(root, pending):
             reason = path_reason(rel, scope)
-            if not mode.startswith(("100644 ", "100755 ")):
+            if mode not in ("100644", "100755"):
                 reason = reason or "link"
             # 撤回中断时，原批准稿可能仍与 HEAD 一致。只看决定文件是否存在，
             # 不读已提交稿或决定正文。正常撤回已选中的删除不算受阻。
@@ -945,6 +963,8 @@ def inspect(root: Path, scope: Scope, *, tracked=True) -> Plan:
                 reason = _decision_reason(root, rel, decisions=decisions)
             if reason:
                 plan.tracked_excluded[reason] += 1
+            else:
+                plan.tracked_categories[_category(rel)] += 1
     return plan
 
 

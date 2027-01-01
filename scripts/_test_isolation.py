@@ -41,6 +41,16 @@ _rstate = {"dir": None}
 _coord_env = {}
 
 
+def git_fixture_diagnostic(result) -> str:
+    """Report a local Git setup error without copying paths or arbitrary stderr."""
+    text = result.stderr or ""
+    if not result.returncode:
+        return ""
+    if "NtCreateDirectoryObject(" in text and "0xc0000022" in text.lower():
+        return "[git_runtime_denied]"
+    return f"Git fixture exit={result.returncode}"
+
+
 def isolate_database(tag: str = "test") -> Path:
     """把落库指向临时 SQLite 并返回该文件路径。重复调用幂等。"""
     if _state["path"] is not None:
