@@ -1034,6 +1034,48 @@ for i in range(96):
                              {(w, i) for w in range(3) for i in range(96)})
             self.assertTrue(all(r["text"] == ("短行" if r["i"] % 2 else "测试" * 1500) for r in rows))
 
+    def test_first_writer_reentry_after_parent_appears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "新目录" / "state" / "db_health.json"
+            resolve = os.path.realpath
+
+            def racing_parent(name, *args, **kwargs):
+                # Windows may retain an extended prefix while another client
+                # is creating the last path components.
+                if Path(name) == path.parent and not path.parent.exists():
+                    path.parent.mkdir(parents=True)
+                    return str(path.parent) + ".unresolved"
+                return resolve(name, *args, **kwargs)
+
+            with patch.object(os.path, "realpath", side_effect=racing_parent), \
+                    patch.object(runtime_io, "_open_guard", wraps=runtime_io._open_guard) as opened:
+                with runtime_io.file_lock(path, timeout=0):
+                    with runtime_io.file_lock(path, timeout=0):
+                        with runtime_io.file_lock(path, timeout=0, existing_only=True) as held:
+                            self.assertTrue(held)
+                opened.assert_called_once()
+
+    def test_same_guard_under_two_path_spellings_keeps_its_access_mode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "db_health.json"
+            second = Path(tmp) / "another" / path.name
+            with runtime_io.file_lock(path, timeout=0):
+                with runtime_io.file_lock(second, timeout=0):
+                    self.assertTrue((second.parent / ".db_health.json.autoskills.guard").exists())
+                with patch.object(os.path, "realpath", return_value=str(path.parent) + ".alias"):
+                    with runtime_io.file_lock(path, timeout=0):
+                        pass
+            with runtime_io.file_lock(path, existing_only=True, timeout=0):
+                with patch.object(os.path, "realpath", return_value=str(path.parent) + ".alias"):
+                    with self.assertRaisesRegex(OSError, "升级"):
+                        with runtime_io.file_lock(path, timeout=0):
+                            self.fail("alias cannot upgrade an existing reader")
+            if os.name == "nt":
+                extended = Path("\\\\?\\" + str(path))
+                with runtime_io.file_lock(path, timeout=0):
+                    with runtime_io.file_lock(extended, timeout=0, existing_only=True) as held:
+                        self.assertTrue(held)
+
     def test_reentry_timeout_replace_and_crash(self):
         from concurrent.futures import ThreadPoolExecutor
         probe = """

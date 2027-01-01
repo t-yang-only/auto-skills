@@ -244,6 +244,38 @@ class TestEntries(unittest.TestCase):
         self.assertEqual(self.store.propose(**EXAMPLE)["action"], "duplicate")
         self.assertEqual(len(self.store.list("alpha", "approved")), 1)
 
+    def test_proposal_reserves_space_for_the_approved_revision(self):
+        # Use actual UTF-8 bytes, including astral CJK characters. A row
+        # whose pending version fits can be too big once reviewed_at is set.
+        example = dict(EXAMPLE, title="审核" * 80, text="应用部署前，先检查目标项目。")
+        stamp = "2026-02-03T04:05:06Z"
+        skeleton = dict(example, version=2, id="1" * 32, submission_id="2" * 32, state="approved",
+                        digest="0" * 64, created_at=stamp, reviewed_at=stamp)
+        count, tail = divmod(ke.MAX_BYTES - len(ke._json(skeleton)), 4)
+        example["text"] += "𠀀" * count + "x" * tail
+        self.assertLess(len(example["text"]), ke.MAX_TEXT)
+        for dry in (True, False):
+            with self.subTest(preview=dry):
+                with self.assertRaises(ke.KnowledgeError) as error:
+                    self.store.propose(**dict(example, text=example["text"] + "y"), dry_run=dry)
+                self.assertEqual(error.exception.code, "entry_too_large")
+                self.assertFalse(list(self.root.rglob("*.json")))
+        preview = self.store.propose(**example, dry_run=True)
+        self.assertEqual(preview["action"], "would_stage")
+        key = self.store.propose(**example)["id"]
+        self.store.transition("alpha", key, "approve")
+        approved = (self.root / "approved" / (key + ".json")).read_bytes()
+        self.assertEqual(len(approved), ke.MAX_BYTES)
+        self.assertTrue(ke.is_approved_payload(approved, key))
+        # Git can check out a single-line JSON file with a CRLF terminator.
+        checkout = approved[:-1] + b"\r\n"
+        self.assertTrue(ke.is_approved_payload(checkout, key))
+        self.assertFalse(ke.is_approved_payload(approved + b"\n", key))
+        (self.root / "approved" / (key + ".json")).write_bytes(checkout)
+        self.assertEqual(self.store.list("alpha", "approved")[0]["text"], example["text"])
+        self.assertTrue(self.store.audit("alpha")["ok"])
+        self.assertIn(key, self.store.approved_manifest("alpha"))
+
     def test_duplicate_preview_reports_only_names_of_different_fields(self):
         key = self.store.propose(**EXAMPLE)["id"]
         doc = self.root / "pending" / (key + ".json")

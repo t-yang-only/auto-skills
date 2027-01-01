@@ -238,9 +238,27 @@ def test_publish_recovery(wiz, home):
             check(f"在移动 {point} 后强制终止子进程", rc == 73, output[-100:])
             check("强制中断后留下准确恢复记录", "pending" in wiz._record(snapshot))
             if point == "old":
+                check("快照暂缺时精确辨认链接，不混淆同名异目录或同目录异名",
+                      wiz._points_to(entry, snapshot) and not wiz._points_to(entry, host / snapshot.name)
+                      and not wiz._points_to(entry, snapshot.with_name("unrelated")))
                 _test_record_identity(wiz, snapshot)
             check("只读巡检报告待恢复且不改变现场",
                   wiz.check_deployment(False)[0].get("pending") and "pending" in wiz._record(snapshot))
+            prior = _entry_manifest(wiz, home)
+            with mock.patch.object(wiz, "CONNECT_FAILURES", []), \
+                    mock.patch.object(wiz, "_preflight_setup", return_value={}), \
+                    mock.patch.object(wiz.config_manager, "update_value") as save, \
+                    mock.patch.object(sys, "stdout", io.StringIO()), \
+                    mock.patch.object(sys, "stderr", io.StringIO()) as err, \
+                    mock.patch.object(sys, "argv", ["wizard_setup.py", "--connect-agents", "--dry-run"]):
+                preview = wiz.main()
+                connected = wiz.connect_agents(["A"])
+                failures = list(wiz.CONNECT_FAILURES)
+                auto = wiz.run_auto_setup()
+            check(f"在 {point} 切换中断后连接、预演与引导保留原链接，提示先恢复共享快照",
+                  preview == 1 and not connected and failures == ["A"] and not auto
+                  and not save.called and "--deploy" in err.getvalue()
+                  and prior == _entry_manifest(wiz, home))
             with mock.patch.object(wiz, "_prepare_snapshot", side_effect=OSError("offline")):
                 wiz.build_dist()
             check("再次构建前已恢复原快照，即使新构建仍不可用",
@@ -689,14 +707,20 @@ def test_safe_diagnostics(wiz, home):
           and marker not in stdout.getvalue() + stderr.getvalue() + purge + " ".join(errors))
 
     # 用独立假模块替代整个私库入口，永不执行建库、提交或联网。
-    private = mock.Mock()
+    private = mock.Mock(PROJECT_REL="PROJECT.md", TIMELINE_REL="TIMELINE.md")
     for result, code, hint in (
         (RuntimeError(marker), 1, "RuntimeError"),
-        ({"reason": "dry-run", "plan": [marker]}, 0, "计划"),
+        ({"reason": "dry-run", "plan": [marker]}, 0, "仅生成缺失入口"),
         ({"reason": marker, "error": marker}, 1, "核对仓库状态"),
         ({"reason": "no-git", "error": marker}, 1, "no-git"),
+        ({"reason": "memory-directory", "error": marker}, 1, "目录设置"),
+        ({"reason": "memory-config-location", "error": marker}, 1, "文件和目录链接"),
+        ({"reason": "memory-config-unreadable", "error": marker}, 1, "读取权限"),
+        ({"reason": "memory-config-invalid", "error": marker}, 1, "sync.enabled"),
         ({"committed": True, "reason": "history-blocked", "error": marker}, 1, "已生成本机提交"),
         ({"created": True, "pushed": "false", "error": marker}, 1, "未推送"),
+        ({"created": True, "pushed": True, "preserved_entries": 2, "rebuild_hint": marker}, 0, "已有入口原样保留"),
+        ({"created": True, "pushed": False, "preserved_entries": 1, "rebuild_hint": marker}, 1, "已有入口原样保留"),
     ):
         private.init.side_effect = [result]
         output = io.StringIO()
@@ -706,8 +730,16 @@ def test_safe_diagnostics(wiz, home):
                 mock.patch.object(sys, "stdout", output), mock.patch.object(sys, "stderr", output):
             rc = wiz.main()
         text = output.getvalue()
+        pushed = isinstance(result, dict) and result.get("pushed") is True
         check(f"私库向导仅输出受控提示 {hint}", rc == code and hint in text
-              and marker not in text and "[OK]" not in text)
+              and marker not in text and ("[OK]" in text) == pushed)
+        if isinstance(result, dict) and str(result.get("reason")).startswith("memory-"):
+            check("记忆配置预演失败时说明计划不可用，不推断现有仓库状态", "未生成初始化计划" in text)
+        if hint in ("已有入口原样保留", "仅生成缺失入口"):
+            check("手动重建提示先备份，区分本地重建和同步预演",
+                  all(token in text for token in ("先备份", "private_repo.py project",
+                                                  "private_repo.py timeline --for-sync",
+                                                  "仅更新本机文件", "sync_evolution.py --plan")))
 
 
 def test_scope(wiz, home):
@@ -821,8 +853,8 @@ def _cli_fixture(home):
     return repo, env
 
 
-def _cli(repo, env, *args):
-    return subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/wizard_setup.py", *args],
+def _cli(repo, env, *args, script="scripts/wizard_setup.py"):
+    return subprocess.run([sys.executable, "-B", "-X", "utf8", str(script), *args],
                           cwd=repo, env=env, timeout=45, capture_output=True,
                           text=True, encoding="utf-8", errors="replace")
 
@@ -927,11 +959,77 @@ def test_connect_without_base(wiz, home):
               and not config.exists() and not (copy / ".evolution").exists())
         check(f"{label} 仅回写连接清单并保留原有私有配置",
               override.is_file() and yaml.safe_load(override.read_text(encoding="utf-8")) == expected)
-        if label == "full":
+        if label in ("full", "mixed"):
             setup = _cli(repo, env, "--auto")
-            check("显式首次引导仍会正常初始化基础配置",
+            check(f"{label} 显式首次引导仍正常初始化并分发基础配置",
                   setup.returncode == 0 and config.is_file()
                   and _cli(repo, env, "--check-deploy").returncode == 0)
+            if label == "mixed":
+                final = yaml.safe_load(override.read_text(encoding="utf-8"))
+                check("以后首次初始化读取范本，先前的私有增量仍保留",
+                      final.get("project_label") == "from-sample" and final.get("custom") == "keep")
+
+
+def test_setup_refresh(wiz, home):
+    """自动引导只补自己缺失的基础配置，在切换前后均检查旧快照是否被编辑。"""
+    if wiz.config_manager.yaml is None:
+        skip("自动引导补配置", "缺 pyyaml，无法初始化基础配置")
+        return
+    repo, env = _cli_fixture(home)
+    entry = home / ".codex/skills/auto-skills"
+    entry.parent.mkdir(parents=True)
+    linked = _cli(repo, env, "--link", "--mode", "link")
+    snap = repo / ".dist/snapshot"
+    check("冷启动先创建共享入口", linked.returncode == 0 and entry.samefile(snap))
+    if linked.returncode:
+        return
+    meta = wiz._metadata(snap)
+    state = (wiz._identity(snap), meta.read_bytes(), _entry_manifest(wiz, snap))
+    saved = home / "saved.json"
+    for target in (snap, entry):
+        path = wiz._metadata(target)
+        path.rename(saved)
+        try:
+            proc = _cli(repo, env, "--auto")
+            check(f"缺少 {target.name} 记录时不自动覆盖或补造记录",
+                  proc.returncode == 1 and "--deploy --dry-run" in proc.stderr and not path.exists()
+                  and _entry_manifest(wiz, snap) == state[2] and wiz._identity(snap) == state[0])
+        finally:
+            saved.rename(path)
+
+    prepare, move = wiz._prepare_snapshot, wiz._move
+
+    def before_switch(stage):
+        prepare(stage)
+        (snap / "notes.md").write_bytes(b"before")
+
+    def after_switch(src, dst, expected):
+        move(src, dst, expected)
+        if dst == snap and ".stage-" in src.name:
+            previous, = snap.parent.glob(".snapshot.previous-*")
+            (previous / "notes.md").write_bytes(b"after")
+
+    for label, hook, inject in (("before", "_prepare_snapshot", before_switch),
+                                ("after", "_move", after_switch)):
+        with mock.patch.object(wiz, "SKILL_ROOT", repo), \
+                mock.patch.object(wiz, "KNOWN_AGENT_PATHS", [("Codex", entry.parent)]), \
+                mock.patch.object(wiz, hook, inject), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            ok = wiz._refresh_setup_snapshot()
+        note = snap / "notes.md"
+        check(f"引导切换 {label} 时编辑原件，保持原快照及新资料",
+              not ok and "--deploy --dry-run" in err.getvalue() and entry.samefile(snap)
+              and wiz._identity(snap) == state[0] and meta.read_bytes() == state[1]
+              and note.is_file() and note.read_bytes() == label.encode()
+              and not list(snap.parent.glob(".snapshot.stage-*")))
+        if not note.is_file():
+            return
+        note.rename(home / f"saved-{label}.md")
+    # 失败后基础配置已在真源。下一次显式引导仍应完成上次未能执行的同步。
+    retry = _cli(repo, env, "--auto", script=entry / "scripts/wizard_setup.py")
+    check("核对并移出改动后可从客户端脚本重试首次引导",
+          retry.returncode == 0 and wiz._identity(snap) != state[0] and entry.samefile(snap)
+          and (entry / "config/config.yaml").read_bytes() == (repo / "config/config.yaml").read_bytes()
+          and _cli(repo, env, "--check-deploy").returncode == 0)
 
 
 def test_deploy_pair(wiz, home, *, shared):
@@ -1151,6 +1249,33 @@ def test_record_drift(wiz, home):
               rows()[1]["status"] == "missing" and not copy.exists())
 
 
+def _launcher_keeps_cwd(home, env):
+    """虚拟环境启动器可能持有旧目录。独立证明子进程已离开、父进程仍占用且退出即释放。"""
+    if os.name != "nt":
+        return False
+    source = home / "launcher-probe"
+    moved = home / "launcher-moved"
+    source.mkdir()
+    program = """
+import os, sys
+before = os.getcwd()
+os.chdir(sys.argv[1])
+assert os.path.samefile(os.getcwd(), sys.argv[1])
+try:
+    os.rename(before, sys.argv[2])
+except OSError as error:
+    print(os.getppid(), error.winerror)
+"""
+    with subprocess.Popen([sys.executable, "-B", "-c", program, str(home), str(moved)],
+                          cwd=source, env=env, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        output, _ = proc.communicate(timeout=20)
+    if proc.returncode or output.split() != [str(proc.pid), "32"]:
+        return False
+    source.rename(moved)
+    return moved.is_dir()
+
+
 def test_installed_cli(wiz, home):
     """核实客户端脚本所使用的源码。旧快照可升级，独立副本不能反向分发。"""
     repo, env = _cli_fixture(home)
@@ -1172,10 +1297,21 @@ def test_installed_cli(wiz, home):
         return
     # 模拟旧安装。没有部署记录时，固定目录布局与旧式 .evolution 目录联接仍可确认真源。
     wiz._metadata(snap).rename(home / "initial-record.json")
+    pinned = _launcher_keeps_cwd(home, env)
     for start, data in ((snap, b"from-snapshot"), (entries["codex"], b"from-client")):
         marker.write_bytes(data)
+        old = (wiz._identity(snap), wiz._record(snap), _entry_manifest(wiz, snap))
         outcome = _cli(start, env, "--deploy")
-        check("从快照或客户端工作目录启动会更新原始快照",
+        if pinned and outcome.returncode:
+            check("启动器占用工作目录须明确提示切回源码，六个入口与旧快照原样可用",
+                  outcome.returncode == 1 and "切回源码目录" in outcome.stderr
+                  and "PermissionError 32" in outcome.stderr and "[OK]" not in outcome.stdout
+                  and old == (wiz._identity(snap), wiz._record(snap), _entry_manifest(wiz, snap))
+                  and all(p.samefile(snap) for p in entries.values())
+                  and sentinel.read_bytes() == b"private")
+            # 仍运行同一 Python 和同一已安装脚本，只改变进程的启动目录。
+            outcome = _cli(repo, env, "--deploy", script=start / "scripts/wizard_setup.py")
+        check("从快照或客户端脚本启动会更新原始快照",
               outcome.returncode == 0 and str(repo) in outcome.stdout
               and all(p.samefile(snap) and (p / marker.name).read_bytes() == data for p in entries.values())
               and not (snap / ".dist").exists() and sentinel.read_bytes() == b"private", outcome.stderr[-120:])
@@ -1562,6 +1698,8 @@ def run_cases(isolated):
         test_previous_purge(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_connect_without_base(wiz, pathlib.Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_setup_refresh(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_embedded_link(pathlib.Path(tmp))
 

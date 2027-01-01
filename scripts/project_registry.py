@@ -3132,7 +3132,7 @@ def _portable_files(files, top):
             result.append(value)
             continue
         path = value.replace("\\", "/").rstrip("/")
-        if folder and path.casefold().startswith(folder.casefold() + "/"):
+        if folder and os.path.normcase(path).startswith(os.path.normcase(folder + "/")):
             path = path[len(folder) + 1:]
         if _policy.local_locator(path) or ".." in path.split("/"):
             path = path.rsplit("/", 1)[-1]

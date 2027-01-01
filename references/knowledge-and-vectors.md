@@ -35,7 +35,7 @@ printf '%s\n' '导出任务应在最后一条记录写入后再关闭输出流�
 Get-Content -LiteralPath ./note.md -Encoding utf8 -Raw | python scripts/knowledge_base.py propose --project demo --kind decision --title '导出顺序' --source docs/export.md --json
 ```
 
-支持 `fact`、`decision`、`procedure`、`lesson`、`preference` 五类。项目短名最长 64 个字符，标题最长 160 个字符，正文最长 8000 个字符，整条规范化 JSON 上限 32 KiB。相同项目和归一化正文得到同一个条目标识，改标题或来源不会覆盖旧记录。重复提交时，`different_fields` 列出差异字段名，空列表表示内容和属性相同。预演不回显新旧字段的值。
+支持 `fact`、`decision`、`procedure`、`lesson`、`preference` 五类。项目短名最长 64 个字符，标题最长 160 个字符，正文最长 8000 个字符，整条规范化 JSON 上限 32 KiB，预演会预留审核时间和状态所需的字节。以 UTF-8 和单个 LF 换行计算，Git 检出时改为 CRLF 仍可读取。相同项目和归一化正文得到同一个条目标识，改标题或来源不会覆盖旧记录。重复提交时，`different_fields` 列出差异字段名，空列表表示内容和属性相同。预演不回显新旧字段的值。
 
 ### 按标识审核
 
@@ -76,6 +76,7 @@ python scripts/knowledge_base.py revoke ENTRY_ID --project demo
 | 结果或错误码 | 处理办法 |
 | --- | --- |
 | `insufficient_content` | 补充可复用的结论、依据或适用范围 |
+| `entry_too_large` | 缩短标题、正文或来源。多条结论分开提交，分别核对出处 |
 | `raw_transcript`、`untrusted_instruction` | 去掉原始会话和控制指令，仅保留可核验的事实 |
 | `private_context`、`sensitive` | 移除本机定位信息、个人标识和敏感值，再重新预演 |
 | `stale_review` | 审批版本已变化。重新读完整条目并核对摘要 |

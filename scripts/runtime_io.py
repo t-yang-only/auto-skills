@@ -302,11 +302,29 @@ def file_lock(path: Union[Path, str], timeout: float = 10.0, *,
         raise ValueError("file_lock timeout must be finite and non-negative")
     target = Path(path)
     guard = target.with_name("." + target.name + ".autoskills.guard")
+    if not existing_only and not guard.parent.is_dir():
+        # Windows 在目录刚出现时可能对同一路径给出带或不带扩展前缀的拼写。
+        # 先建目录，再确定本线程用于重入的名称。只读查询仍不创建目录。
+        guard.parent.mkdir(parents=True, exist_ok=True)
     canonical = os.path.join(os.path.realpath(guard.parent), guard.name)
     key = (os.getpid(), os.path.normcase(canonical))
     if not hasattr(_LOCK_STATE, "owned"):
         _LOCK_STATE.owned = {}
     owned = _LOCK_STATE.owned
+    if owned and key not in owned:
+        # Extended Windows paths and case-preserving filesystems can spell the
+        # same existing guard differently. Only reuse a proven file identity
+        # held in this process. Recheck the directory entry below as usual.
+        try:
+            alias = _guard_stat(guard)
+        except FileNotFoundError:
+            pass
+        else:
+            if alias.st_ino:
+                for other, (held, _) in owned.items():
+                    if other[0] == key[0] and os.path.samestat(held, alias):
+                        key = other
+                        break
     if key in owned:
         previous, read_only = owned[key]
         if read_only and not existing_only:
@@ -331,7 +349,6 @@ def file_lock(path: Union[Path, str], timeout: float = 10.0, *,
         except FileNotFoundError as exc:
             raise OSError("打开期间文件锁已消失") from exc
     else:
-        guard.parent.mkdir(parents=True, exist_ok=True)
         fd = _open_guard(guard)
 
     # Windows 只锁第一个字节，空文件也允许锁定 EOF 之外的区间。

@@ -1032,6 +1032,120 @@ class PrivateSyncTest(unittest.TestCase):
             for value in examples:
                 self.assertIsNone(policy.payload_reason(self.approved, json.dumps({"text": value}).encode()), value)
 
+    def test_personal_records_reject_local_details_and_conversation_exports(self):
+        examples = {
+            "personal-contact": ("联系人alice@example.invalid请核对。", "写信给 qa+daily@example.invalid"),
+            "local-path": ("日记在 $HOME/private/notes", "本机记录 ~/work/recent", "目录${HOME}/work/project",
+                           r"资料 %USERPROFILE%\Documents\leaf", r"目录 $env:LOCALAPPDATA\notes",
+                           r"主项目 D:\actual\working-tree", r"归档 \\desktop\shared\incoming",
+                           r"详见 C:\real\folder\<user>\file"),
+            "raw-prompt": ('{"prompt":"sample"}', '{"speaker":"human","text":"sample"}',
+                           '{"from":"gpt","value":"sample"}', "<assistant>sample</assistant>",
+                           "[2026-07-03T12:20:45.484+08:00] user: sample\n"
+                           "[2026-07-03T12:20:47.484+08:00] assistant: answer",
+                           "- [10:30] [git main] User: seen\n- [10:31] [git main] Assistant: answer",
+                           "- [10:30] [git main] 用户：示例 助手：回答"),
+        }
+        files = ("memory/USER.md", "registry/projects/ab/ab12345678/profile.md", "TIMELINE.md",
+                 "registry/projects/ab/ab12345678/events-test.jsonl", "stats/skill-usage-example.jsonl")
+
+        def reason(rel, text):
+            data = json.dumps({"note": text}, ensure_ascii=False) if rel.endswith(".jsonl") else text
+            return policy.payload_reason(rel, data.encode())
+
+        for code, bodies in examples.items():
+            for value in bodies:
+                for rel in files:
+                    self.assertEqual(reason(rel, value), code, (rel, value))
+        for value in ("https://example.invalid/api/users/notes", "https://example.invalid/Users/Test/guide",
+                      "/api/users/", "docs/guide.md", "参见 [说明](../README.md)", "使用 @team 提醒",
+                      "role: user\nThe user role can view products.", "User: account column\nSee role definitions.",
+                      "git@example.invalid:org/repo.git", "ssh://git@example.invalid/org/repo.git",
+                      "测试示例 /tmp/repro/run", "/home/<user>/docs", r"C:\Users\<username>\docs"):
+            for rel in files:
+                self.assertIsNone(reason(rel, value), (rel, value))
+        for body in ("示例联系人 qa@example.invalid", "从 $HOME/checkout 启动", "示例 ~/work",
+                     r"本地安装 C:\tools\git\bin\git.exe", 'API 示例 {"prompt":"question"}'):
+            self.assertIsNone(reason("custom_skills/demo/references/guide.md", body), body)
+        for row in ({"speaker": "human", "text": "sample"}, {"from": "gpt", "value": "sample"}):
+            self.assertEqual(policy.payload_reason(files[-1], json.dumps(row).encode()), "raw-prompt")
+        for row in ({"role": "user", "permissions": ["read"]}, {"speaker": "column", "text": "label"}):
+            self.assertIsNone(policy.payload_reason(files[-1], json.dumps(row).encode()))
+        self.initialize()
+        self.put("memory/config.yaml", "sync:\n  enabled: true\n")
+        for code, values in examples.items():
+            self.put(files[0], values[0])
+            rc, report = self.preview("--explain", files[0])
+            self.assertEqual((rc, report["reason"]), (0, code))
+            self.assertEqual(report["hint"], sync._POLICY_HINTS[code])
+            self.assertNotIn(values[0], json.dumps(report, ensure_ascii=False))
+
+    def test_portable_labels_compare_paths_using_local_platform(self):
+        top = self.root / "Acme"
+        values = [str(top / "docs" / "guide.md"), str(self.root / "ACME" / "private" / "outside.md"),
+                  str(self.root / "AcmeLabs" / "other" / "leaf.txt"), "../folder/relative.py",
+                  "docs/guide.md", "$HOME/demo/notes.md", "~/draft/file.txt", r"%USERPROFILE%\lab\leaf.md"]
+        expected = ["docs/guide.md", "private/outside.md" if os.name == "nt" else "outside.md",
+                    "leaf.txt", "relative.py", "docs/guide.md", "notes.md", "file.txt", "leaf.md"]
+        self.assertEqual(registry._portable_files(values, top), expected)
+        self.assertEqual(registry._portable_origin({"remote": "$HOME/local/repository"})["remote"], "")
+
+    def test_daily_summary_checks_the_whole_day_before_excerpt_and_retains_activity(self):
+        from datetime import datetime
+        self.initialize()
+        self.put("memory/config.yaml", "sync:\n  enabled: true\n")
+        for i in range(3):
+            self.assertTrue(private.am.append_daily(f"completed-{i}", datetime(2026, 1, 1, 10, i), "main")[0])
+        for i, body in enumerate(("User: private-only-user", "Assistant: private-only-reply")):
+            self.assertTrue(private.am.append_daily(body, datetime(2026, 1, 2, 11, i), "main")[0])
+        self.assertTrue(private.am.append_daily("User: private-only-pair\nAssistant: private-only-reply",
+                                                datetime(2026, 1, 3, 12, 3), "main")[0])
+        self.put("memory/daily/2026-01-04.md", "private-only-heading\n其他联系邮件qa@example.invalid\n")
+        self.put("memory/daily/2026-01-05.md", b"private-only-invalid\n\xff\n")
+        self.put("memory/daily/2026-01-06.md", "\ufeff# 2026-01-06\n\n§\nlegacy-one\n§\nlegacy-two\n")
+        outside = self.root.parent / "unrelated.md"
+        outside.write_bytes(b"private-only-link\n")
+        os.link(outside, self.root / "memory/daily/2026-01-07.md")
+        unsafe = {f"memory/daily/2026-01-{day:02d}.md" for day in (2, 3, 4, 5, 7)}
+        stats = "stats/skill-usage-lab.jsonl"
+        self.put(stats, json.dumps({"ts": "2026-01-08T09:00:01", "query": "private-only-input",
+                                    "skills": ["User: private-only-label", "code-review", "文档检查"]}))
+        unsafe.add(stats)
+        originals = {rel: (self.root / rel).read_bytes() for rel in unsafe}
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            local = private.build_timeline().read_text(encoding="utf8")
+        self.assertIn("[ERROR]", stderr.getvalue())
+        self.assertIn("private-only-user", local)
+        self.assertIn("private-only-label", local)
+        self.assertNotIn("private-only-link", local)
+        path = private.build_timeline(for_sync=True)
+        shared = path.read_text(encoding="utf8")
+        for value in ("completed-0", "completed-1", "completed-2", "共 3 条", "legacy-one", "legacy-two",
+                      "共 2 条", "code-review", "文档检查", "路由派发 1 次"):
+            self.assertIn(value, shared)
+            self.assertIn(value, local)
+        self.assertNotIn("private-only", shared)
+        self.assertNotIn("qa@example.invalid", shared)
+        table = {line.split("|")[1].strip(): line for line in shared.splitlines() if line.startswith("| 2026-")}
+        for day in (2, 3, 4, 5, 7):
+            self.assertIn("正文保留在本机", table[f"2026-01-{day:02d}"])
+        self.assertNotIn("正文保留在本机", table["2026-01-08"])
+        scope = policy.Scope(memory=True)
+        self.assertIsNone(policy.payload_reason("TIMELINE.md", path.read_bytes(), scope))
+        plan = policy.inspect(self.root, scope)
+        self.assertIn("TIMELINE.md", plan.selected)
+        self.assertFalse(set(plan.selected) & unsafe)
+        self.assertTrue(policy.commit(self.root, plan, "reviewed excerpts")["ok"])
+        self.assertTrue(policy.push(self.root, scope)["pushed"])
+        actual = set(self.git("ls-tree", "-r", "--name-only", "main", cwd=self.remote).splitlines())
+        self.assertFalse(actual & unsafe)
+        self.assertIn("memory/daily/2026-01-01.md", actual)
+        remote = self.git("show", "main:TIMELINE.md", cwd=self.remote)
+        self.assertNotIn("private-only", remote)
+        self.assertIn("completed-2", remote)
+        self.assertIn("正文保留在本机", remote)
+        self.assertEqual({rel: (self.root / rel).read_bytes() for rel in unsafe}, originals)
+
     def test_explicit_init_preserves_existing_documents(self):
         self.initialize()
         self.put("PROJECT.md", "committed notes\n")
@@ -1055,6 +1169,175 @@ class PrivateSyncTest(unittest.TestCase):
         self.assertEqual((self.root / ".gitignore").read_bytes(), b"working copy\n")
         self.assertEqual(self.git("show", ":README.md"), "partial user selection")
         self.assertEqual((self.root / "README.md").read_bytes(), b"later local edit\n")
+
+    def test_init_preserves_committed_edits_under_generated_headings_and_is_idempotent(self):
+        self.initialize()
+        first = private.init(consent=True)
+        self.assertTrue(first.get("pushed"), first)
+        docs = (self.root / "PROJECT.md", self.root / "TIMELINE.md")
+        for doc in docs:
+            self.assertIn("自动生成", doc.read_text(encoding="utf-8"))
+            with doc.open("ab") as f:
+                f.write(b"\nmanual-curation\n")
+        self.manual("reviewed documentation")
+        expected = self.git("rev-parse", "HEAD")
+        originals = [(p.read_bytes(), p.stat().st_mtime_ns) for p in docs]
+        with mock.patch.object(private, "gh_available", side_effect=AssertionError("already bound")):
+            for _ in range(2):
+                result = private.init(consent=True)
+                self.assertTrue(result["pushed"], result)
+                self.assertFalse(result["committed"])
+                self.assertEqual(result["preserved_entries"], 2)
+                self.assertIn("private_repo.py project", result["rebuild_hint"])
+                self.assertIn("timeline --for-sync", result["rebuild_hint"])
+                self.assertEqual([(p.read_bytes(), p.stat().st_mtime_ns) for p in docs], originals)
+                self.assertEqual(self.git("rev-parse", "HEAD"), expected)
+                self.assertEqual(self.git("rev-parse", "main", cwd=self.remote), expected)
+        # 仅显式重建才可替换原件，并再次检查目标是否在此期间被编辑。
+        original = private._skill_one_liner
+
+        def simultaneous_edit():
+            with docs[0].open("ab") as stream:
+                stream.write(b"later-edit\n")
+            return original()
+
+        with mock.patch.object(private, "_skill_one_liner", simultaneous_edit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(private.build_project())
+        self.assertEqual(docs[0].read_bytes(), originals[0][0] + b"later-edit\n")
+        self.assertFalse(list(self.root.glob(".doc-*.tmp")))
+        self.assertTrue(private.build_project())
+        self.assertTrue(private.build_timeline())
+        self.assertTrue(all(b"manual-curation" not in p.read_bytes() for p in docs))
+        self.assertEqual(self.git("rev-parse", "HEAD"), expected)
+
+    def test_init_checks_previously_absent_origin_and_rechecks_scope_before_push(self):
+        self.git("init", "--bare", "-b", "main", str(self.remote))
+        self.git("init", "-b", "main")
+        stage = private.stage_and_commit
+
+        def add_origin(*args, **kwargs):
+            result = stage(*args, **kwargs)
+            self.git("remote", "add", "origin", str(self.remote))
+            return result
+
+        def change_scope(*args, **kwargs):
+            result = stage(*args, **kwargs)
+            self.put("memory/config.yaml", "sync:\n  enabled: true\n")
+            return result
+
+        with mock.patch.object(private, "gh_available", side_effect=AssertionError("create")), \
+                mock.patch.object(policy, "_remote_oid", side_effect=AssertionError("contact")):
+            for change, code in ((add_origin, "target-changed"), (change_scope, "scope-changed")):
+                with mock.patch.object(private, "stage_and_commit", change):
+                    result = private.init(consent=True)
+                self.assertEqual(result["reason"], code, result)
+                self.assertFalse(result["created"] or result["pushed"])
+                self.assertEqual(result["committed"], change == add_origin)
+                self.assertFalse(self.git("branch", "--list", "main", cwd=self.remote))
+        self.assertTrue(self.git("rev-parse", "HEAD"))
+        self.assertTrue((self.root / "memory/config.yaml").is_file())
+
+    def test_init_never_replaces_new_files_or_stages_a_concurrent_edit(self):
+        self.initialize()
+        original = self.git("rev-parse", "HEAD")
+        publish = private._publish_temp
+        project = self.root / "PROJECT.md"
+        timeline = self.root / "TIMELINE.md"
+
+        def publish_late(temp, target, *, replace):
+            if target == project:
+                self.assertFalse(replace)
+                self.put("PROJECT.md", "editor created this\n")
+            return publish(temp, target, replace=replace)
+
+        with mock.patch.object(private, "_publish_temp", publish_late), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = private.init(consent=True)
+        self.assertEqual(result.get("reason"), "target-changed", result)
+        self.assertEqual(project.read_bytes(), b"editor created this\n")
+        self.assertFalse(list(self.root.glob(".doc-*.tmp")))
+        stage = private.stage_and_commit
+
+        def edit_before_stage(*args, **kwargs):
+            with timeline.open("ab") as f:
+                f.write(b"later manual edit\n")
+            return stage(*args, **kwargs)
+
+        with mock.patch.object(private, "stage_and_commit", edit_before_stage):
+            result = private.init(consent=True)
+        self.assertEqual(result.get("reason"), "target-changed", result)
+        self.assertTrue(timeline.read_bytes().endswith(b"later manual edit\n"))
+        self.assertEqual(project.read_bytes(), b"editor created this\n")
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+        self.assertEqual(self.git("rev-parse", "HEAD"), original)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.remote), original)
+
+    def test_timeline_for_sync_builds_local_file_only_and_protects_invalid_settings(self):
+        self.initialize()
+        head = self.git("rev-parse", "HEAD")
+        self.put("memory/daily/2026-01-22.md", "# 2026-01-22\n\n[09:00] local-diary-only\n")
+        cfg = self.put("memory/config.yaml", "sync:\n  enabled: false\n")
+        timeline = self.root / "TIMELINE.md"
+
+        def run(*args):
+            return subprocess.run([sys.executable, "-B", "-X", "utf8", str(SCRIPTS / "private_repo.py"), *args],
+                                  cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=60)
+
+        original = run("timeline")
+        self.assertEqual(original.returncode, 0, original.stderr)
+        self.assertIn("local-diary-only", timeline.read_text(encoding="utf-8"))
+        self.assertEqual(policy.payload_reason("TIMELINE.md", timeline.read_bytes(), self.scope), "timeline-local")
+        legacy = self.put("memory/TIMELINE.md", "legacy text\n")
+        expected = {path.relative_to(self.root) for path in self.root.rglob("*")}
+        result = run("timeline", "--for-sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("未提交或上传", result.stdout)
+        self.assertIn("--plan", result.stdout)
+        self.assertNotIn(str(self.root), result.stdout + result.stderr)
+        self.assertNotIn("local-diary-only", timeline.read_text(encoding="utf-8"))
+        self.assertIsNone(policy.payload_reason("TIMELINE.md", timeline.read_bytes(), self.scope))
+        self.assertEqual(legacy.read_bytes(), b"legacy text\n")
+        self.assertEqual({path.relative_to(self.root) for path in self.root.rglob("*")}, expected)
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+        self.assertEqual(self.git("rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.remote), head)
+        self.assertIn("timeline --for-sync", run("--help").stdout)
+        snapshot = timeline.read_bytes(), timeline.stat().st_mtime_ns
+        self.assertEqual(run("timeline", "--for-sync", "--yes").returncode, 2)
+        cfg.write_bytes(b"sync:\n  enabled: true\n  enabled: false\n")
+        self.assertEqual(run("timeline", "--for-sync").returncode, 1)
+        self.assertEqual(private.init(consent=True)["reason"], "memory-config-invalid")
+        preview = run("init", "--dry-run")
+        self.assertEqual(preview.returncode, 1)
+        self.assertEqual(json.loads(preview.stdout)["reason"], "memory-config-invalid")
+        self.assertNotIn("plan", json.loads(preview.stdout))
+        self.assertFalse(preview.stderr)
+        self.assertNotIn(str(self.root), preview.stdout)
+        cfg.write_bytes(b"sync:\n  enabled: false\n")
+        broken = self.put("config.yaml", "private_sync: [\n")
+        self.assertEqual(run("timeline", "--for-sync").returncode, 1)
+        self.assertIn(private.init(consent=True)["reason"], ("config-invalid", "config-dependency"))
+        rejected = private.init(dry_run=True)
+        self.assertIn(rejected["reason"], ("config-invalid", "config-dependency"))
+        self.assertNotIn("plan", rejected)
+        self.assertEqual(broken.read_bytes(), b"private_sync: [\n")
+        self.assertEqual((timeline.read_bytes(), timeline.stat().st_mtime_ns), snapshot)
+        broken.unlink()
+        read_days = private._ledger_days
+
+        def change_setting(*args, **kwargs):
+            cfg.write_bytes(b"sync:\n  enabled: true\n")
+            return read_days(*args, **kwargs)
+
+        with mock.patch.object(private, "_ledger_days", change_setting), \
+                mock.patch.object(policy, "_git", side_effect=AssertionError("no Git")), \
+                mock.patch.object(private, "_run", side_effect=AssertionError("no subprocess")), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(private._cli(["timeline", "--for-sync"]), 1)
+        self.assertIn("scope-changed", stderr.getvalue())
+        self.assertEqual((timeline.read_bytes(), timeline.stat().st_mtime_ns), snapshot)
+        self.assertEqual(self.git("rev-parse", "main", cwd=self.remote), head)
 
     def test_new_machine_previews_blocked_incoming_legacy_history(self):
         self.initialize(False)

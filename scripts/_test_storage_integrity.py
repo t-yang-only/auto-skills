@@ -1043,6 +1043,130 @@ ds.close_db_pool()
             self.assertEqual(conn.execute("SELECT count(*),count(DISTINCT query_text) FROM router_audit_logs")
                              .fetchone(), (120, 120))
 
+    def test_health_reader_waits_for_the_current_write(self):
+        from concurrent.futures import TimeoutError as ReaderTimeout
+
+        path = db._health_file()
+        self.assertEqual(db._load_health(), {})
+        self.assertFalse(path.parent.exists())
+        db._save_health({"consecutive_failures": 7})
+        entered = threading.Event()
+
+        def read():
+            entered.set()
+            return db._load_health()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with db.file_lock(path):
+                future = pool.submit(read)
+                self.assertTrue(entered.wait(5))
+                with self.assertRaises(ReaderTimeout):
+                    future.result(timeout=0.08)
+                db._health_record_failure(RuntimeError("fixture"))
+            self.assertEqual(future.result(timeout=5)["consecutive_failures"], 8)
+
+    def test_health_update_never_resets_on_read_error_or_notifies_before_commit(self):
+        path = db._health_file()
+        db._save_health({"consecutive_failures": 8, "last_replay_at": 123})
+        before = path.read_bytes()
+        for func in ("_read_state", "_atomic_text"):
+            with self.subTest(func=func), patch.object(db, func, side_effect=PermissionError("private payload")), \
+                    redirect_stderr(StringIO()) as err:
+                db._health_record_failure(RuntimeError("fixture"))
+                self.assertIn("熔断", err.getvalue())
+                self.assertNotIn("private payload", err.getvalue())
+                self.assertEqual(path.read_bytes(), before)
+                db._notify.assert_not_called()
+
+    def test_health_short_external_read_does_not_cost_a_failure(self):
+        path = db._health_file()
+        db._save_health({"consecutive_failures": 2})
+        attempted = threading.Event()
+        real_replace = os.replace
+
+        def replace(src, dest):
+            if Path(dest) == path:
+                attempted.set()
+            return real_replace(src, dest)
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(os, "replace", side_effect=replace):
+            with path.open("rb") as held:
+                future = pool.submit(db._health_record_failure, RuntimeError("fixture"))
+                self.assertTrue(attempted.wait(5))
+                self.assertEqual(json.loads(held.read())["consecutive_failures"], 2)
+                threading.Event().wait(0.04)
+            future.result(timeout=4)
+        self.assertEqual(db._load_health()["consecutive_failures"], 3)
+        self.assertEqual(db._notify.call_count, 1)
+        self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_health_never_overwrites_a_change_made_during_retry(self):
+        path = db._health_file()
+        db._save_health({"consecutive_failures": 2})
+        replacement = b'{"consecutive_failures":91}'
+        real_replace = os.replace
+
+        def busy_once(src, dest):
+            if Path(dest) == path and busy.call_count == 1:
+                path.write_bytes(replacement)
+                error = PermissionError("fixture")
+                error.winerror = 32
+                raise error
+            return real_replace(src, dest)
+
+        with patch.object(os, "replace", side_effect=busy_once) as busy, redirect_stderr(StringIO()) as err:
+            db._health_record_failure(RuntimeError("fixture"))
+        self.assertEqual(path.read_bytes(), replacement)
+        self.assertIn("熔断", err.getvalue())
+        db._notify.assert_not_called()
+        self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_health_persistent_denial_leaves_original_and_no_notice(self):
+        path = db._health_file()
+        db._save_health({"consecutive_failures": 2})
+        before = path.read_bytes()
+        error = PermissionError("private payload")
+        error.winerror = 5
+        with patch.object(os, "replace", side_effect=error), redirect_stderr(StringIO()) as err:
+            db._health_record_failure(RuntimeError("fixture"))
+        self.assertIn("熔断", err.getvalue())
+        self.assertNotIn("private payload", err.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+        db._notify.assert_not_called()
+        self.assertFalse(list(path.parent.glob("*.tmp")))
+
+    def test_doctor_reports_unreadable_counter_without_a_fresh_start(self):
+        path = db._health_file()
+        path.parent.mkdir(parents=True)
+        for raw in (b'{"private marker":1,"private marker":2}', b'["private marker"]', b'{'):
+            path.write_bytes(raw)
+            with self.subTest(size=len(raw)), redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                self.assertFalse(db.print_db_doctor())
+                self.assertEqual(db.health_state()["health_issue"], "unavailable")
+                db._health_record_failure(RuntimeError("fixture"))
+                self.assertEqual(path.read_bytes(), raw)
+                self.assertNotIn("private marker", out.getvalue() + err.getvalue())
+                self.assertIn("db_health.json", err.getvalue())
+
+    def test_doctor_shows_only_recognized_status_fields(self):
+        path = db._health_file()
+        fields = {"last_ok_at": "private marker", "last_error_at": "private marker",
+                  "last_error": "ValueError: private marker", "last_replay_at_human": "private marker",
+                  "last_replay_result": "private marker", "old_context": "private marker"}
+        db._save_health(fields)
+        before = path.read_bytes()
+        with redirect_stdout(StringIO()) as out:
+            self.assertTrue(db.print_db_doctor())
+        self.assertNotIn("private marker", out.getvalue())
+        self.assertNotIn("private marker", str(db.health_state()))
+        self.assertEqual(path.read_bytes(), before)
+        valid = {"last_replay_at_human": "2026-10-01T02:08:35",
+                 "last_replay_result": "补传成功 2 条，失败 3 条，仍待补 1 条"}
+        db._save_health(valid)
+        state = db.health_state()
+        for key, value in valid.items():
+            self.assertEqual(state[key], value)
+
     def test_health_counter_is_atomic(self):
         got = self._workers("""
 import json, db_sync as ds

@@ -1668,61 +1668,127 @@ def _read_state(path: Path):
         return strict_json_load(src.read())
 
 
-def _load_health() -> Dict[str, Any]:
+def _read_health(path: Path) -> Dict[str, Any]:
+    # Only a missing file is a fresh counter. An inaccessible existing record
+    # must not be replaced with the first event of a new counter.
     try:
-        h = _read_state(_health_file())
-        if not isinstance(h, dict):
-            return {}
-        for key in ("consecutive_failures", "breaker_open_until", "last_replay_at"):
-            v = h.get(key)
-            if type(v) not in (int, float) or not 0 <= v < 1e16:
-                h.pop(key, None)
-        if "last_error" in h:
-            value = h["last_error"]
-            if isinstance(value, str) and value:
-                label = value.partition(":")[0]
-                h["last_error"] = (label if re.fullmatch(
-                    r"[A-Za-z_][A-Za-z0-9_]{0,60}(?: \([0-9]{1,5}\))?", label) else "DatabaseError")
-            else:
-                h.pop("last_error", None)
-        return h
-    except Exception:
+        h = _read_state(path)
+    except FileNotFoundError:
         return {}
+    if not isinstance(h, dict):
+        raise ValueError("数据库状态应为对象")
+    for key in ("consecutive_failures", "breaker_open_until", "last_replay_at"):
+        v = h.get(key)
+        if type(v) not in (int, float) or not 0 <= v < 1e16:
+            h.pop(key, None)
+    if "last_error" in h:
+        value = h["last_error"]
+        if isinstance(value, str) and value:
+            label = value.partition(":")[0]
+            h["last_error"] = (label if re.fullmatch(
+                r"[A-Za-z_][A-Za-z0-9_]{0,60}(?: \([0-9]{1,5}\))?", label) else "DatabaseError")
+        else:
+            h.pop("last_error", None)
+    return h
+
+
+def _load_health(*, diagnostic: bool = False) -> Dict[str, Any]:
+    try:
+        path = _health_file()
+        # A cooperating reader must close the Windows handle before a writer
+        # replaces the status file. A cold status check creates nothing.
+        with file_lock(path, existing_only=True):
+            state = _read_health(path)
+    except Exception:
+        return {"health_issue": "unavailable"} if diagnostic else {}
+    if not diagnostic:
+        return state
+    # Legacy files can carry free-form errors or application-specific fields.
+    # Diagnostics only need the validated counters, timestamps and replay totals.
+    visible = {key: state[key] for key in ("consecutive_failures", "breaker_open_until",
+                                           "last_replay_at", "last_error") if key in state}
+    for key in ("last_ok_at", "last_error_at", "last_error_resolved_at",
+                "breaker_opened_at", "last_replay_at_human"):
+        value = state.get(key)
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", value):
+            visible[key] = value
+    result = state.get("last_replay_result")
+    if isinstance(result, str) and re.fullmatch(r"补传成功 \d+ 条，失败 \d+ 条，仍待补 \d+ 条", result):
+        visible["last_replay_result"] = result
+    return visible
+
+
+def _text_stamp(path: Path):
+    try:
+        info = _storage_path(path).lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _atomic_text(path: Path, text: str) -> None:
     _storage_path(path.parent, directory=True)
-    _storage_path(path)
+    before = _text_stamp(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    parent = _storage_path(path.parent, directory=True).stat()
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
+    temporary = Path(tmp)
+    initial = os.fstat(fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, _storage_path(path))
+        expected = _text_stamp(temporary)
+        if expected is None or not os.path.samestat(initial, temporary.lstat()):
+            raise OSError("临时状态文件已改变")
+        # An unrelated Windows reader can briefly deny a rename. Never repeat
+        # the caller's transaction or overwrite an edit made during the wait.
+        deadline = _time.monotonic() + 0.5
+        delay = 0.002
+        while True:
+            if (not os.path.samestat(parent, _storage_path(path.parent, directory=True).stat())
+                    or _text_stamp(temporary) != expected or _text_stamp(path) != before):
+                raise OSError("状态文件或目录发生变化，请重新核对")
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise
+                _time.sleep(min(delay, remaining))
+                delay = min(0.013, delay * 1.6)
     finally:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
+            if (os.path.samestat(parent, _storage_path(path.parent, directory=True).stat())
+                    and os.path.samestat(initial, temporary.lstat())):
+                os.unlink(tmp)
 
 
 def _save_health(h: Dict[str, Any]) -> None:
     try:
-        with file_lock(_health_file()):
-            _atomic_text(_health_file(), json.dumps(h, ensure_ascii=False, indent=2))
+        path = _health_file()
+        with file_lock(path):
+            _atomic_text(path, json.dumps(h, ensure_ascii=False, indent=2))
     except Exception as exc:
         _notice("[!] 熔断器状态写入失败，后续进程可能重复等待连接超时（%s）" % type(exc).__name__, file=sys.stderr)
 
 
-def _update_health(change) -> None:
-    """锁住读改写周期。避免其他进程的计数或补传结果被旧快照覆盖。"""
+def _update_health(change) -> bool:
+    """锁住读改写周期。只有本次写入成功，才允许发出状态变化通知。"""
     try:
-        with file_lock(_health_file()):
-            h = _load_health()
+        path = _health_file()
+        with file_lock(path):
+            h = _read_health(path)
             change(h)
-            _save_health(h)
+            _atomic_text(path, json.dumps(h, ensure_ascii=False, indent=2))
+        return True
     except Exception as exc:
         _notice("[!] 熔断器状态更新失败，后续进程可能重复等待连接超时（%s）" % type(exc).__name__, file=sys.stderr)
+        return False
 
 
 def _notify(title: str, body: str) -> None:
@@ -1872,7 +1938,7 @@ def _notify(title: str, body: str) -> None:
 @config_manager.read_only_config()
 def health_state() -> Dict[str, Any]:
     """给 --doctor / --status 用的健康快照"""
-    h = _load_health()
+    h = _load_health(diagnostic=True)
     now = _time.time()
     until = float(h.get("breaker_open_until") or 0)
     h["breaker_open"] = until > now
@@ -1893,7 +1959,8 @@ def health_state() -> Dict[str, Any]:
                        (_ok_at == _err_at and not h["consecutive_failures"])))
     h["last_error_recovered"] = bool(h.get("last_error")) and _recovered
     h["current_state"] = (
-        "breaker_open" if h["breaker_open"]
+        "unknown" if h.get("health_issue")
+        else "breaker_open" if h["breaker_open"]
         else ("degraded" if int(h.get("consecutive_failures") or 0) > 0 else "ok")
     )
     h["last_error_is_current"] = bool(h.get("last_error")) and not _recovered
@@ -1930,8 +1997,7 @@ def _health_record_failure(exc: BaseException) -> None:
             h["breaker_opened_at"] = h["last_error_at"]
             opened.append(n)
 
-    _update_health(update)
-    if opened:
+    if _update_health(update) and opened:
         try:
             backlog = str(spool_count())
         except OSError:
@@ -2377,12 +2443,13 @@ def get_db_connection(timeout: int = 8):
         raise DatabaseUnavailable("数据库已关闭（database.enabled=false 或 type=disabled）")
 
     if _fo_get("enabled", True):
-        until = float(_load_health().get("breaker_open_until") or 0)
+        snapshot = _load_health()
+        until = float(snapshot.get("breaker_open_until") or 0)
         now = _time.time()
         if until > now:
             raise DatabaseUnavailable(
                 f"熔断器打开中（剩余 {int(until - now)}s）—— 上次错误："
-                f"{_load_health().get('last_error', '')[:150]}")
+                f"{snapshot.get('last_error', '')[:150]}")
 
     pooled = _acquire_pooled()
     if pooled is not None:
@@ -2419,6 +2486,10 @@ def print_db_doctor() -> bool:
     try:
         _health_file()
         h = health_state()
+        if h.get("health_issue"):
+            print("[FAIL] 无法核实 db_health.json。请保留原件并检查内容格式、访问权限及占用情况。",
+                  file=sys.stderr)
+            return False
         pending, dead = _spool_file(), _dead_file()
     except OSError as exc:
         print(f"[FAIL] 无法核实本地状态或队列（{_error_label(exc)}），请核对私有目录、文件链接及权限。",

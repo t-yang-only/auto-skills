@@ -79,7 +79,15 @@ def _is_link(path: Path) -> bool:
 def _points_to(link: Path, destination: Path) -> bool:
     """兼容冷启动时真源尚未生成的 .evolution。"""
     try:
-        return _is_link(link) and link.resolve() == destination.resolve()
+        if not _is_link(link):
+            return False
+        actual, expected = link.resolve(), destination.resolve()
+        if actual == expected:
+            return True
+        # 部分 Windows Python 版本创建的 Junction 在切换期间会保留 Global 设备路径前缀。
+        # 仅当末级暂缺时核对同名和父目录实物，避免按字符串裁剪设备路径。
+        return (os.name == "nt" and not os.path.lexists(destination)
+                and actual.name == expected.name and actual.parent.samefile(expected.parent))
     except (OSError, RuntimeError):
         return False
 
@@ -258,11 +266,16 @@ def _use_source_config():
 
 def _leave_deployment_cwd(agent_names):
     # Windows 进程自己的工作目录也会阻止切换。只处理独立 CLI，不改嵌入方的工作目录。
-    if __name__ == "__main__" and os.name == "nt":
-        cwd = Path.cwd().resolve()
-        if (cwd.is_relative_to(SKILL_ROOT / ".dist" / "snapshot")
-                or any(cwd.is_relative_to(host / "auto-skills") for _, host in _selected(agent_names))):
-            os.chdir(SKILL_ROOT)
+    if os.name != "nt":
+        return
+    if __name__ != "__main__":
+        entry = getattr(sys.modules.get("__main__"), "__file__", None)
+        if not entry or Path(entry).resolve() != SCRIPT_DIR / "auto_router.py":
+            return
+    cwd = Path.cwd().resolve()
+    if (cwd.is_relative_to(SKILL_ROOT / ".dist" / "snapshot")
+            or any(cwd.is_relative_to(host / "auto-skills") for _, host in _selected(agent_names))):
+        os.chdir(SKILL_ROOT)
 
 
 def scan_local_agents() -> List[Dict[str, Any]]:
@@ -911,7 +924,10 @@ def _retry_sharing(operation):
             if getattr(error, "winerror", None) not in (5, 32, 33):
                 raise
             if left <= 0:
-                raise _DeploymentError(f"请关闭占用文件的程序并核对写入权限后重试（{type(error).__name__}）") from error
+                raise _DeploymentError(
+                    f"请将终端和 IDE 的工作目录切回源码目录，关闭占用文件的程序并核对写入权限后"
+                    f"重试原命令（{type(error).__name__} {error.winerror}）"
+                ) from error
             time.sleep(min(delay, left))
             delay = min(0.1, delay * 2)
 
@@ -1206,7 +1222,7 @@ def _disposable(previous, data):
             and _signature(_file_map(previous)) == data["checksum"])
 
 
-def _publish(target, data, prepare, verify, *, link=False) -> Optional[str]:
+def _publish(target, data, prepare, verify, *, link=False, verify_previous=None) -> Optional[str]:
     """先在同盘构建、校验，再短暂切换入口。返回值只报告提交后的旧副本清理问题。"""
     _safe_to_replace(target, data)
     old = _identity(target)
@@ -1227,6 +1243,8 @@ def _publish(target, data, prepare, verify, *, link=False) -> Optional[str]:
         if (not created or created != _identity(stage) or _identity(target) != old
                 or _identity(target.parent) != data["parent"] or _record(target) != data):
             raise _DeploymentError("构建期间部署目录或记录发生变化")
+        if verify_previous:
+            verify_previous(target)
         kind = "link" if link or target.name == "snapshot" else "copy"
         marker = dict(data, pending={"token": token, "old": old, "new": created,
                                      "kind": kind, "checksum": checksum})
@@ -1238,6 +1256,8 @@ def _publish(target, data, prepare, verify, *, link=False) -> Optional[str]:
             _move(stage, target, created)
             if _identity(target) != created or verify(target) != checksum:
                 raise _DeploymentError("发布后复核失败")
+            if verify_previous:
+                verify_previous(previous)
             _write_record(target, dict(data, id=created, checksum=checksum), expected=marker)
         except BaseException:
             _recover(target, marker)
@@ -1537,6 +1557,20 @@ def _publish_copy(target, data) -> Optional[str]:
     return _publish(target, data, _copy_payload, verify)
 
 
+_PENDING_SHARED = ("共享快照正在发布或上次发布中断。请等待其他部署结束，"
+                   "再从源码目录运行 python scripts/wizard_setup.py --deploy 恢复。")
+
+
+def _blocked_connections(selected):
+    """两次重命名之间的临时断链和已移入的未提交候选，都不能作为连接依据。"""
+    snapshot = SKILL_ROOT / ".dist" / "snapshot"
+    linked = [name for name, host in selected if _points_to(host / "auto-skills", snapshot)]
+    if linked and _recovery_issue(snapshot).get("pending"):
+        print_text(f"[!] {'、'.join(linked)}：{_PENDING_SHARED}", file=sys.stderr)
+        return linked
+    return []
+
+
 def connect_agents(agent_names: Optional[List[str]] = None, *, copies_only=False) -> List[str]:
     """只同步命中筛选的根，既有链接保持原样。失败的根不能写成已连接。"""
     connected = []
@@ -1549,20 +1583,32 @@ def connect_agents(agent_names: Optional[List[str]] = None, *, copies_only=False
     if not selected:
         return connected
     if not copies_only:  # 内部副本分发已在顶层操作中提示过。
+        blocked = _blocked_connections(selected)
+        if blocked:
+            CONNECT_FAILURES.extend(blocked)
+            return connected
         _template_notice()
+    snapshot = SKILL_ROOT / ".dist" / "snapshot"
     for name, host in selected:
         if not host.is_dir():
             continue
         target = host / "auto-skills"
         try:
-            with _destination(target) as data:
+            with ExitStack() as guards:
+                # 预检后另一进程仍可发布。沿用全量部署的先快照、后入口顺序，
+                # 只等待已有快照锁，不因为连接旧安装而创建 .dist 或快照守卫。
+                if not copies_only and _points_to(target, snapshot) and not _is_link(snapshot.parent):
+                    guards.enter_context(file_lock(snapshot, timeout=10, existing_only=True))
+                    if _recovery_issue(snapshot).get("pending"):
+                        raise _DeploymentError(_PENDING_SHARED)
+                data = guards.enter_context(_destination(target))
                 if _is_link(target):
                     if copies_only:
                         raise _DeploymentError("目标已成为链接，跳过副本分发")
                     if target.is_dir() and _foreign_link(target):
                         raise _DeploymentError("未知目录链接，已保留现有入口")
                     if (target / "SKILL.md").is_file():
-                        if not _points_to(target, SKILL_ROOT / ".dist" / "snapshot"):
+                        if not _points_to(target, snapshot):
                             raise _DeploymentError("链接指向错误，请运行 --deploy 修复")
                         connected.append(name)
                         continue
@@ -1599,7 +1645,8 @@ def connect_agents(agent_names: Optional[List[str]] = None, *, copies_only=False
             raise RuntimeError("保存失败")
     except Exception as error:
         CONNECT_FAILURES.append(key)
-        print(f"  [-] 连接配置未保存（{type(error).__name__}）", file=sys.stderr, flush=True)
+        detail = f"已连接 {len(connected)} 个入口，请用 --check-deploy 核对。" if connected else ""
+        print_text(f"  [-] 连接配置未保存（{type(error).__name__}）。{detail}", file=sys.stderr)
     return connected
 
 
@@ -1672,6 +1719,63 @@ def _preflight_setup(*, initialize: bool = False):
     return cfg
 
 
+def _setup_links(snapshot):
+    """首次配置只能刷新有部署记录的共享入口，旧版无记录入口交给显式部署处理。"""
+    links = {}
+    for _, host in _selected(None):
+        entry = host / "auto-skills"
+        if not _points_to(entry, snapshot):
+            continue
+        _safe_host(host)
+        data = _record(entry)
+        if (not data.get("id") or data.get("pending") or data.get("checksum") is not None
+                or data["id"] != _identity(entry)):
+            raise _DeploymentError("无法确认客户端链接记录")
+        links[entry] = data
+    return links
+
+
+def _refresh_setup_snapshot() -> bool:
+    """先链接、后首次初始化时，仅补上新生成的基础配置。其他差异必须由用户核对。"""
+    snapshot = SKILL_ROOT / ".dist" / "snapshot"
+    rel = "config/config.yaml"
+    try:
+        if (not (SKILL_ROOT / rel).is_file() or _is_link(snapshot.parent) or _is_link(snapshot)
+                or not snapshot.is_dir() or _is_link(snapshot / "config") or os.path.lexists(snapshot / rel)):
+            return True
+        links = _setup_links(snapshot)
+        if not links:
+            return True
+        data = _preflight_snapshot(snapshot)
+        if (_installer_root(snapshot) != SKILL_ROOT or data.get("pending")
+                or not data.get("checksum") or data.get("id") != _identity(snapshot)):
+            raise _DeploymentError("无法确认共享快照的完整部署记录")
+        with _locked_destination(snapshot):
+            expected = _file_map(SKILL_ROOT)
+            prior = dict(expected)
+            if (prior.pop(rel, None) in (None, "<unreadable>") or _signature(prior) != data["checksum"]
+                    or data != _record(snapshot)):
+                raise _DeploymentError("源码或快照记录还有其他差异")
+
+            def verify_previous(path):
+                # 构建前、切换前、切换后均核对原件，最后一次在写入提交记录之前。
+                if (_is_link(path) or _private_drift(path) or not _disposable(path, data)
+                        or _setup_links(snapshot) != links or _file_map(SKILL_ROOT) != expected):
+                    raise _DeploymentError("快照、客户端链接或源码发生变化")
+
+            verify_previous(snapshot)
+            _shared_notice()
+            verify = partial(_verify_payload, expected=expected, snapshot=True)
+            _publish(snapshot, data, _prepare_snapshot, verify, verify_previous=verify_previous)
+        print_text("[i] 已将首次生成的基础配置同步到共享快照。")
+        return True
+    except (OSError, RuntimeError, ValueError) as error:
+        print_text(f"[!] 基础配置已就绪，共享快照未完成刷新。{_deployment_error(error)}。"
+                   "请在源码目录运行 python scripts/wizard_setup.py --deploy --dry-run，"
+                   "核对原件和备份后再部署并重试 --auto。", file=sys.stderr)
+        return False
+
+
 def run_auto_setup(
     always_nm: bool = True,
     girlfriend_mode: bool = False,
@@ -1689,7 +1793,11 @@ def run_auto_setup(
     print_text("🚀 正在执行 auto-skills 基础配置自动化引导 (v3.0 旗舰版)...")
     print("=" * 72)
 
+    if connect_all_agents and _blocked_connections(_selected(None)):
+        return False
     if _preflight_setup(initialize=True) is None:
+        return False
+    if connect_all_agents and not _refresh_setup_snapshot():
         return False
 
     # 只记录向导负责的键。扫描和连接期间其他进程写入的设置必须保留。
@@ -1710,10 +1818,10 @@ def run_auto_setup(
 
     # 4. 私有 Git 仓库（可选：先提醒，用户同意才建）
     if not private_git:
-        print_text("[*] 私有库（可选）：未启用。它会记录「项目是什么」(PROJECT.md) 与")
-        print_text("    「哪一天做了什么工作」(TIMELINE.md)，是把记忆与时间线带走的唯一通道。")
-        print_text("    要启用：同意后运行  python scripts/wizard_setup.py --init-private-repo")
-        print_text("    不启用：忽略即可，除跨端记忆/时间线外的功能照常使用。")
+        print_text("[*] 私有库是可选功能。本次引导不会建库或推送。")
+        print_text("    运行 python scripts/wizard_setup.py --init-private-repo --dry-run 查看建库计划。")
+        print_text("    确认后去掉 --dry-run 执行，系统会按当前规则提交并尝试推送。")
+        print_text("    记忆同步默认关闭。用 python scripts/sync_evolution.py --plan 核对同步范围。")
     if private_git:
         changes["evolution_vault.private_git_remote"] = private_git
         # 联动同步脚本
@@ -1816,6 +1924,8 @@ def print_status() -> bool:
 def _deployment_preview(args):
     """只读预演。不取文件锁，不做恢复、清理或配置初始化。"""
     print("[预演] 以下操作尚未执行。")
+    if args.connect_agents and _blocked_connections(_selected(args.agent_names)):
+        return 1
     failed = False
     rows = check_deployment(verbose=False, agent_names=args.agent_names)
     # 最后一个客户端改用副本后，正式部署仍会先检查上次共享快照的恢复记录。
@@ -2045,6 +2155,10 @@ def _private_setup_failure(reason) -> str:
         "index-conflict": "请先处理私有仓库的索引冲突",
         "scope-changed": "同步范围已发生变化，请先重新核对计划",
         "target-changed": "远端或目标文件发生变化，请先核对仓库状态",
+        "memory-directory": "记忆目录与私有库的 memory/ 不一致，请核对目录设置",
+        "memory-config-location": "记忆配置位置异常，请保留原件并核对文件和目录链接",
+        "memory-config-unreadable": "请核对记忆配置的位置及读取权限，默认文件为 .evolution/memory/config.yaml",
+        "memory-config-invalid": "请检查记忆配置的 YAML 格式及 sync.enabled（true 或 false），默认文件为 .evolution/memory/config.yaml",
         "gh-create-failed": "请核对 GitHub CLI 登录状态和建库权限",
     }
     if isinstance(reason, str) and reason in hints:
@@ -2098,7 +2212,7 @@ def _run_cli():
     g_set.add_argument("--dry-run", action="store_true",
                        help="预览部署、链接、连接或私有库初始化计划，不执行写入")
     g_set.add_argument("--init-private-repo", action="store_true",
-                       help="同意后自动建立私有库（gh repo create --private）；不加则完全不启用")
+                       help="按当前规则建立私有库并尝试推送，可先加 --dry-run 查看计划")
 
     args = parser.parse_args()
     setting = any((args.always_nm, args.gf_mode, args.set_private_remote is not None))
@@ -2279,13 +2393,20 @@ def _run_cli():
         if not isinstance(_r, dict):
             print("[!] 无法确认私有库初始化结果，请先核对仓库状态。", file=sys.stderr)
             return 1
+        rebuild = ("如需重建，请先备份手动编辑的内容。以下两条命令仅更新本机文件。\n"
+                   "    运行 python scripts/private_repo.py project 重建项目说明。\n"
+                   "    运行 python scripts/private_repo.py timeline --for-sync 按同步开关重建时间线摘要。\n"
+                   "    重建后用 python scripts/sync_evolution.py --plan 预演并核对同步范围。")
         if _r.get("reason") == "dry-run":
             print("[i] 私有库建立计划（尚未执行）")
             print("    1. 检查忽略规则，按需初始化本地 Git 仓库。")
-            print("    2. 更新项目说明和时间线，保留手工维护的内容及已有暂存。")
+            print("    2. 项目说明和时间线仅生成缺失入口，保留现有文件及已有暂存。")
             print("    3. 按同步规则审核并提交，关闭 sync.enabled 时排除 memory/。")
             print("    4. 按需创建私有远端，检查待发布历史后向 origin/main 快进推送。")
+            print(f"    {rebuild}")
             return 0
+        kept = _r.get("preserved_entries")
+        keep_hint = "已有入口原样保留。" + rebuild
         if _r.get("created") is True and _r.get("pushed") is True:
             print("[OK] 私有库已建立并推送")
             # 路径从 private_repo 的常量取：两份入口 2026-12-05 已搬到私有库根目录，
@@ -2293,18 +2414,25 @@ def _run_cli():
             _p_rel = getattr(private_repo, "PROJECT_REL", "PROJECT.md")
             _t_rel = getattr(private_repo, "TIMELINE_REL", "TIMELINE.md")
             print(f"     项目说明: .evolution/{_p_rel}  时间线: .evolution/{_t_rel}")
+            if type(kept) is int and kept > 0:
+                print(f"[i] {keep_hint}")
             return 0
         if _r.get("created") is True:
             # 仓库建好了但没推上去：**不能**说「已建立并推送」。数据此刻只在本机。
             print("[!] 私有库已建立但未推送，请先检查同步计划和远端状态。", file=sys.stderr)
             print("     确认原因并处理后，可重跑 python scripts/private_repo.py init --yes",
                   file=sys.stderr)
+            if type(kept) is int and kept > 0:
+                print(f"[i] {keep_hint}", file=sys.stderr)
             return 1
-        state = "已生成本机提交，私有远端尚未就绪" if _r.get("committed") is True else "私有库未建立"
+        state = "未生成初始化计划" if args.dry_run else "私有库初始化未完成"
+        if _r.get("committed") is True:
+            state = "已生成本机提交，私有远端尚未就绪"
         print(f"[!] {state}。{_private_setup_failure(_r.get('reason'))}", file=sys.stderr)
         return 1
 
     if args.auto:
+        _leave_deployment_cwd(None)
         return 0 if run_auto_setup(
             always_nm=True,
             girlfriend_mode=False,

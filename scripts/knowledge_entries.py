@@ -185,11 +185,17 @@ def _timestamp(value: str) -> datetime:
     return datetime.strptime(value, _TIMESTAMP)
 
 
+def _check_size(data: bytes) -> None:
+    # The canonical JSON ends in LF. A CRLF checkout gets one byte for the
+    # terminator only. Schema validation still rejects extra records or data.
+    if len(data) > MAX_BYTES + int(data.endswith(b"\r\n")):
+        raise KnowledgeError("知识条目超出 32 KiB 上限", "entry_too_large")
+
+
 def _decode(data: bytes, ident: str, state: str) -> dict:
     """Validate size, exact schema, canonical representation, IDs and policy."""
     _validate_id(ident)
-    if len(data) > MAX_BYTES:
-        raise KnowledgeError("文件超出大小限制")
+    _check_size(data)
     try:
         obj = json.loads(data.decode("utf-8"))
         if (not isinstance(obj, dict) or type(obj.get("version")) is not int
@@ -270,16 +276,15 @@ def _record_bytes(path: Path) -> Optional[bytes]:
     """Validate file identity and size before consuming a record, including during replacement."""
     try:
         st = path.lstat()
-        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_BYTES
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_BYTES + 1
                 or getattr(st, "st_reparse_tag", None)):
             raise KnowledgeError("知识条目必须是独立的普通小文件")
         with path.open("rb") as f:
             opened = os.fstat(f.fileno())
             if opened.st_nlink != 1 or not os.path.samestat(st, opened):
                 raise KnowledgeError("读取时知识条目发生变化，请重试")
-            data = f.read(MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
-            raise KnowledgeError("文件超出大小限制")
+            data = f.read(MAX_BYTES + 2)
+        _check_size(data)
         return data
     except FileNotFoundError:
         return None
@@ -287,8 +292,7 @@ def _record_bytes(path: Path) -> Optional[bytes]:
 
 def _write(target: Path, record: dict) -> None:
     raw = _json(record)
-    if len(raw) > MAX_BYTES:
-        raise KnowledgeError("文件超出大小限制")
+    _check_size(raw)
     if _check(target, directory=False):
         raise KnowledgeError("目标条目已存在，已保留两份记录", "revision_conflict")
     with tempfile.NamedTemporaryFile(dir=str(target.parent), prefix=".entry-", suffix=".tmp",
@@ -433,8 +437,9 @@ class KnowledgeStore:
         record = dict(fields, version=2, id=ident, submission_id=uuid.uuid4().hex,
                       state="pending", created_at=_now(), reviewed_at="")
         record["digest"] = _digest(record)
-        if len(_json(record)) > MAX_BYTES:
-            raise KnowledgeError("文件超出大小限制")
+        # The reviewed time has a fixed width and both digests have equal
+        # lengths. A successful preview must leave room for approval.
+        _check_size(_json(dict(record, state="approved", reviewed_at=record["created_at"])))
         if dry_run:
             return {"id": ident, "action": "would_stage"}
         if rejected:

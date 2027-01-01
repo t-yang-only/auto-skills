@@ -1839,19 +1839,47 @@ def main() -> int:
         _names, _tier = _route_auto(_q)
         check(f"r152 安全问句非空：{_q}", bool(_names), (_q, _tier, _names))
 
+    # 模拟 YAML 返回的原始类型。控制默认注入，不得影响用户明确的点名或否决。
+    from unittest.mock import patch
+    for _raw, _want in (("false", False), ("off", False), ("No", False), ("0", False),
+                        (False, False), (0, False), (" YES ", True), ("1", True),
+                        (True, True), (1, True), (None, True)):
+        _cfg = {"nm_skills": {"always_enable_project_ledger": _raw}}
+        with patch.object(ar.config_manager, "load_config", return_value=_cfg):
+            for _q, _expected in (("审查这份变更", _want), ("用 /nm-skills 认领任务", True),
+                                  ("不用 /nm-skills，审查这份变更", False)):
+                _p = ar.build_smart_plan(_q, "full", dry_run=True)
+                _names = [item["skill"] for item in _p["pipeline"]]
+                check(f"协同配置 {_raw!r} {_q}", _p["coordination"]["always_enabled"] is _want
+                      and _names.count("nm-skills") == int(_expected), _names)
+
     # 并行意图仅用于推荐成员。明确要求单人处理或在谈程序的并发行为时不得推荐。
     _parallel = "dispatching-parallel-agents"
     _verify = "verification-before-completion"
     _intent_cases = (
         (_parallel, True, (
-            "3并发进行优化任务", "三路并发推进优化", "分成 3 路并发处理这几项工作",
-            "不用管其他建议，继续 3 并发进行优化任务", "用三路并行，分开处理任务",
+            "2并发进行优化任务", "三路并发推进优化", "分成 3 路并发处理这几项工作",
+            "继续用 3 并发进行回归测试和文档优化任务", "用三路并行，分开处理任务",
+            "分成 4 路并发处理文档优化与回归测试工作", "2 组并发执行集成测试以及文档更新",
+            "2路并发处理单元测试及文档编写", "测试并发行为后，再用三路并发进行回归测试和文档优化",
             "请将开发拆成 3 路并发任务", "让两个代理并发调查并汇总", "用 3 路并行推进优化",
             "分别并行做这三个任务", "同时开几个代理分别做文档和测试",
             "Please use parallel agents for the independent tasks",
+            "三路同时优化这几个模块", "4 并发推进优化任务，不要执行部署", "请并行处理这几个任务",
+            "Dispatch three agents to this issue", "请用三个代理分别修复编译报错",
+            "三个代理分别改三处", "希望三路同时优化，最后由我合并", "让两个 AI 助手分头做测试和文档",
+            "3 路同时处理这个升级任务", "3 并发进行优化任务", "请用三位代理分别写文档和测试",
+            "让三个 Agent 并发排查三处报错", "用 parallel agents 检查为什么程序崩溃",
+            "解释并行任务是什么，随后用 /dispatching-parallel-agents 实际分派",
+            "Please assign three agents to separate tasks", "Use two agents in parallel to review these patches",
+            "Can you use three parallel agents to debug this issue?", "Please review this code using parallel agents",
+            "Please use @dispatching-parallel-agents to debug parallel agents crashing",
         )),
         (_parallel, False, (
             "排查线程并发缺陷", "把并发数设为3", "把并行任务的并发数设为3",
+            "测试并发行为", "优化下载器并发设置", "把下载器设为 3 并发进行下载任务",
+            "3 并发进行下载器压力测试任务", "将线程池调成 4 并发执行回归测试和文档优化任务",
+            "评估 3 并发进行回归测试和文档优化任务的耗时", "先别用三路并发进行回归测试和文档优化",
             "先别并行，三个代理并行做任务", "单人做这些并行任务",
             "不使用 /dispatching-parallel-agents，三路并发推进优化",
             "不要三路并发推进任务，先审查代码", "别帮我开三个并行代理",
@@ -1862,6 +1890,22 @@ def main() -> int:
             "三项互不依赖的任务只由你来做", "不要派其他代理，按顺序完成三个互不依赖的任务",
             "Do not use parallel agents for this task", "Can you explain what parallel agents are?",
             "Parallel agents failed on the queue. Please debug that.",
+            "别并发", "解释为什么不并行", "不想用并行代理，就自己干", "我不希望用并行代理处理任务",
+            "三个代理分别叫什么名字？", "不要真的启动并行代理，只讲流程", "别并发，三个代理分别改三处只是示例",
+            "调整程序，允许并行处理多个任务", "并行处理多个任务时经常卡住", "为什么并行做三个任务时会出错",
+            "给并发执行多个任务的函数补测试", "并发执行多个任务的代码报错了，帮我排查",
+            "如何使用 parallel agents 处理任务", "分析 parallel agents 的调用开销", "并行做这几个任务需要几个代理？",
+            "希望三路同时优化视频的编码参数", "三路同时处理音频和视频",
+            "三路同时播放视频", "让三个代理分别改代码是什么意思", "三路同时优化是怎么实现的",
+            "只用 1 个代理并行处理三个任务", "请单个 agent 执行三个任务，并行处理任务时注意日志",
+            "请写一个程序让三个代理分别处理任务", "改掉三个代理分别改代码时的报错",
+            "Use only one agent, not parallel agents", "Dispatch an agent to this issue",
+            "Please write code to assign three agents to separate tasks",
+            "Never use parallel agents", "Skip @dispatching-parallel-agents for this job",
+            "Parallel agents keep crashing on startup", "Please debug parallel agents in this project",
+            "How can I use parallel agents?", "What would parallel agents do on this task?",
+            "Build a scheduler for parallel agents", "Please write a script that runs three agents in parallel",
+            "Do not assign three agents to separate tasks",
         )),
         (_verify, True, (
             "对当前变更做最终验证", "给本次改动做最后一次验证", "先对这次补丁做最终核验",
@@ -1882,6 +1926,13 @@ def main() -> int:
                 _valid = (_names.count(_name) == int(_want) and len(_names) == len(set(_names))
                           and (_focus == "direct_reply" or _focus in _names))
                 check(f"意图判定 {_mode} {_q}", _valid, (_names, _focus))
+
+    for _mode in ("auto", "fast", "full"):
+        _q = "请用 /code-review 和三个代理分别检查三个独立补丁"
+        _p = ar.build_smart_plan(_q, _mode, dry_run=True)
+        _names = [item["skill"] for item in _p["pipeline"]]
+        check(f"显式点名优先于并行推荐 {_mode}", _p["primary_focus"] == "code-review"
+              and _names.count("code-review") == 1 and (_mode != "full" or _parallel in _names), _names)
 
     for _mode in ("auto", "fast", "full"):
         _p = ar.build_smart_plan("用 /code-review 审查代码，审查后再用 @code-review 复查", _mode, dry_run=True)

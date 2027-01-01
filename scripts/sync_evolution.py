@@ -1633,7 +1633,8 @@ _POLICY_HINTS = {
     "timeline-local": "时间线包含当前关闭同步的数据源。请核对开关后再生成摘要。",
     "link": "只允许单一普通文件。请检查链接、目录联接或重复硬链接。",
     "raw-prompt": "包含原始输入或对话。请另写必要的摘要，保留原件在本机。",
-    "local-path": "检测到本机工作目录或个人主目录。请在共享副本中改用相对路径或环境变量。",
+    "local-path": "检测到本机工作目录或个人主目录。请在共享副本中改用项目内的相对位置或不含本机定位的摘要。",
+    "personal-contact": "检测到个人联系信息。请把原件保留在本机，在共享副本中用称谓代替具体地址。",
     "sensitive": "内容需要脱敏。请先核对并清理准备共享的副本。",
     "diagnostic": "诊断明细不参与同步。请另写不含原始日志的结论。",
     "binary": "只接受 UTF-8 文本，二进制附件请留在本机。",
@@ -1781,6 +1782,8 @@ def print_status(json_output=False) -> int:
         print("  " + _POLICY_HINTS["approval-changed"])
     if "legacy-registry-path" in reasons:
         print("  " + _POLICY_HINTS["legacy-registry-path"])
+    if "personal-contact" in reasons:
+        print("  " + _POLICY_HINTS["personal-contact"])
     if "local-path" in reasons:
         print("  含本机定位的内容已保留在本机。可用 --explain 相对路径 核对单项规则。")
     if "legacy-journal" in reasons:

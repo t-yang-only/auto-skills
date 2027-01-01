@@ -86,6 +86,29 @@ _ROLE_TEXT = re.compile(
     r"""(?:user|assistant|system|developer|tool|用户|助手)\b""")
 _MESSAGE_TEXT = re.compile(r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages)["']?[ \t]*:""")
 # 识别具体个人目录，不把常见示例、变量、URL 路径或系统程序目录当作个人定位。
+# 个人记忆、登记与统计中会出现导出片段和机器定位。技术文档沿用通用检查。
+_RECORD_PROMPT = re.compile(
+    r"""(?im)(?:^|[{\[,])[ \t]*["'](?:prompts?|user[_ -]?prompt)["'][ \t]*:[ \t]*["'\[]""")
+_RECORD_ACTOR = re.compile(
+    r"""(?im)(?:^|[{\[,\-])[ \t]*["']?(?:role|speaker|from)["']?[ \t]*:[ \t]*["']?"""
+    r"""(?:user|assistant|system|tool|developer|human|gpt|用户|助手)\b""")
+_RECORD_BODY = re.compile(r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages|text|value)["']?[ \t]*:""")
+_RECORD_FIELDS = frozenset(("content", "parts", "messages", "text", "value"))
+_RECORD_ROLES = frozenset(("user", "assistant", "system", "tool", "developer", "human", "gpt", "用户", "助手"))
+_RECORD_TAG = re.compile(r"(?is)<(user|assistant|用户|助手)>[^<]+</\1>")
+_RECORD_SPEAKER = re.compile(
+    r"(?im)^[ \t]*(?:(?:[-*>]|#{1,6}|\d{1,4}[.)])[ \t]*){0,3}"
+    r"(?:\|[ \t]*\d{4}-\d\d-\d\d[ \t]*\|[ \t]*)?"
+    r"(?:\[(?:id:[0-9a-f]{4,64}|git[ \t]+[^\]\r\n]{1,128}|"
+    r"(?:\d{4}-\d\d-\d\d[ T]?)?(?:\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?(?:Z|[+-]\d\d:?\d\d)?)?)\][ \t]*){0,4}"
+    r"(?:\*\*)?(user|assistant|human|gpt|用户|助手)(?:\*\*)?[ \t]*(?:[:：]|\r?$)")
+_RECORD_REPLY = re.compile(
+    r"(?i)[ \t](?:\*\*)?(user|assistant|human|gpt|用户|助手)(?:\*\*)?[ \t]*[:：]")
+_HOME_ALIAS = re.compile(
+    r"(?i)(?<![a-z0-9_./-])(?:~|\$(?:HOME|\{HOME\}|env:(?:USERPROFILE|APPDATA|LOCALAPPDATA))"
+    r"|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%)[\\/]")
+_CONTACT = re.compile(r"(?ai)(?<=[\w.+-])@(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,63}(?![a-z0-9_-])")
+
 _HOME_PATH = re.compile(
     r"""(?<![\w./-])(?:file://(?:localhost)?/?)?(?:[a-zA-Z]:[\\/]+(?i:users|documents and settings)[\\/]+"""
     r"""|/(?:home|Users)/)([\w.@+-]+(?: [\w.@+-]+){0,4})(?=[\\/]|$|[\s"'#;,)\]])""")
@@ -106,6 +129,9 @@ _BARE_LOCATION = re.compile(
     r"""[^\r\n\t "'\x60)]+""")
 _PLACEHOLDER_PATH = re.compile(
     r"(?i)^(?:file://)?(?:(?:[a-z]:)?[\\/]+path[\\/]to|/tmp/(?:demo|example|sample|repro))(?:[\\/]|$)")
+_HOME_PLACEHOLDER = re.compile(
+    r"^(?:[a-z]:[\\/](?:Users|Documents and Settings)[\\/]|/(?:Users|home)/)<(?:user|username|用户名)>(?:[\\/]|$)",
+    re.IGNORECASE)
 _ABSOLUTE = re.compile(r"^(?:[a-zA-Z]:[\\/]|/[^/]|\\\\[^\\]|file://)")
 _CONTROLS = re.compile(r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]")
 
@@ -316,26 +342,66 @@ def has_local_locator(text: str, *, technical_examples: bool = False) -> bool:
     return not technical_examples and any(_local_setting(m[0]) for m in _BARE_LOCATION.finditer(text))
 
 
-def _raw_session(text: str) -> bool:
+def _personal_reason(text: str) -> Optional[str]:
+    if "@" in text:
+        for match in _CONTACT.finditer(text):
+            # 公开的 Git SCP 地址有固定 git 用户和后续仓库路径。
+            prefix = text[max(0, match.start() - 4):match.start()]
+            suffix = text[match.end():match.end() + 256]
+            if (re.fullmatch(r"(?:[^a-zA-Z0-9_.+-])?git", prefix)
+                    and re.match(r":[\w.-]+/", suffix)):
+                continue
+            if (text[max(0, match.start() - 9):match.start()] == "ssh://git"
+                    and re.match(r"(?::\d+)?/[\w.-]+/", suffix)):
+                continue
+            return "personal-contact"
+    if "/" in text or "\\" in text:
+        if _HOME_ALIAS.search(text):
+            return "local-path"
+        for match in _BARE_LOCATION.finditer(text):
+            value = match[0]
+            if value.startswith(("../", "..\\")) or _HOME_PLACEHOLDER.match(value):
+                continue
+            if _local_setting(value):
+                return "local-path"
+    return None
+
+
+def _raw_session(text: str, *, personal=False) -> bool:
     if _RAW_TEXT.search(text) or _RAW_FIELD.search(text):
         return True
     if _ROLE_TEXT.search(text) and _MESSAGE_TEXT.search(text):
         return True
-    if "\n" not in text:
+    if personal and ((":" in text and (_RECORD_PROMPT.search(text)
+                                       or (_RECORD_ACTOR.search(text) and _RECORD_BODY.search(text))))
+                     or ("<" in text and _RECORD_TAG.search(text))):
+        return True
+    if "\n" not in text and (not personal or (":" not in text and "：" not in text)):
         return False
     # 一个 User: 参数名或角色标题很常见。只有两方对话都出现才按会话处理。
     first = None
-    for match in _SPEAKER.finditer(text):
-        user = match.group(1).lower() in ("user", "用户")
+    for match in (_RECORD_SPEAKER if personal else _SPEAKER).finditer(text):
+        if personal and text.startswith("# TIMELINE · "):
+            return True
+        user = match.group(1).lower() in ("user", "human", "用户")
+        if personal:
+            # append_daily 会把同次输入里的换行折成空格，仍需识别一行内的双方发言。
+            end = text.find("\n", match.end())
+            for reply in _RECORD_REPLY.finditer(text, match.end(), end if end >= 0 else len(text)):
+                if user != (reply.group(1).lower() in ("user", "human", "用户")):
+                    return True
         if first is not None and user != first:
             return True
         first = user
     return False
 
 
-def _diagnostic(obj, *, technical_examples=True) -> Optional[str]:
+def _diagnostic(obj, *, technical_examples=True, personal=False) -> Optional[str]:
     """原始输入与错误日志只留本机。query_len 等数字统计正常保留。"""
     if isinstance(obj, dict):
+        if (personal and not _RECORD_FIELDS.isdisjoint(obj)
+                and any(str(obj.get(k)).casefold() in _RECORD_ROLES for k in ("role", "speaker", "from"))):
+            return "raw-prompt"
         if {"content", "messages", "parts"}.intersection(obj) and str(obj.get("role")).casefold() in {
                 "user", "assistant", "system", "developer", "tool", "用户", "助手"}:
             return "raw-prompt"
@@ -347,19 +413,21 @@ def _diagnostic(obj, *, technical_examples=True) -> Optional[str]:
                 return "raw-prompt"
             if key in {"error", "errors", "stderr", "traceback", "exception"} and v:
                 return "diagnostic"
-            reason = _diagnostic(v, technical_examples=technical_examples)
+            reason = _diagnostic(v, technical_examples=technical_examples, personal=personal)
             if reason:
                 return reason
     elif isinstance(obj, list):
         for v in obj:
-            reason = _diagnostic(v, technical_examples=technical_examples)
+            reason = _diagnostic(v, technical_examples=technical_examples, personal=personal)
             if reason:
                 return reason
     elif isinstance(obj, str):
-        if _raw_session(obj):
+        if _raw_session(obj, personal=personal):
             return "raw-prompt"
         if has_local_locator(obj, technical_examples=technical_examples):
             return "local-path"
+        if personal:
+            return _personal_reason(obj)
     return None
 
 
@@ -385,7 +453,7 @@ def local_locator(value):
         return False
     text = value.strip()
     return bool(_ABSOLUTE.match(text) or text.startswith(("./", "../", ".\\", "..\\", "~/", "~\\", "//"))
-                or text.lower().startswith("file:"))
+                or _HOME_ALIAS.match(text) or text.lower().startswith("file:"))
 
 
 def legacy_registry_record(row: dict) -> bool:
@@ -466,6 +534,7 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
             return "validator-error"
     try:
         registry = _module("project_registry")
+        personal = rel.startswith(("memory/", "registry/", "stats/")) or rel == "TIMELINE.md"
         if rel.endswith((".jsonl", ".json", ".yaml")):
             if rel.endswith(".yaml"):
                 rows = (yaml_mapping(text),)
@@ -486,7 +555,7 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
                 if summary is not None and summary(row):
                     # 固定事件只有时间、枚举、计数和提交 ID，不含可选正文。
                     continue
-                reason = _diagnostic(row, technical_examples=not match)
+                reason = _diagnostic(row, technical_examples=not match, personal=personal)
                 if reason:
                     return reason
                 if summary is not None:
@@ -496,9 +565,9 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
                     return "sensitive"
             if rel.endswith(".yaml"):
                 # 保留注释的配置文件还需检查原文。
-                return _text_reason(text, registry)
+                return _text_reason(text, registry, personal=personal)
             return None
-        return _text_reason(text, registry)
+        return _text_reason(text, registry, personal=personal)
     except (ValueError, RecursionError, UnicodeError):
         return "invalid-record"
     except ImportError:
@@ -507,11 +576,15 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
         return "validation-error"
 
 
-def _text_reason(text, registry):
-    if _raw_session(text):
+def _text_reason(text, registry, *, personal=False):
+    if _raw_session(text, personal=personal):
         return "raw-prompt"
     if has_local_locator(text, technical_examples=True):
         return "local-path"
+    if personal:
+        reason = _personal_reason(text)
+        if reason:
+            return reason
     # 每一段保留相邻上下文，避免分块边缘截断结构。过长的单行不做近似判断。
     limit = registry._REDACT_MAX_CHARS
     block = ""

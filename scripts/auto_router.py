@@ -721,11 +721,28 @@ _VETO = {
     "dispatching-parallel-agents": (
         _veto_pattern(
             r"(?:并发|并行|互不依赖的)[^，,；;。！!？?\n]{0,10}任务(?:时|后|的){0,2}"
-            r"(?:队列|调度器?|执行器|池|页面|框架|模块|系统|模型|并发数|错误|异常|失败|崩溃|超时|死锁|竞态)"
+            r"(?:(?:经常|偶尔|总是|反复|频繁|一直|会|出现|导致){0,2}"
+            r"(?:报错|错误|异常|失败|崩溃|超时|死锁|竞态|卡住|卡死)"
+            r"|队列|调度器?|执行器|池|页面|框架|模块|系统|模型|并发数|脚本|代码|函数|接口)"
             r"|(?:编写|写|实现|开发|设计|生成)(?:一?[段个份])?(?:脚本|程序|函数|工具|代码)[^，,；;。！!？?\n]{0,6}(?:并发|并行)"
-            r"|(?:什么是|解释|说明|如何理解)[^，,；;。！!？?\n]{0,8}(?:并发|并行|互不依赖的任务|parallel.?agents?)"
-            r"|\b(?:explain|what (?:is|are)|describe)\b.{0,12}parallel.?agents?"
-            r"|\bparallel.?agents?\s+(?:failed|crash(?:ed)?|error|timed out)\b"),
+            r"|(?:分别|分头|路同时)[^，,；;。！!？?\n]{0,12}(?:时|后)的?(?:报错|错误|异常|失败|崩溃|卡住)"
+            r"|(?:下载器|线程池|连接池|并发数)[^，,；;。！!？?\n]{0,6}(?:设为|调成|改成|设成|设置为)\s*\d+\s*并发"
+            r"|(?<!\d)\d+\s*并发\s*(?:进行|执行|处理)(?:(?:文件|批量|数据)?(?:下载|上传)任务"
+            r"|(?:下载器|服务器|接口)?(?:压力测试|负载测试|压测))"
+            r"|(?:脚本|程序|函数|系统|代码)(?:需要|要|里|中)?(?:开启|启动|安排|让)"
+            r"[^，,；;。！!？?\n]{0,10}(?:分别|分头|并行|并发|路同时)"
+            r"|(?:支持|允许|如何|怎么|为什么|为啥|什么是|解释|说明|讨论|分析)[^，,；;。！!？?\n]{0,10}"
+            r"(?:并发|并行|互不依赖的任务|parallel.?agents?|分头|分别|路同时)"
+            r"|(?:并发|并行|分别|分头|路同时)[^，,；;。！!？?\n]{0,12}"
+            r"(?:多少个|需要几个|是什么|什么意思|工作原理|实现逻辑|怎么实现)"
+            r"|(?:可以|能)(?:并发|并行)(?:做|执行|跑|处理)几个任务"
+            r"|(?:只讲|只说|只解释)(?:流程|原理|步骤|方案)"
+            r"|\b(?:explain|describe|discuss|how|why|what|(?:can|could|would)(?!\s+you\b)"
+            r"|(?:script|function|scheduler|code)\s+(?:to|that|for|which))"
+            r"\b[^.,;!?\n]{0,32}\b(?:parallel.?agents?|agents?\s+(?:in\s+parallel|(?:to|work\s+on)\s+(?:separate|independent)))\b"
+            r"|\b(?:debug|fix|analy[sz]e)\s+(?:the\s+)?parallel.?agents?\b"
+            r"|\bparallel.?agents?\s+(?:(?:are|keep|keeps|have)\s+)?"
+            r"(?:fail(?:ed|ing)?|crash(?:ed|ing)?|error|timed out|queue)\b"),
         None,
     ),
     "verification-before-completion": (
@@ -2303,13 +2320,16 @@ def _distinct_named(q: str, names) -> List[str]:
 # 用户明确要求单人或串行处理时，后面描述的“并行任务”只是任务内容。
 # 这类意图只用于筛选推荐，不授权创建代理。
 _PARALLEL_OFF = re.compile(
-    r"(?:不用|不使用|不要|不必|不需要|不许|不准|无需|先别|先不|禁止|请勿|停止|取消|(?<![分特识])别)"
-    r"\s*(?:(?:再|帮我|给我|用|开|让|派|其他|启用|使用|采用|启动|安排|拆成|分成|派出)\s*){0,4}"
-    r"(?:[二两三四五六七八九十几多0-9]+\s*(?:个|路|组)?\s*)?(?:并行|并发|子?代理|agents?|parallel\b)"
+    r"(?:不用|不使用|不要|不必|不需要|不许|不准|不想|不愿|不希望|不打算|无需|先别|先不|禁止|请勿|停止|取消|(?<![分特识])别)"
+    r"\s*(?:(?:再|真的|帮我|给我|用|开|让|派|其他|启用|使用|采用|启动|安排|拆成|分成|派出)\s*){0,4}"
+    r"(?:[二两三四五六七八九十几多0-9]+\s*(?:个|路|组|名|位)?\s*)?(?:并行|并发|同时|分头|子?代理|AI\s*助手|agents?|parallel\b)"
+    r"|(?:不要|不用|先别|先不|暂不)(?:实际|真的)?执行(?=\s*(?:[，,；;。！!？?\n]|$))"
+    r"|(?<!\d)(?:1|一|单)\s*(?:(?:个|名|位)\s*)?(?:子?代理|agent|AI\s*助手)\s*(?:执行|处理|做|完成|并行|并发)"
+    r"|\b(?:(?:only|just)\s+(?:one|1|a\s+single)\s+agent|(?:one|1|single)\s+agent\s+only)\b"
     r"|(?:单人|独自|单独|你自己|一个人|一个代理|单个代理|单代理|串行|按顺序|只由你|仅由你)"
     r"\s*(?:来|独立)?\s*(?:做|完成|执行|处理|推进|模式)"
     r"|(?<!\d)(?:1|一|单)\s*路\s*(?:并发|并行)"
-    r"|\b(?:do\s+not|don['’]t|avoid|without|no)\b(?:\s+[a-z]+){0,3}\s+"
+    r"|\b(?:do\s+not|don['’]t|never|skip|avoid|without|no)\b(?:\s+[a-z0-9]+){0,3}\s+"
     r"[/@]?(?:parallel|dispatching-parallel-agents|agents?)\b", re.I)
 
 
@@ -2678,7 +2698,8 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
     if unavailable:
         selected = [s for s in selected if s["skill"] not in unavailable]
     # 检查是否永远默认启用 nm-skills 协同排他台账 (Flagship Priority)
-    always_nm = config_manager.get_value("nm_skills.always_enable_project_ledger", True)
+    # 字符串 "false"、"off" 等也表示关闭，JSON 中 always_enabled 必须是布尔值。
+    always_nm = config_manager._enabled(config_manager.get_value("nm_skills.always_enable_project_ledger", True))
     # 强制注入也必须尊重显式否决：「不用nm-skills，直接重构这个认证模块」此前会把
     # nm-skills 硬塞回 pipeline，_VETO 形同虚设（agy 第 45 轮 A1）。
     if always_nm and not _vetoed("nm-skills", q, qm) and not _name_vetoed("nm-skills", q, qm):
