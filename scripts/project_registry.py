@@ -3827,10 +3827,21 @@ def _merge_facts(pdir: Path, full: bool = False, *, strict=False) -> Dict[str, A
     }
 
 
+def _view_text(value, *, local=False) -> str:
+    """先核对完整字段再截取摘要。show 本机视图仍可查事件原意。"""
+    text = str(value or "")
+    if not local and text and _policy._diagnostic(text, personal=True):
+        return "（内容保留在本机）"
+    return text
+
+
 def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> str:
+    def field(value):
+        return _view_text(value, local=local)
+
     f = _merge_facts(pdir, full=full)
     top = (f["paths"] or [""])[0] if local else ""
-    display = (f["names"] or [pid])[0]
+    display = field((f["names"] or [pid])[0])
     lines: List[str] = []
     lines.append("# %s（`%s`）" % (display, pid))
     lines.append("")
@@ -3846,7 +3857,7 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
     lines.append("| 身份键 | `project:%s` |" % pid)
     repo = _portable_origin(f["pj"].get("repo") or {})
     lines.append("| Git 远端 | `%s` |" % (repo.get("remote") or "无（本地项目）"))
-    lines.append("| 作用 | %s |" % (f["purpose"] or "**待补充**（用 event --purpose 写一句）")
+    lines.append("| 作用 | %s |" % (field(f["purpose"]) or "**待补充**（用 event --purpose 写一句）")
                  .replace("|", "\\|"))
     lines.append("| 见过它的机器 | %s |" % (", ".join("`%s`" % h for h in f["hosts"]) or "-"))
     lines.append("| 首次 / 最后 | %s / %s |" % (f["first_at"] or "-", f["last_at"] or "-"))
@@ -3862,17 +3873,17 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
         lines.append("| 已推送 | 尚未推送（仅在本地私有库） |")
     if f["last_nm"]:
         lines.append("| 最近认领 | `%s`（%s） |" % (
-            f["last_nm"].get("task_id", "?"), f["last_nm"].get("at", "?")))
+            field(f["last_nm"].get("task_id", "?")), f["last_nm"].get("at", "?")))
     lines.append("")
     lines.append("## 核心要点")
     if f["points"]:
         for p in f["points"]:
-            lines.append("- %s" % p)
+            lines.append("- %s" % field(p))
     else:
         lines.append("- （尚未登记；接手时把你读出来的关键点用 `event --stage note --note` 补上）")
     lines.append("")
     lines.append("## 已知叫法（不同 Agent 用哪个名字都能检索到）")
-    als = [a for a in f["aliases"] if a not in f["names"]]
+    als = [field(a) for a in f["aliases"] if a not in f["names"]]
     lines.append(("- " + "、".join(als)) if als else "- （暂无别名）")
     lines.append("")
     lines.append("## 阶段时间线（最近 15 条）")
@@ -3881,11 +3892,11 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
         lines.append("| 时间 | 阶段 | 行为者 | 说明 |")
         lines.append("| --- | --- | --- | --- |")
         for e in f["events"][-15:]:
-            who = e.get("actor") or (e.get("machine") or {}).get("host", "")
-            desc = e.get("note") or e.get("task") or e.get("result") or ""
+            who = field(e.get("actor") or (e.get("machine") or {}).get("host", ""))
+            desc = field(e.get("note") or e.get("task") or e.get("result") or "")
             if e.get("nm"):
-                desc = ("%s %s" % (desc, e["nm"].get("task_id", ""))).strip()
-            desc = str(desc).replace("|", "\\|")[:120]
+                desc = ("%s %s" % (desc, field(e["nm"].get("task_id", "")))).strip()
+            desc = desc.replace("|", "\\|")[:120]
             lines.append("| %s | `%s` | %s | %s |" % (
                 e.get("at", ""), e.get("stage", ""), who, desc))
     else:
@@ -4427,12 +4438,12 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
     rows = sorted(projects, key=lambda p: _ts_key(p.get("last_at")), reverse=True)
     for pj in rows[:300]:
         # 渲染入口也复用同一清洗：本函数是公开 API，不能假定调用方已经洗过。
-        name = _redact(str((pj.get("names") or [pj.get("pid", "")])[0]), 120)
+        name = _view_text(_redact(str((pj.get("names") or [pj.get("pid", "")])[0])))
         # 入口兜底：本函数是公开 API，调用方可能直接喂未清洗的 project 字典
         # （`rebuild()` 内部先过 `_sanitize_project_fields` 才安全），`purpose` 同样要过
         # 同一套脱敏，否则凭据会直接渲染进 summary.md（agy 第二十一轮非阻断观察 5）。
         purpose = _shorten(
-            _redact(str(pj.get("purpose") or ""), 400).replace("|", "\\|"), 60)
+            _view_text(_redact(str(pj.get("purpose") or ""))).replace("|", "\\|"), 60)
         stages = pj.get("stages") or {}
         last_stage = ""
         if stages:

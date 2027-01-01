@@ -112,6 +112,72 @@ class OfflineChecks(unittest.TestCase):
             self.assertEqual(len(worker_ids), jobs)
             self.assertEqual([r["suite"] for r in json.loads(out.getvalue())["results"]], displayed)
 
+    def _part_fixture(self, behavior="pass"):
+        self.add_suite("private_sync_policy", f"""
+import os, sys, unittest
+from pathlib import Path
+
+class Mini(unittest.TestCase):
+    def verify(self, n):
+        self.assertEqual(os.environ['GIT_ALLOW_PROTOCOL'], 'file')
+        self.assertTrue(os.environ['AUTO_SKILLS_SYNC_DISABLE'])
+        if len(sys.argv) > 1:
+            self.assertEqual(sys.argv[1], '--offline-part')
+            self.assertEqual(n % int(sys.argv[3]), int(sys.argv[2]))
+        marker = Path.home() / str(n)
+        marker.touch(exist_ok=False)
+        {behavior}
+
+for n in range(7):
+    setattr(Mini, 'test_' + str(n), lambda self, n=n: self.verify(n))
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['--offline-part']:
+        from run_checks import run_unittest_part
+        sys.exit(run_unittest_part(sys.modules[__name__], sys.argv[2:]))
+    unittest.main(verbosity=2)
+""")
+
+    def test_parallel_unittest_parts_preserve_suite_order_and_all_cases(self):
+        self._part_fixture()
+        self.add_suite("before", "pass")
+        for jobs in (1, 2, 3):
+            with self.subTest(jobs=jobs):
+                result = self.invoke("--jobs", jobs, "--suite", "before", "--suite", "private_sync_policy")
+                self.assertEqual((result["total"], result["passed"]), (2, 2))
+                self.assertEqual([r["suite"] for r in result["results"]], ["before", "private_sync_policy"])
+                item = result["results"][1]
+                if jobs > 1:
+                    self.assertEqual((item["parts"], item["cases"]), (jobs, 7))
+                else:
+                    self.assertNotIn("parts", item)
+                self.assertNotIn("digest", str(item))
+
+    def test_parallel_part_error_beats_skips_and_all_problem_logs_remain(self):
+        self._part_fixture("if n in (1, 4): self.skipTest('missing fixture')")
+        row = self.invoke("--jobs", 3, code=3)["results"][0]
+        self.assertEqual((row["parts"], row["exit_code"], row["reason"]), (3, 3, "partial"))
+        self._part_fixture("if n == 1: self.skipTest('missing fixture')\n"
+                           "        if n == 2: self.fail('private-value')")
+        result = self.invoke("--jobs", 3, "--log-dir", self.logs, code=1)
+        row = result["results"][0]
+        self.assertEqual((result["total"], result["failed"], row["reason"]), (1, 1, "suite_failed"))
+        self.assertEqual(len(row["logs"]), 2)
+        self.assertIn("private-value", (self.logs / row["log"]).read_text(encoding="utf8"))
+        self.assertEqual(set(row["logs"]), {p.name for p in self.logs.iterdir()})
+
+    def test_partitioned_suite_cannot_pass_with_missing_or_different_members(self):
+        self._part_fixture("pass")
+        script = self.root / "scripts/_test_private_sync_policy.py"
+        original = script.read_text(encoding="utf8")
+        for replacement in ("range(7 if sys.argv[2] == '1' else 8)", "range(0)"):
+            with self.subTest(members=replacement):
+                script.write_text(original.replace("range(7)", replacement), encoding="utf8")
+                report = self.invoke("--jobs", 2, code=1)
+                self.assertEqual((report["total"], report["failed"]), (1, 1))
+        self.add_suite("private_sync_policy", "from run_checks import run_unittest_part\nprint('ok')")
+        report = self.invoke("--jobs", 2, code=1)
+        self.assertEqual(report["results"][0]["reason"], "part_incomplete")
+
     def test_single_file_cli_uses_utf8_for_json_and_honors_explicit_text_encoding(self):
         self.add_suite("example", "print('ok')")
         for codec in ("ascii:strict", "gbk:strict", "utf-16", ""):

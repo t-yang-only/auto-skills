@@ -15,6 +15,8 @@ python -B scripts/auto_router.py route --mode full --dry-run "重新设计跨模
 
 查看 `task_tier` 和选出的成员。若清单缺少某个可选项，先核对 [成员表](capability-map.md) 及所需程序。预览不会替你运行技能，执行时按需读取相应的 `SKILL.md`。正式路由可能触发首次配置、项目登记和同步。收到 `preview: true` 时先处理 `recovery_hint` 中的提示。
 
+如果要查询的文字本身以选项开头，请把命令选项写在 `--` 之前。例如 `python -B scripts/auto_router.py route --dry-run -- --list` 会把 `--list` 当作文字交给路由。
+
 要让多个助手分工，写明各自能独立处理的任务。例如“让两个助手分别补导出测试和更新说明”。“排查并发导出请求报错”描述的是程序问题，单凭“并发”一词不会要求拆分工作。预览里推荐了并行协作技能，也需要先确认当前宿主能启动助手，划清可改动的文件和最终负责合并的人。
 
 ## 2. 接手已有项目
@@ -39,7 +41,7 @@ python -B scripts/nm_register.py check-file --root ../my-project --files src/exp
 
 ### 项目较大时先看源码范围
 
-项目认知索引（AOCI）记录代码对象、它们之间的关系、对外接口和容易忽略的约束。`probe` 会给出扫描方式、源码规模和是否建议建索引。`status` 可核对各卷是否存在。`aoci_inventory.py` 是内部扫描模块，命令行入口在 `auto_router.py aoci`。
+项目认知索引（AOCI）记录代码对象、它们之间的关系、对外接口和容易忽略的约束。完整路由的自动提示只读取足以判断是否达标的有效源码，显示已经核实的下界。`probe` 会给出扫描方式、整个项目的源码规模和是否建议建索引。`status` 可核对各卷是否存在。`aoci_inventory.py` 是内部扫描模块，命令行入口在 `auto_router.py aoci`。
 
 ```sh
 python -B scripts/auto_router.py aoci probe --root ../my-project --json
@@ -119,6 +121,8 @@ python -B scripts/auto_router.py install-skill --list
 python -B scripts/auto_router.py install-skill --status
 python -B scripts/auto_router.py install-skill --add ../export-check --target custom --dry-run
 ```
+
+每次调用只选一种操作。不要把列表、扫描、安装和卸载混在同一条命令中。`--scan` 会检查两类工具，不接受 `--target`。
 
 `custom` 面向本机私有扩展。`public` 会改动公共工具区，需要代码审查。正式纳管前检查技能的来源、使用许可、文件清单和会执行的命令。`--no-push` 可抑制本次私有技能纳管触发的推送。卸载会删目录，先用 `--remove 名称 --dry-run` 核实。若状态提示操作中断，请保留事务记录和备份。
 

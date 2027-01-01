@@ -1358,9 +1358,13 @@ def _claim_locked(agent_dir: Path, locks_dir: Path, tid: str, task_name: str,
     started = now_str()
     holder = None
     lease_id = None
+    files_label = ",".join(file_list) or "无"
+    matched = None
     if continuing:
         holder = current.get("holder_id")
-        started = current.get("claimed_at") or started
+        matched = _update_row(lines, holder, tid, {3: task_name, 6: files_label})
+        # 补发租约仍属于同一轮任务。旧锁未记开始时间时，沿用本轮登记的时间。
+        started = _task_start_time(current.get("claimed_at"), matched[10] if matched else None) or started
         lease_id = current.get("lease_id")
     elif current:
         # 过期重领和强制接管都开始新的工作轮次，旧行只结案，不改写历史。
@@ -1375,8 +1379,7 @@ def _claim_locked(agent_dir: Path, locks_dir: Path, tid: str, task_name: str,
         "claimed_at": started, "expires_at": _format_expiry(expiry), "expires_at_ts": expiry,
         "lease_id": lease_id, "status": "IN_PROGRESS", "files": file_list,
     }
-    files_label = ",".join(file_list) or "无"
-    if not continuing or not _update_row(lines, holder, tid, {3: task_name, 6: files_label}):
+    if not matched:
         lines.append(_format_row([holder, tid, client, task_name, "待实施", "无", files_label,
                                   "nm-skills", "无", "nm_register", started, "", "进行中"]))
     _apply_changes({reg: _register_text(lines), target: json.dumps(info, ensure_ascii=False, indent=2)},

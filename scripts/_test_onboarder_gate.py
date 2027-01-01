@@ -210,6 +210,16 @@ def transaction_checks(root: Path):
               ok is False and not nested_root.exists() and snapshot() == original)
         check("H10 不允许用 registry.json 作为技能目录名",
               add(tool_name="registry.json") is False and snapshot() == original)
+        with contextlib.redirect_stderr(io.StringIO()):
+            check("H10b 空源、显式空名和错误目标不能回落到私有技能",
+                  not quiet(to.add_external_tool, "", auto_push_private=False)[0]
+                  and not add(tool_name="") and not add(target="other")
+                  and not quiet(to.remove_tool, "revision", target="other", auto_push_private=False)[0]
+                  and snapshot() == original)
+        check("H10c Win32 路径别名与合法目录名可区分",
+              all(to._windows_alias(n) for n in ("sample.", "sample..", "sample ", "NUL", "aux.txt", "COM1.md"))
+              and not any(to._windows_alias(n) for n in (".", "..", "sample.1", "compile", "COM10", "alpha-beta")))
+
 
         index.write_bytes(b"{incomplete")
         invalid = snapshot()
@@ -438,6 +448,40 @@ def interrupted_checks(root: Path):
     base = root / ".evolution" / "custom_skills"
     target = make_skill(base, "sample", body="# original\n")
     before = (target / "SKILL.md").read_bytes()
+    # 操作冲突与空值必须在创建目录、写锁或台账前失败，不能让 --list 意外执行覆盖或删除。
+    before_options = inventory()
+    rejected = (
+        ("--list", "--remove", "sample"), ("--remove", "sample", "--list"),
+        ("--list", str(src)), ("--list", "--add", str(src)),
+        ("--remove", "sample", "--add", str(src)), ("--remove", "sample", str(src)),
+        ("--scan", "--remove", "sample"), ("--scan", "--add", str(src)),
+        ("--list", "--scan"), ("--scan", "--target", "public"),
+        ("--add", ""), ("--remove", ""), ("",), ("--add", str(src), "--name", ""),
+        ("--remove", "sample", "--remove", "other"), ("--add", str(src), "--add", "other"),
+        ("--remove", "sample", "--target", "public", "--target", "custom"),
+        ("--remove", "sample", "--name", "other"), ("--name", "other"), ("--no-push",),
+    )
+    for i, args in enumerate(rejected):
+        cmd = (direct,) if i % 2 else routed
+        result = run(*cmd, *args)
+        check(f"I1a 冲突操作或空参数 {i + 1} 拒绝且不写入",
+              result.returncode == 2 and inventory() == before_options)
+    if os.name == "nt":
+        for i, args in enumerate((("--remove", "sample."), ("--add", str(src), "--name", "sample."),
+                                  ("--remove", "sample.."), ("--add", str(src) + "."),
+                                  ("--add", str(src), "--name", "NUL.txt"))):
+            cmd = (direct,) if i % 2 else routed
+            result = run(*cmd, *args, "--no-push")
+            check(f"I1b Windows 目录别名 {i + 1} 不得指向已有技能",
+                  result.returncode == 1 and inventory() == before_options)
+    for i, args in enumerate((("--add", str(src), str(src), "--dry-run"),
+                              (str(src), "--name", "demo.v2", "--category", "verify", "--dry-run"),
+                              ("--add", str(src), "--target", "custom", "--dry-run"),
+                              ("--remove", "sample", "--target", "custom", "--dry-run"))):
+        cmd = (direct,) if i % 2 else routed
+        result = run(*cmd, *args)
+        check(f"I1c 单一有效操作 {i + 1} 仍可预览且不写入",
+              result.returncode == 0 and inventory() == before_options)
     assert run(direct, "--scan").returncode == 0
     crashed = run("-c", """
 import sys, os

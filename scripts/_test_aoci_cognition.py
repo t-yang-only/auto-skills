@@ -97,6 +97,44 @@ def _extended_tests():
                     files, origin = inv.scan_source_files(root)
                     check("Git 文件入口与子目录均尊重忽略范围 " + root.name,
                           origin == "git" and set(files) == {extra, repo / "src/tracked.py"}, (files, origin))
+        samples = base / "自动提示"
+        samples.mkdir()
+        for i in range(90):
+            (samples / f"file-{i:03}.py").write_text("v = 1\n\npass\n", encoding="utf8")
+        (samples / "binary.py").write_bytes(b"value\x00")
+        (samples / "private.py").write_text("do_not_scan\n" * 500, encoding="utf8")
+        (samples / "omit.py").write_text("ignore\n" * 500, encoding="utf8")
+        cfg = {"scope": {"extra_excludes": ["omit.py"]}}
+        with mock.patch.object(cog, "_get_cognition_config", return_value=cfg):
+            for thresholds, expected in (
+                    ({"source_files": 7}, 7), ({"code_lines": 11}, 6),
+                    ({"source_bytes": 1, "min_files_for_bytes": 4}, 4)):
+                cfg["thresholds"] = thresholds
+                with mock.patch.object(inv, "_measure", wraps=inv._measure) as measure:
+                    hint = cog.check_project_cognition_need(samples, quick=True)
+                check("达到阈值停止读取源码 " + str(thresholds), bool(
+                    hint and hint.get("lower_bound") and hint["metrics"]["source_files"] == expected
+                    and hint["metrics"]["code_lines"] == expected * 2
+                    and expected <= measure.call_count <= expected + 1), (hint, measure.call_count))
+                full = cog.check_project_cognition_need(samples)
+                check("完整查询与提示使用相同选择规则 " + str(thresholds), bool(
+                    full and not full.get("lower_bound") and full["metrics"]["source_files"] == 90
+                    and full["metrics"]["code_lines"] == 180 and full["metrics"]["skipped_files"] == 1))
+            cfg["thresholds"] = {"source_files": 1000}
+            check("低于阈值时不建议建档", cog.check_project_cognition_need(samples, quick=True) is None)
+            cfg["thresholds"] = {"source_files": 0}
+            check("无效阈值不给出肯定提示", cog.check_project_cognition_need(samples, quick=True) is None)
+            cfg["thresholds"] = {"source_files": 3}
+            listing = b"file-000.py\x00file-000.py\x00binary.py\x00omit.py\x00private.py\x00"
+            response = subprocess.CompletedProcess([], 0, listing)
+            with mock.patch.object(inv, "_git_root", return_value=samples), \
+                    mock.patch.object(inv.subprocess, "run", return_value=response):
+                check("合并中的重复 Git 路径不重复计数", cog.check_project_cognition_need(
+                    samples, quick=True) is None)
+                response.returncode = 1
+                with mock.patch.object(inv.os, "walk") as walk:
+                    check("Git 清单失败不退回目录扫描", cog.check_project_cognition_need(
+                        samples, quick=True) is None and not walk.called)
         cog.init_aoci_volumes(project)
         code = project / "aoci.code.txt"
         meta = project / "aoci.meta.txt"

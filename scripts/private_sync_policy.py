@@ -29,6 +29,7 @@ ISOLATION_ENVS = (
     "AUTO_SKILLS_REGISTRY_DIR", "AUTO_SKILLS_MEMORY_DIR", "AUTO_SKILLS_KNOWLEDGE_DIR",
     "KNOWLEDGE_BASE_REGISTRY", "KNOWLEDGE_BASE_BRIDGE_CFG",
 )
+TIMELINE_LOCAL_MARK = "<!-- private-sync: local-only -->"
 MEMORY_EXCLUDE_MARK = "# auto-skills: memory/ 跨端同步关闭时的本机排除（由 sync_evolution.py 维护）"
 # 旧版两行块继续识别。新版本仅在前一行原本没有换行时标记补入的分隔符，
 # 这样移除块后可恢复该行的原字节。用户自写的单行 memory/ 永不移除。
@@ -513,6 +514,8 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
         return "binary"
     if rel.startswith("registry/") and rel.endswith(".md") and legacy_registry_markdown(text):
         return "legacy-registry-path"
+    if rel == "TIMELINE.md" and TIMELINE_LOCAL_MARK in text:
+        return "timeline-local"
     if rel == "TIMELINE.md" and scope and text.startswith("# TIMELINE · "):
         # 含日记正文的旧时间线在关闭记忆同步后也须排除。
         for enabled, source in ((scope.memory, "daily"), (scope.sync_stats, "stats"),
@@ -919,11 +922,18 @@ def inspect(root: Path, scope: Scope, *, tracked=True) -> Plan:
         plan.excluded[reason] += 1
         plan.protected.add(rel)
     if tracked:
+        decisions = None
         for record in _records(_git(root, "ls-files", "--stage", "-z")[1]):
             mode, _, rel = record.partition("\t")
             reason = path_reason(rel, scope)
             if not mode.startswith(("100644 ", "100755 ")):
                 reason = reason or "link"
+            # 撤回中断时，原批准稿可能仍与 HEAD 一致。只看决定文件是否存在，
+            # 不读已提交稿或决定正文。正常撤回已选中的删除不算受阻。
+            if not reason and rel.startswith("knowledge/approved/") and rel not in plan.selected:
+                if decisions is None:
+                    decisions = _decisions_folder(root)
+                reason = _decision_reason(root, rel, decisions=decisions)
             if reason:
                 plan.tracked_excluded[reason] += 1
     return plan
@@ -975,7 +985,13 @@ def explain(root: Path, relative: str, *, memory_enabled=None) -> dict:
     result["staged"] = _staged(flags)
     if flags[0] == "D":
         result["tracked"] = True
+    approved = bool(APPROVED.fullmatch(rel))
+    if approved:
+        result.update(_approval_history(root, scope, plan.head, rel, indexed))
     if not modes and not pending:
+        if approved and source_issue == "missing" and (decision := _decision_reason(root, rel)):
+            result["reason"] = decision
+            return result
         issue = _memory_filter_issue(root) if rel.startswith("memory/") and not source_issue else ""
         result["reason"] = source_issue or issue or "ignored"
         return result
@@ -985,15 +1001,32 @@ def explain(root: Path, relative: str, *, memory_enabled=None) -> dict:
     return result
 
 
-def _decision_reason(root, rel):
+def _decisions_folder(root):
+    folder = root / "knowledge" / "decisions"
+    try:
+        for path in (folder.parent, folder):
+            st = path.lstat()
+            if _link(st):
+                return None, "link"
+            if not stat.S_ISDIR(st.st_mode):
+                return None, "decision-unreadable"
+    except FileNotFoundError:
+        return None, None
+    except OSError:
+        return None, "decision-unreadable"
+    return folder, None
+
+
+def _decision_reason(root, rel, *, decisions=None):
     match = APPROVED.fullmatch(rel)
     if not match:
         return None
-    marker = root / "knowledge" / "decisions" / (match.group(1) + ".json")
+    folder, issue = decisions if decisions is not None else _decisions_folder(root)
+    if folder is None:
+        return issue
     try:
-        for path in (marker.parent.parent, marker.parent, marker):
-            if _link(path.lstat()):
-                return "link"
+        if _link((folder / (match[1] + ".json")).lstat()):
+            return "link"
     except FileNotFoundError:
         return None
     except OSError:
@@ -1078,7 +1111,7 @@ def _last_event_fingerprint(data: bytes) -> str:
     return ""
 
 
-def _approval_errors(root: Path, versions: dict) -> Counter:
+def _approval_errors(root: Path, versions: dict, *, index_records=None) -> Counter:
     """逐项核对未发布的批准版本。仅推送现时工作区和暂存区仍认可的正文。
 
     同一 ID 重新提议时本机撤回标记会消失。旧提交仍含旧版本，所以不能只查
@@ -1088,8 +1121,10 @@ def _approval_errors(root: Path, versions: dict) -> Counter:
     if not versions:
         return blocked
     staged = {}
-    raw = _git(root, "ls-files", "--stage", "-z", "--", "knowledge/approved")[1]
-    for record in _records(raw):
+    if index_records is None:
+        raw = _git(root, "ls-files", "--stage", "-z", "--", "knowledge/approved")[1]
+        index_records = _records(raw)
+    for record in index_records:
         meta, sep, rel = record.partition("\t")
         if not sep:
             raise PolicyError("invalid-git-index")
@@ -1169,6 +1204,50 @@ def _check_changes(root, scope, entries, selected=None, *, reviewed=None, approv
     return blocked
 
 
+_HISTORY_LOG = ("log", "--topo-order", "--no-notes", "--no-show-signature", "--no-renames", "-z")
+
+
+def _history_changes(root, revisions, *, approval_path=None):
+    # 单项说明必须遍历合并前的版本，但只能把指定条目的路径和对象交给校验器。
+    extra = ("--full-history",) if approval_path else ()
+    paths = (approval_path,) if approval_path else ()
+    raw = _git(root, *_HISTORY_LOG, *extra, "--format=", "--raw", "--no-abbrev", "-m", "--root",
+               "--no-ext-diff", "--no-textconv", revisions, "--", *paths)[1]
+    for entry in _raw_entries(raw):
+        if approval_path and entry[0] != approval_path:
+            raise PolicyError("path-mismatch")
+        yield entry
+
+
+def _approval_history(root, scope, head, rel, indexed):
+    """用本地引用说明单项变更。工作区选中与整仓历史是否可发布分别报告。"""
+    result = {"history_scope": "approved-path", "history_changes": 0, "incoming_changes": 0,
+              "history_reasons": {}, "incoming_reasons": {}}
+    base = _reference(root, "refs/remotes/origin/main")
+    if base == head:
+        return result
+    incoming = not head
+    if head and base:
+        _, raw = _git(root, "merge-base", head, base, allow=(0, 1))
+        ancestor = raw.strip().decode("ascii", "replace")
+        if ancestor not in (head, base):
+            result["history_reasons"] = {"remote-diverged": 1}
+            return result
+        incoming = ancestor == head
+    newer, older = (base, head) if incoming else (head, base)
+    revisions = older + ".." + newer if older else newer
+    entries = list(_history_changes(root, revisions, approval_path=rel))
+    if entries:
+        versions = None if incoming else {}
+        blocked = _check_changes(root, scope, entries, approvals=versions)
+        if versions:
+            blocked.update(_approval_errors(root, versions, index_records=indexed))
+        side = "incoming" if incoming else "history"
+        result[side + "_changes"] = len(entries)
+        result[side + "_reasons"] = dict(blocked)
+    return result
+
+
 def history(root: Path, scope: Scope, head: str, base: str, *, _reviewed=None,
             _incoming=False) -> dict:
     """审查的是远端将收到的所有变更，不能只看首尾差异或最后一条提交。"""
@@ -1181,8 +1260,7 @@ def history(root: Path, scope: Scope, head: str, base: str, *, _reviewed=None,
         result.update(history_blocked=True, history_reasons={"remote-diverged": 1})
         return result
     revisions = base + ".." + head if base else head
-    log_args = ("log", "--topo-order", "--no-notes", "--no-show-signature", "--no-renames", "-z")
-    messages = _records(_git(root, *log_args, "--format=%H%x00%B", revisions, "--")[1])
+    messages = _records(_git(root, *_HISTORY_LOG, "--format=%H%x00%B", revisions, "--")[1])
     if not messages or len(messages) % 2:
         raise PolicyError("invalid-git-history")
     blocked = Counter()
@@ -1194,11 +1272,9 @@ def history(root: Path, scope: Scope, head: str, base: str, *, _reviewed=None,
             _reviewed["receipt_only"] = False
         if payload_reason("COMMIT_MESSAGE", messages[i+1].encode()):
             blocked["commit-message"] += 1
-    raw = _git(root, *log_args, "--format=", "--raw", "--no-abbrev", "-m", "--root",
-               "--no-ext-diff", "--no-textconv", revisions, "--")[1]
     approvals = None if _incoming else {}
-    blocked.update(_check_changes(root, scope, _raw_entries(raw), reviewed=_reviewed,
-                                  approvals=approvals))
+    blocked.update(_check_changes(root, scope, _history_changes(root, revisions),
+                                  reviewed=_reviewed, approvals=approvals))
     if approvals:
         blocked.update(_approval_errors(root, approvals))
         if _reviewed is not None:

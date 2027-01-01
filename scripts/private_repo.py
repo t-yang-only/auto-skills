@@ -79,6 +79,7 @@ _DETAIL_DAYS = 10
 # 最近一次生成失败的原因（init 据此给出准确的 reason，而不是一律 unsafe-target）
 _LAST_ERROR = ""
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ROUTE_LABEL = re.compile(r"\w[\w.-]{0,127}")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 # 与 sync_evolution 同一口径：任一隔离变量生效就说明是测试/临时环境，不许产生真实副作用。
 # `AUTO_SKILLS_NOTICE_STATE` 不在其中——它是「显式指定状态文件」的测试入口，
@@ -626,32 +627,30 @@ def build_project(*, _generated=None) -> Optional[Path]:
 
 
 # ── TIMELINE.md：某天做了什么工作 ───────────────────────────────────────────
-def _daily_entries(mem: Path, day: str, limit: int = 12, *, sync_scope=None) -> Tuple[List[str], int]:
-    """当天的工作条目（按 `§` 切，取每条的**首行**），返回 (条目首行, **有内容的**条数)。
-
-    以前是「取文件前 5 个非空行」：一天写了 8-9 条时会静默丢掉后 4 条，
-    而时间线正是用来看「那天到底做了什么」的，丢条目等于把功能抹掉一半。
-    现在：读文件也过落点围栏（日报被换成硬链时不把层外文本读进来）、
-    剥 BOM、并且只把**真有正文**的条目计数——只有标题的空日报不该冒充 1 条。
-    """
+def _daily_entries(mem: Path, day: str, limit: int = 12, *, sync_scope=None) -> Tuple[List[str], int, bool]:
+    """返回首行、有效条数，以及摘要中是否含应保留在本机的内容。"""
+    rel = "memory/daily/%s.md" % day
     if sync_scope is not None:
-        # 先验证整篇日记再摘行。否则对话、私人地址被截到第一行后，语境可能已丢失。
-        rel = "memory/daily/%s.md" % day
-        withheld = ["当天有日记，正文保留在本机。"], 0
+        withheld = ["当天有日记，正文保留在本机。"], 0, False
         if policy.path_reason(rel, sync_scope):
             return withheld
         reason, raw = policy._disk_bytes(mem.parent, rel)
-        if reason or policy.payload_reason(rel, raw, sync_scope):
+        if reason:
             return withheld
-        text = raw.decode("utf-8-sig")
     else:
         p = am._landing("daily/%s.md" % day)
         if p is None or not p.exists():
-            return [], 0
+            return [], 0, False
         try:
-            text = p.read_text(encoding="utf-8", errors="replace")
+            with open(p, "rb", opener=checked_jsonl_opener) as stream:
+                raw = stream.read()
         except OSError:
-            return [], 0
+            return [], 0, False
+    # 先核对同一份完整源字节。跨机版只给出占位，本机版完整保留并标注不可同步。
+    local_only = bool(policy.payload_reason(rel, raw, sync_scope))
+    if local_only and sync_scope is not None:
+        return withheld
+    text = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     # 旧日志按 § 分隔，新版 append_daily 则按每行的 - [HH:MM] 分隔。
     parts = am.split_entries(text) or ([text] if text.strip() else [])
     entries = (entry for part in parts
@@ -680,7 +679,7 @@ def _daily_entries(mem: Path, day: str, limit: int = 12, *, sync_scope=None) -> 
             break
         if first:
             heads.append(first[:120])
-    return heads[:limit], len(heads)
+    return heads[:limit], len(heads), local_only and bool(heads)
 
 
 def _ledger_days(paths: List[Path], route: bool = False, *, for_sync=False):
@@ -710,7 +709,7 @@ def _ledger_days(paths: List[Path], route: bool = False, *, for_sync=False):
                             if not isinstance(name, str) or not name:
                                 continue
                             # 历史账本可能把详情当作技能名。共享摘要只展示短标签，次数仍按路由计。
-                            if for_sync and not re.fullmatch(r"\w[\w.-]{0,127}", name):
+                            if for_sync and not _ROUTE_LABEL.fullmatch(name):
                                 continue
                             bucket[name] = bucket.get(name, 0) + 1
         except OSError:
@@ -759,9 +758,11 @@ def build_timeline(max_days: int = 60, *, sync_scope=None, for_sync=False, _gene
         "| --- | --- | --- |",
     ]
     cache: Dict[str, Tuple[List[str], int]] = {}
+    local_only = False
     for day in days:
-        heads, n_ent = (_daily_entries(mem, day, sync_scope=sync_scope)
-                        if day in daily_days else ([], 0))
+        heads, n_ent, private_text = (_daily_entries(mem, day, sync_scope=sync_scope)
+                                      if day in daily_days else ([], 0, False))
+        local_only = local_only or private_text
         cache[day] = (heads, n_ent)
         n_led = route_counts.get(day, 0)
         if heads:
@@ -782,6 +783,8 @@ def build_timeline(max_days: int = 60, *, sync_scope=None, for_sync=False, _gene
         n_led = route_counts.get(day, 0)
         names = name_counts.get(day, {})
         top = sorted(names, key=lambda name: (-names[name], name))[:3]
+        if sync_scope is None and any(not _ROUTE_LABEL.fullmatch(name) for name in top):
+            local_only = True
         n_ops = op_counts.get(day, 0)
         if not heads and not n_led and not n_ops:
             continue
@@ -803,6 +806,10 @@ def build_timeline(max_days: int = 60, *, sync_scope=None, for_sync=False, _gene
     if omitted:
         lines[2:3] = ["> 自动生成。已按本机同步设置省去 " + "、".join(omitted) + " 数据。",
                       *("<!-- private-sync: omit-" + source + " -->" for source in omitted)]
+    if local_only:
+        lines[2:2] = [policy.TIMELINE_LOCAL_MARK,
+                      "> 时间线含本机专用内容。请先备份手动编辑，按需运行 "
+                      "python scripts/private_repo.py timeline --for-sync 重建可预演的摘要。"]
     lines += ["---", ""]
     if (for_sync or _generated is not None) and _checked_scope(snapshot[0].parent) != sync_scope:
         raise policy.PolicyError("scope-changed")

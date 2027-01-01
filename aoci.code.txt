@@ -40,7 +40,7 @@ _test_r12_hardening.py[TQ5L]: F:验证协调锁回收、特殊任务标识、异
 _test_registry.py[TQ5L]: F:验证路由清单、成员说明、文档目录与数量一致性 | R:skill_contract, skill_catalog | A:脚本自检 | S:-
 _test_registry_redact.py[TQ5L]: F:验证项目登记的敏感字段处理及超限保护 | R:project_registry | A:脚本自检 | S:-
 _test_router_routes.py[TQ5L]: F:验证多语言任务描述下的技能选择、否定意图和档位 | R:auto_router | A:脚本自检 | S:-
-_test_run_checks.py[TQ7M]: F:验证验收工具的发现、隔离、进程退出和跳过报告 | R:run_checks | A:脚本自检 | S:使用独立微型项目，不递归运行全套测试
+_test_run_checks.py[TQ7L]: F:验证验收工具的发现、隔离、进程退出和跳过报告 | R:run_checks | A:脚本自检 | S:使用独立微型项目，不递归运行全套测试
 _test_runtime_helpers.py[TQ5L]: F:验证配置、运行期辅助函数和只读降级的跨模块契约 | R:config_manager, auto_router, runtime_io | A:脚本自检 | S:-
 _test_silent_failures.py[TQ5S]: F:验证失败分支是否提供必要诊断 | R:runtime_io | A:脚本自检 | S:-
 _test_skill_usage.py[TQ5M]: F:验证内部派发记录、读取与汇总 | R:skill_usage | A:脚本自检 | S:-

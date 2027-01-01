@@ -2728,12 +2728,13 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
     # AOCI-CODE 全局认知地图状态感知 (非阻塞，纯只读)
     try:
         aoci_cognition = _sibling("aoci_cognition")
-        cog_need = aoci_cognition.check_project_cognition_need(Path.cwd())
+        cog_need = aoci_cognition.check_project_cognition_need(Path.cwd(), quick=True)
         if cog_need and not cog_need.get("has_cognition"):
             m = cog_need.get("metrics", {})
             notes.append(
-                f"[AOCI 认知地图] 当前代码规模已达中大型标准（{m.get('source_files', 0)} 个源码文件 / {m.get('code_lines', 0)} 行代码），"
-                "建议通过 `python scripts/auto_router.py aoci init` 建立 AOCI 全局认知索引。"
+                f"[AOCI 认知地图] 已达到建档阈值，至少有 {m.get('source_files', 0)} 个有效源码文件，"
+                f"已读取 {m.get('code_lines', 0)} 行非空代码。"
+                "完整统计可运行 `python scripts/auto_router.py aoci probe`，建档使用 `aoci init`。"
             )
     except Exception as exc:
         _warn_optional("项目认知检查", exc)
@@ -3020,6 +3021,11 @@ def _cli_connect_agents() -> int:
     if issue:
         return _write_error("connect-agents", issue)
     wizard_setup = _sibling("wizard_setup")
+    # Apply the wizard's structural checks before either installation or
+    # cleanup. A parseable document can still contain invalid host settings.
+    wizard_setup._use_source_config()
+    if wizard_setup._preflight_setup() is None:
+        return 1
     wizard_setup.CONNECT_FAILURES.clear()
     wizard_setup.connect_agents()
     _fails = list(wizard_setup.CONNECT_FAILURES)
@@ -3222,11 +3228,13 @@ def main():
         return _subcommand(command)
 
     ap = _route_parser()
-    args = ap.parse_intermixed_args(argv)
-    # 前缀不参与复杂度计算。-- 之后的文本按字面量保留。
-    before_sep = argv[:argv.index("--")] if "--" in argv else argv
-    if args.query[:1] == ["route"] and "route" in before_sep:
+    # Python 3.10/3.11 的 parse_intermixed_args 可能再次解析开头的 -- 后的参数。
+    # 先分开字面尾段，只有选项区里的 route 才是可选命令前缀。
+    split = argv.index("--") if "--" in argv else len(argv)
+    args = ap.parse_intermixed_args(argv[:split])
+    if args.query[:1] == ["route"]:
         args.query.pop(0)
+    args.query.extend(argv[split + 1:])
     if args.list:
         sys.exit(cmd_list())
     query = " ".join(args.query)

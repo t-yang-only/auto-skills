@@ -1615,7 +1615,8 @@ _POLICY_HINTS = {
     "knowledge-busy": "知识审核正在进行。请等审核或撤回完成后重新预览，再重试。",
     "knowledge-lock-unavailable": "无法锁定审批记录。请确认知识模块可用及知识目录正常，再重试。",
     "not-approved": "条目内容或标识未通过审批校验。请用知识库工具复核条目。",
-    "withdrawn": "该条目已有撤回记录。请用知识库工具核对撤回进度。",
+    "withdrawn": ("该条目已有撤回或拒绝标记。请运行 python scripts/auto_router.py kb audit "
+                  "--project 项目标识 --json 核对本机审批状态，保留原记录。"),
     "approval-changed": ("待推历史包含已变更或不再批准的知识版本。请核对当前审批、工作区、"
                          "暂存区及尚未发布的每个提交。旧正文仍在历史中，自动推送已暂停。"),
     "memory-off": "记忆同步尚未启用。确认有跨设备需求后再设置 memory/config.yaml 的 sync.enabled。",
@@ -1630,7 +1631,9 @@ _POLICY_HINTS = {
     "runtime": "运行状态、缓存、临时文件与备份只留本机。",
     "derived-cache": "派生缓存留在本机，其他设备按需重建。",
     "generated-index": "自动生成的工具索引只留本机，请检查对应技能文件。",
-    "timeline-local": "时间线包含当前关闭同步的数据源。请核对开关后再生成摘要。",
+    "timeline-local": ("时间线包含仅限本机的内容或已关闭同步的数据源。请先备份手动编辑，"
+                       "再运行 python scripts/private_repo.py timeline --for-sync 重建并用 "
+                       "python scripts/sync_evolution.py --plan 预演。"),
     "link": "只允许单一普通文件。请检查链接、目录联接或重复硬链接。",
     "raw-prompt": "包含原始输入或对话。请另写必要的摘要，保留原件在本机。",
     "local-path": "检测到本机工作目录或个人主目录。请在共享副本中改用项目内的相对位置或不含本机定位的摘要。",
@@ -1694,6 +1697,21 @@ def print_explanation(relative: str, json_output=False) -> int:
     if reason == "not-allowed":
         category = relative.replace("\\", "/").removeprefix("./").split("/", 1)[0]
         report["hint"] = _SCOPE_HINTS.get(category, report["hint"])
+    if report.get("history_scope") == "approved-path":
+        # selected 只说明工作区资格。单条历史不能替代整个仓库的推拉审核。
+        if report["history_reasons"]:
+            blocker = next(iter(report["history_reasons"]))
+            detail = "待推历史受阻（%s），整仓同步将暂停。" % blocker
+        elif report["incoming_reasons"]:
+            blocker = next(iter(report["incoming_reasons"]))
+            detail = "待收历史受阻（%s），整仓快进将暂停。" % blocker
+        elif report["incoming_changes"]:
+            detail = "本机记录的待收历史包含此项。"
+        elif report["history_changes"]:
+            detail = "本机待推历史包含此项。"
+        else:
+            detail = "本机没有记录到此项的待收或待推变更。"
+        report["history_hint"] = detail + "仅核对此项的本地引用，未连接远端。请用 --plan 检查整仓。"
     if memory_issue:
         report["memory_issue"] = memory_issue
         report["hint"] = ("" if reason == "memory-off" else report["hint"] + " ") + _POLICY_HINTS[memory_issue]
@@ -1701,6 +1719,8 @@ def print_explanation(relative: str, json_output=False) -> int:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
         print(f"[{reason}] {report['hint']}", file=sys.stdout if report["ok"] else sys.stderr)
+        if report.get("history_hint"):
+            print(report["history_hint"])
         if report.get("tracked") and not report.get("selected") and reason != "clean":
             print("此项已被 Git 跟踪。同步策略不撤销跟踪，也不修改暂存和历史。")
     return 0 if report["ok"] else 1
@@ -1780,8 +1800,12 @@ def print_status(json_output=False) -> int:
         print("  " + _POLICY_HINTS["local-memory-index"])
     if "approval-changed" in reasons:
         print("  " + _POLICY_HINTS["approval-changed"])
+    if "withdrawn" in reasons:
+        print("  " + _POLICY_HINTS["withdrawn"])
     if "legacy-registry-path" in reasons:
         print("  " + _POLICY_HINTS["legacy-registry-path"])
+    if "timeline-local" in reasons:
+        print("  " + _POLICY_HINTS["timeline-local"])
     if "personal-contact" in reasons:
         print("  " + _POLICY_HINTS["personal-contact"])
     if "local-path" in reasons:

@@ -307,7 +307,51 @@ def _save_log(folder: Path, name: str, data: bytes) -> str:
     return Path(path).name
 
 
-def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None) -> dict:
+def run_unittest_part(module, arguments: list[str]) -> int:
+    """Called only from an isolated, explicitly partitionable unittest suite."""
+    import hashlib
+    import unittest
+
+    def members(suite):
+        for entry in suite:
+            if isinstance(entry, unittest.TestSuite):
+                yield from members(entry)
+            else:
+                yield entry
+
+    index, count = map(int, arguments)
+    if count not in (2, 3) or not 0 <= index < count:
+        return 1
+    tests = list(members(unittest.defaultTestLoader.loadTestsFromModule(module)))
+    names = [case.id() for case in tests]
+    if not names or len(set(names)) != len(names):
+        return 1
+    # Stride over the same ordered collection in each child. Verify the
+    # collection across children as well as the actual number run locally.
+    digest = hashlib.sha256(json.dumps(names).encode("utf-8")).hexdigest()
+    chosen = tests[index::count]
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(chosen))
+    if not result.wasSuccessful() or result.testsRun != len(chosen):
+        return 1
+    print(f"CHECKS_PART {index}/{count} {len(names)} {result.testsRun} {digest}", flush=True)
+    return 0
+
+
+def _part_proof(data: bytes, part: tuple[int, int]):
+    index, count = part
+    pattern = rb"(?m)^CHECKS_PART (\d)/(\d) (\d{1,8}) (\d{1,8}) ([a-f0-9]{64})\r?$"
+    rows = re.findall(pattern, data)
+    if len(rows) == 1:
+        i, n, total, ran, digest = rows[0]
+        size = int(total)
+        if ((int(i), int(n)) == part and size
+                and int(ran) == len(range(index, size, count))):
+            return size, digest
+    return None
+
+
+def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None,
+            part: tuple[int, int] | None = None) -> dict:
     start = time.perf_counter()
     module = SELFTEST_SOURCES.get(name, name)
     script = Path("scripts") / f"_test_{module}.py"
@@ -328,7 +372,9 @@ def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None) -> dict:
             with tempfile.TemporaryDirectory(prefix="as-") as folder:
                 root, env = _fixtures(Path(folder), files, name)
                 cmd = [sys.executable, "-B", "-X", "utf8", "-c", _ENTRY, str(script)]
-                if name == "failover":
+                if part is not None:
+                    cmd += ["--offline-part", str(part[0]), str(part[1])]
+                elif name == "failover":
                     cmd.append("--offline")
                 elif name == DISCOVERY_SELFTEST:
                     cmd.append("--selftest")
@@ -343,6 +389,13 @@ def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None) -> dict:
         code, reason = 1, "fixture_error:" + type(exc).__name__
     result = {"suite": name, "exit_code": code, "child_code": rc,
               "reason": reason, "seconds": round(time.perf_counter() - start, 3)}
+    if part is not None:
+        result["_start"] = start
+        result["_end"] = time.perf_counter()
+        result["_proof"] = _part_proof(data, part)
+        if code != 1 and not result["_proof"]:
+            result["exit_code"] = code = 1
+            result["reason"] = reason = "part_incomplete"
     if code and (hints := _hints(data)):
         result["hints"] = hints
     if code and log_dir is not None:
@@ -350,6 +403,26 @@ def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None) -> dict:
             result["log"] = _save_log(log_dir, name, data or (reason + "\n").encode("utf-8"))
         except (OSError, CheckError):
             result["exit_code"], result["reason"] = 1, "log_unavailable"
+    return result
+
+
+def _combine(rows: list[dict]) -> dict:
+    if len(rows) == 1:
+        return rows[0]
+    # A failure takes priority over a skip, even if it was submitted later.
+    first = min(rows, key=lambda row: (1, 3, 0).index(row["exit_code"]))
+    result = {k: v for k, v in first.items() if not k.startswith("_")}
+    result["parts"] = len(rows)
+    result["seconds"] = round(max(r["_end"] for r in rows) - min(r["_start"] for r in rows), 3)
+    receipts = {r["_proof"] for r in rows}
+    if len(receipts) == 1 and None not in receipts:
+        result["cases"] = next(iter(receipts))[0]
+    elif result["exit_code"] != 1:
+        result.update(exit_code=1, reason="part_incomplete")
+    if hints := sorted({hint for row in rows for hint in row.get("hints", [])}):
+        result["hints"] = hints
+    if logs := [r["log"] for r in rows if "log" in r]:
+        result["logs"] = logs
     return result
 
 
@@ -389,7 +462,7 @@ def main(argv=None) -> int:
     select = ap.add_mutually_exclusive_group()
     select.add_argument("--suite", action="append", metavar="NAME", help="指定套件名，可重复使用")
     select.add_argument("--quick", action="store_true", help="快速检查关键功能，套件名可用 --quick --list 查看")
-    ap.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1, help="同时运行的套件数，默认 1")
+    ap.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1, help="同时运行的测试进程数，默认 1。私有库套件支持分组运行")
     ap.add_argument("--json", action="store_true", help="输出机器可读摘要")
     ap.add_argument("--log-dir", type=Path, help="仅为失败或跳过的套件保留本地日志，默认自动清理")
     try:
@@ -405,9 +478,16 @@ def main(argv=None) -> int:
         files = snapshot(ROOT) if names else {}
         log_dir = Path(os.path.abspath(args.log_dir)) if args.log_dir else None
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-            pending = {name: pool.submit(run_one, name, files, log_dir)
-                       for name in _submission_order(names, args)}
-            results = [pending[name].result() for name in names]
+            pending = {}
+            for name in _submission_order(names, args):
+                if (args.jobs > 1 and name == "private_sync_policy" and shutil.which("git")
+                        and b"from run_checks import run_unittest_part" in files.get(
+                            Path("scripts/_test_private_sync_policy.py"), b"")):
+                    pending[name] = [pool.submit(run_one, name, files, log_dir, (i, args.jobs))
+                                     for i in range(args.jobs)]
+                else:
+                    pending[name] = [pool.submit(run_one, name, files, log_dir)]
+            results = [_combine([job.result() for job in pending[name]]) for name in names]
         report = _summary(results, args.jobs, time.perf_counter() - start)
     except (CheckError, OSError) as exc:
         reason = str(exc) if isinstance(exc, CheckError) else type(exc).__name__
@@ -423,7 +503,11 @@ def main(argv=None) -> int:
         for item in results:
             label = {0: "PASS", 1: "FAIL", 3: "SKIP"}[item["exit_code"]]
             extra = "" if not item["exit_code"] else " " + item["reason"]
-            if "log" in item:
+            if "cases" in item:
+                extra += f" {item['parts']} 组，共 {item['cases']} 项"
+            if "logs" in item:
+                extra += " " + " ".join(item["logs"])
+            elif "log" in item:
                 extra += " " + item["log"]
             print(f"[{label}] {item['suite']} {item['seconds']:.2f}s{extra}")
         for hint in sorted({h for row in results for h in row.get("hints", [])}):

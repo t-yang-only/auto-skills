@@ -59,12 +59,16 @@ def _get_cognition_config() -> Dict[str, Any]:
         return {}
 
 
-def _scan(root: Path, cfg: Dict[str, Any]) -> Tuple[List[Path], str]:
+def _scope_options(cfg: Dict[str, Any]) -> Dict[str, Any]:
     scope = cfg.get("scope")
     if not isinstance(scope, dict):
         scope = {}
-    return inv.scan_source_files(root, extra_extensions=scope.get("extra_source_extensions"),
-                                 extra_excludes=scope.get("extra_excludes"))
+    return {"extra_extensions": scope.get("extra_source_extensions"),
+            "extra_excludes": scope.get("extra_excludes")}
+
+
+def _scan(root: Path, cfg: Dict[str, Any]) -> Tuple[List[Path], str]:
+    return inv.scan_source_files(root, **_scope_options(cfg))
 
 
 def _lines(path: Path) -> Iterator[str]:
@@ -334,10 +338,12 @@ def verify_cognition_assets(project_root: Path) -> Tuple[bool, List[str]]:
     return not issues, issues
 
 
-def check_project_cognition_need(project_root: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+def check_project_cognition_need(project_root: Optional[Path] = None, *,
+                                 quick: bool = False) -> Optional[Dict[str, Any]]:
     """
     供 auto_router 等核心调度器调用的轻量级感知接口。
-    若达到规模阈值且缺少 AOCI 认知，返回引导建档信息；否则返回 None。
+    已建档时返回标记。缺少索引且达到阈值时返回建档建议，否则返回 None。
+    quick=True 只判断是否应提示，lower_bound 表示累计到达标时的实测下界。
     """
     cfg = _get_cognition_config()
     mode = cfg.get("mode", "advisory")
@@ -347,23 +353,31 @@ def check_project_cognition_need(project_root: Optional[Path] = None) -> Optiona
     try:
         root = inv.resolve_project_root(str(project_root) if project_root else None)
         if is_aoci_initialized(root):
-            return {
-                "has_cognition": True,
-                "project_root": str(root),
-                "code_entries_count": _entry_count(root),
-            }
-        status = read_project_cognition_status(root)
-
-        # 规模达标但未建立索引
-        if status.get("scale_status") == "eligible":
-            return {
+            result = {"has_cognition": True, "project_root": str(root)}
+            if not quick:
+                result["code_entries_count"] = _entry_count(root)
+            return result
+        thresholds = cfg.get("thresholds") or {}
+        if quick:
+            files, authority = inv.iter_source_files(root, **_scope_options(cfg))
+        else:
+            files, authority = _scan(root, cfg)
+        if authority == "unavailable":
+            return None
+        metrics = inv.calculate_metrics(files, root, stop_at=thresholds if quick else None)
+        status, reasons = inv.evaluate_thresholds(metrics, thresholds)
+        if status == "eligible":
+            result = {
                 "has_cognition": False,
-                "scale_status": "eligible",
-                "project_root": status["project_root"],
-                "reasons": status["reasons"],
-                "metrics": status["metrics"],
+                "scale_status": status,
+                "project_root": str(root),
+                "reasons": reasons,
+                "metrics": metrics,
                 "recommendation": "项目规模已达中大型标准，建议建立 AOCI 认知索引 (python scripts/aoci_cognition.py init) 以建立全局认知地图。"
             }
+            if quick:
+                result["lower_bound"] = True
+            return result
     except Exception:
         pass
 

@@ -19,6 +19,8 @@ python scripts/nm_register.py board --root ../my-project
 
 Bash 下用 `export AUTO_SKILLS_SYNC_DISABLE=1` 设置相同开关。旧版本可能没有新增查询选项，先在独立的源码目录中预演新版。已有本地改动时请在独立分支或工作目录合并，保留未提交文件和暂存区。不要用整个下载包覆盖现有安装。
 
+旧任务补发租约时，锁中缺失的开始时间会从同一任务、同一持有者的进行中登记行读取。无法核实的历史记录会保留。旧脚本可能留下重复的进行中行或未记录的释放事件，当前占用请以 `board` 为准。
+
 ## 准备源码
 
 干净的 Git 克隆可以在确认分支与上游后使用快进更新。出现分歧时停下来核对本地改动。已有部署保留的 `.evolution/`、`agent_word/`、`.dist/` 和另行安装的依赖均应独立处理。
@@ -48,6 +50,8 @@ python scripts/run_checks.py --jobs 3 --json
 ```
 
 `run_checks.py` 只运行项目中的离线测试。各套件使用临时 HOME、测试配置、临时数据库和本地 Git 身份。请只在信任的代码上运行，临时目录和网络限制用于防止误操作。`--list` 可查看当前可用套件，`--suite` 可重复使用。出现失败时用 `--log-dir` 指定本地诊断目录，分享日志前先检查内容。
+
+`--jobs 2` 和 `--jobs 3` 会将耗时较长的私有库测试分到独立的临时副本中，共用同一个并发上限。每个进程独立发现完整用例，分组后复核实际执行数和各组清单的一致性。结果仍按一个套件汇总。`parts` 表示分组数，`cases` 表示核对过的用例总数。任何一组失败或缺失都不能算作全套通过。`logs` 列出各组保留的异常日志，`log` 指向主要问题。使用 `--jobs 1` 可以顺序复核。
 
 ```sh
 python scripts/run_checks.py --suite private_sync_policy --suite knowledge_entries --suite vector_store --jobs 3
@@ -106,6 +110,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 
 用 `--explain` 核对单个文件，路径从私有库根目录算起。例如 `config.yaml` 或 `knowledge/approved/ENTRY_ID.json`。也可运行 `python scripts/auto_router.py sync-private --explain config.yaml --json`。`path_allowed` 表示所在路径符合规则，`selected` 表示本轮是否选中，`reason` 和 `hint` 说明原因及处理办法。`content_checked` 为假时并未检查正文。`tracked` 为真而 `selected` 为假很常见，例如文件已跟踪且没有变化，或历史文件已改为仅限本机。
 
+启用批准知识同步后，指定已批准条目的 `--explain` 还会按该路径核对本机已有的 Git 历史。`history_scope` 为 `approved-path` 时，`history_changes` 和 `incoming_changes` 表示两端对应路径的变化数。`history_reasons`、`incoming_reasons` 和 `history_hint` 用于排查版本变化或撤回。`selected` 仅说明当前工作区是否选中该文件。整批能否同步请结合 `--plan` 判断，引用信息都来自本机，不会在预演时刷新远端。
+
 当 `reason` 为 `memory-off` 时，请同时查看 `memory_issue`。没有这个字段通常表示本机未启用记忆同步。若有这个字段，先看 `hint`，逐项核对记忆目录、配置文件位置、读取权限、UTF-8 编码和 `sync.enabled` 的布尔值，再重新预演。配置无法确认时会保留本机文件，跳过记忆入库。
 
 ### 如何理解全库预览
@@ -153,6 +159,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 | 按当前同步开关重建用于复核的时间线 | `python scripts/private_repo.py timeline --for-sync` |
 
 用于同步的时间线会先检查整篇日记，再提取摘要。日记含有原始会话、具体联系方式或本机路径时，摘要只提示当天有日记，原文仍保留在本机。记忆同步关闭时，日记不会加入共享摘要。
+
+旧版本的摘要可能只留下原文前半段，无法据此判断完整来源是否适合共享。现有文件不会自动改写。备份维护过的项目材料后，可用 `python scripts/project_registry.py rebuild` 从现有记录重建项目摘要，再按需重建用于同步的时间线。保留完整本机记录时可用 `python scripts/project_registry.py show --pid PROJECT_ID` 核对原始项目。
 
 随后运行 `python scripts/sync_evolution.py --explain TIMELINE.md --json` 核对单项，再用 `--plan --json` 核对整批选择。即使选择了 `--for-sync`，实际文件仍须通过准入检查。
 

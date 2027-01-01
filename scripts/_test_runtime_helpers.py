@@ -235,11 +235,141 @@ class AtomicConfig(unittest.TestCase):
         self.assertEqual(self.base.read_bytes(), before)
 
     @unittest.skipUnless(cm.yaml, "需要 PyYAML")
-    def test_warm_cache_cannot_hide_unreadable_layers_from_a_deferred_update(self):
+    def test_existing_config_edits_only_detach_changed_alias_branches(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        for layer in (self.base, self.target):
+            with self.subTest(layer=layer.parent.name):
+                self.base.write_bytes(b"base_value: present\n")
+                self.target.write_bytes(b"private_value: present\n")
+                layer.write_bytes(b"services:\n  first: &shared\n    options: {enabled: true, label: 'on'}\n"
+                                  b"    scopes: [local]\n  second: *shared\n  third: *shared\n  last: *shared\n")
+                original = self.base.read_bytes()
+
+                def extend(scopes):
+                    scopes.append("extra")
+                    return scopes
+
+                self.assertTrue(cm.update_value("services.first.scopes", extend))
+                self.assertTrue(cm.update_values({"services.first.options.enabled": False,
+                                                  "services.second.options.label": "off"}))
+                services = cm._read_override_mapping()["services"]
+                self.assertEqual(services["first"], {"options": {"enabled": False, "label": "on"},
+                                                      "scopes": ["local", "extra"]})
+                self.assertEqual(services["second"], {"options": {"enabled": True, "label": "off"},
+                                                       "scopes": ["local"]})
+                self.assertEqual(services["third"], {"options": {"enabled": True, "label": "on"},
+                                                      "scopes": ["local"]})
+                self.assertIs(services["third"], services["last"])
+                self.assertEqual(self.base.read_bytes(), original)
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_shared_service_overrides_keep_distinct_inherited_defaults(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        self.base.write_bytes(b"services:\n  a: {name: first}\n  b: {name: second}\n")
+        self.target.write_bytes(b"services:\n  a: &shared {enabled: true}\n  b: *shared\n")
+        self.assertTrue(cm.set_value("extra", 1))
+        self.assertEqual(cm._read_override_mapping()["services"], {
+            "a": {"name": "first", "enabled": True}, "b": {"name": "second", "enabled": True}})
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_explicitly_saved_settings_avoid_rewriting_unchanged_yaml(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        self.base.write_bytes(b"inherited: true\n")
+        original = b"# keep this local comment\nsaved: [false, 'on', null]\nblank: null\n"
+        self.target.write_bytes(original)
+        before = cm._file_sig(self.target)
+        with patch.object(cm, "_atomic_config_write", side_effect=AssertionError("unexpected write")):
+            self.assertTrue(cm.update_values({"saved": [False, "on", None], "blank": None}))
+            self.assertTrue(cm.update_value("saved", lambda previous: list(previous)))
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(cm._file_sig(self.target), before)
+        # False == 0，但二者在 YAML 中类型不同。继承值也要允许显式固定。
+        self.assertTrue(cm.set_value("saved", [0, "on", None]))
+        self.assertIs(type(cm._read_override_mapping()["saved"][0]), int)
+        self.target.write_bytes(original)
+        self.assertTrue(cm.set_value("inherited", True))
+        self.assertIs(cm._read_override_mapping()["inherited"], True)
+
+    def _edit_preserving_signature(self, path, replacement):
+        before, st = cm._file_sig(path), path.stat()
+        self.assertEqual(len(replacement), st.st_size)
+        path.write_bytes(replacement)
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(cm._file_sig(path), before)
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_warm_write_reloads_same_signature_edits_and_preserves_bad_files(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        for layer in (self.base, self.target):
+            for changed in (b"service: 2\n", b"service: [\n"):
+                with self.subTest(layer=layer.parent.name, malformed=b"[" in changed):
+                    self.base.write_bytes(b"public: true\n")
+                    self.target.write_bytes(b"local: true\n")
+                    layer.write_bytes(b"service: 1\n")
+                    cm.invalidate_config_cache()
+                    self.assertEqual(cm.get_value("service"), 1)
+                    self._edit_preserving_signature(layer, changed)
+                    before = self.target.read_bytes()
+                    modifier = Mock(return_value=True)
+                    with redirect_stderr(io.StringIO()):
+                        ok = cm.update_value("another", modifier)
+                    if b"[" in changed:
+                        self.assertFalse(ok)
+                        modifier.assert_not_called()
+                        self.assertEqual(layer.read_bytes(), changed)
+                        self.assertEqual(self.target.read_bytes(), before)
+                    else:
+                        self.assertTrue(ok)
+                        modifier.assert_called_once_with(None)
+                        self.assertEqual(cm._read_override_mapping()["service"], 2)
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_external_edit_during_callback_or_atomic_replace_prevents_overwrite(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        write = cm._atomic_config_write
+        for layer in (self.base, self.target):
+            for when in ("modifier", "replace", "unchanged"):
+                with self.subTest(layer=layer.parent.name, when=when):
+                    self.base.write_bytes(b"base_value: 1\n")
+                    self.target.write_bytes(b"local_value: 1\n")
+                    original = self.target.read_bytes()
+                    name = "base_value" if layer == self.base else "local_value"
+                    replacement = (name + ": 2\n").encode("ascii")
+
+                    def edit(previous):
+                        if when != "replace":
+                            self._edit_preserving_signature(layer, replacement)
+                        return previous if when == "unchanged" else 3
+
+                    def replace(*args, **kwargs):
+                        if when == "replace":
+                            self._edit_preserving_signature(layer, replacement)
+                        return write(*args, **kwargs)
+
+                    with patch.object(cm, "_atomic_config_write", side_effect=replace), \
+                            redirect_stderr(io.StringIO()) as err:
+                        self.assertFalse(cm.update_value("local_value", edit))
+                    self.assertIn("更新期间配置发生变化", err.getvalue())
+                    self.assertEqual(layer.read_bytes(), replacement)
+                    if layer == self.base:
+                        self.assertEqual(self.target.read_bytes(), original)
+                    self.assertEqual(cm.get_value(name), 2)
+                    self.assertFalse(list(self.target.parent.glob("*.tmp")))
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_warm_cache_cannot_hide_unreadable_layers_from_an_update(self):
+        from contextlib import nullcontext
+
         self.base.parent.mkdir()
         self.target.parent.mkdir()
         read = cm._read_config_text
-        for denied in (self.base, self.base.with_name("config.example.yaml"), self.target):
+        for denied, deferred in ((self.base, True), (self.base.with_name("config.example.yaml"), True),
+                                 (self.target, True), (self.base, False), (self.target, False)):
             denied.write_text("local: valid\n", encoding="utf-8")
 
             def stop(path, *args, **kwargs):
@@ -247,7 +377,8 @@ class AtomicConfig(unittest.TestCase):
                     raise PermissionError("sensitive-marker")
                 return read(path, *args, **kwargs)
 
-            with self.subTest(file=denied.name), cm.preserve_missing_base():
+            context = cm.preserve_missing_base() if deferred else nullcontext()
+            with self.subTest(file=denied.parent.name, deferred=deferred), context:
                 cm.load_config()
                 originals = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
                 with patch.object(cm, "_read_config_text", side_effect=stop), redirect_stderr(io.StringIO()) as err:
@@ -1467,6 +1598,46 @@ class RouterCLI(unittest.TestCase):
                 self.router.main()
             self.assertEqual(raised.exception.code, 4)
 
+    def test_literal_route_tail_cannot_dispatch_subcommands_or_change_options(self):
+        cases = (
+            (["--dry-run", "--", "--deploy"], "--deploy", "auto"),
+            (["--dry-run", "--", "--help"], "--help", "auto"),
+            (["--dry-run", "--", "--version"], "--version", "auto"),
+            (["--dry-run", "--", "--list"], "--list", "auto"),
+            (["--dry-run", "--", "route", "-m", "fast"], "route -m fast", "auto"),
+            (["--dry-run", "--", "--", "--"], "-- --", "auto"),
+            (["route", "-m", "fast", "--dry-run", "--", "--mode=full"], "--mode=full", "fast"),
+            (["--dry-run", "route", "说明", "--", "--", "-x"], "说明 -- -x", "auto"),
+            (["--", "--list"], "--list", "auto"),
+            (["--", "setup", "--deploy"], "setup --deploy", "auto"),
+            (["--", "claim", "--task-id", "sample"], "claim --task-id sample", "auto"),
+            (["route", "--mode", "full", "--", "--dry-run"], "--dry-run", "full"),
+        )
+        for args, query, mode in cases:
+            dry = "--dry-run" in args[:args.index("--")]
+            with self.subTest(args=args), patch.object(sys, "argv", ["router", *args]), \
+                    patch.object(self.router, "_ensure_setup", return_value=None) as setup, \
+                    patch.object(self.router, "_subcommand", side_effect=AssertionError("subcommand")), \
+                    patch.object(self.router, "cmd_list", side_effect=AssertionError("listing")), \
+                    patch.object(self.router, "_dispatch_route", return_value=0) as run, \
+                    patch.object(self.router, "_preview_route", return_value=0) as preview, \
+                    self.assertRaises(SystemExit) as stopped:
+                self.router.main()
+            self.assertEqual(stopped.exception.code, 0)
+            self.assertTrue(self.router._json_output(args))
+            (preview if dry else run).assert_called_once_with(query, mode)
+            (run if dry else preview).assert_not_called()
+            self.assertEqual(setup.call_count, int(not dry))
+
+    def test_delegate_receives_original_separator_and_tail(self):
+        calls = []
+        args = ["--json", "--", "--help", "--dry-run"]
+        usage = Mock()
+        usage.main.side_effect = lambda: calls.append(sys.argv[1:]) or 3
+        with patch.dict(sys.modules, {"skill_usage": usage}), patch.object(sys, "argv", ["router", "usage", *args]):
+            self.assertEqual(self.router.main(), 3)
+        self.assertEqual(calls, [args])
+
     def test_delegate_failure_only_exposes_a_type_and_module_on_stderr(self):
         for fail_import in (False, True):
             target = Mock()
@@ -1533,6 +1704,21 @@ class RouterCLI(unittest.TestCase):
             self.assertNotIn("private-marker", err.getvalue())
             self.assertEqual(primary.main.call_count, 0 if during_import else 1)
             legacy.main.assert_not_called()
+
+    def test_both_connect_aliases_validate_config_before_deploy_or_cleanup(self):
+        for command in ("agent-sync", "connect-agents"):
+            wizard = Mock(CONNECT_FAILURES=[], PURGE_FAILURES=[])
+            wizard._preflight_setup.return_value = None
+            with self.subTest(command=command), patch.object(self.router, "_sibling", return_value=wizard), \
+                    patch.object(cm, "setup_status", return_value=(True, None)), \
+                    patch.object(self.router, "_deployment_source_issue", return_value=None), \
+                    patch.object(sys, "argv", ["router", command]), self.assertRaises(SystemExit) as stopped:
+                self.router.main()
+            self.assertEqual(stopped.exception.code, 1)
+            wizard._use_source_config.assert_called_once()
+            wizard._preflight_setup.assert_called_once_with()
+            wizard.connect_agents.assert_not_called()
+            wizard.purge_deployed_secrets.assert_not_called()
 
     def test_agent_connection_error_and_summary_are_safe(self):
         for unexpected in (False, True):

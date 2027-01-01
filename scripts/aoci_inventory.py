@@ -19,7 +19,7 @@ import stat
 from contextlib import contextmanager
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Dict, List, Tuple, Any, Optional, Set
+from typing import Dict, Iterable, List, Tuple, Any, Optional, Set
 
 # 默认有效源码/脚本后缀
 DEFAULT_SOURCE_EXTENSIONS: Set[str] = {
@@ -141,11 +141,11 @@ def open_plain(path: Path):
         yield stream, actual
 
 
-def scan_source_files(
+def iter_source_files(
     project_root: Path,
     extra_excludes: Optional[List[str]] = None,
     extra_extensions: Optional[List[str]] = None
-) -> Tuple[List[Path], str]:
+) -> Tuple[Iterable[Path], str]:
     """枚举 Git 选中的相对路径或遍历非 Git 目录。Git 不可用时不退回全盘遍历。"""
     root = Path(project_root).resolve()
     if not root.is_dir():
@@ -173,31 +173,46 @@ def scan_source_files(
             if directory not in trusted:
                 trusted[directory] = inside(directory.parent) and _child_dir(directory)
             return trusted[directory]
-        files = set()
-        for raw in res.stdout.split(b"\0"):
-            try:
-                rel = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            if "\\" in rel or not is_safe_source_file(rel, extensions) or excluded(rel):
-                continue
-            path = root / rel
-            if inside(path.parent) and plain_file(path):
-                files.add(path)
-        return sorted(files), "git"
+        def from_git():
+            seen = set()
+            for match in re.finditer(rb"[^\0]+", res.stdout):
+                try:
+                    rel = match.group().decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                if "\\" in rel or not is_safe_source_file(rel, extensions) or excluded(rel):
+                    continue
+                path = root / rel
+                if path not in seen and inside(path.parent) and plain_file(path):
+                    seen.add(path)
+                    yield path
 
-    files = set()
-    for directory, dirs, names in os.walk(root, followlinks=False):
-        parent = Path(directory)
-        dirs[:] = [d for d in dirs if d.casefold() not in HARD_EXCLUDE_DIR_NAMES and
-                   d.isprintable() and not excluded((parent / d).relative_to(root).as_posix())
-                   and _child_dir(parent / d)]
-        for name in names:
-            path = parent / name
-            rel = path.relative_to(root).as_posix()
-            if "\\" not in rel and is_safe_source_file(rel, extensions) and not excluded(rel) and plain_file(path):
-                files.add(path)
-    return sorted(files), "walk"
+        return from_git(), "git"
+
+    def from_walk():
+        for directory, dirs, names in os.walk(root, followlinks=False):
+            parent = Path(directory)
+            dirs[:] = [d for d in dirs if d.casefold() not in HARD_EXCLUDE_DIR_NAMES and
+                       d.isprintable() and not excluded((parent / d).relative_to(root).as_posix())
+                       and _child_dir(parent / d)]
+            for name in names:
+                path = parent / name
+                rel = path.relative_to(root).as_posix()
+                if ("\\" not in rel and is_safe_source_file(rel, extensions)
+                        and not excluded(rel) and plain_file(path)):
+                    yield path
+
+    return from_walk(), "walk"
+
+
+def scan_source_files(
+    project_root: Path,
+    extra_excludes: Optional[List[str]] = None,
+    extra_extensions: Optional[List[str]] = None
+) -> Tuple[List[Path], str]:
+    """完整清单保持稳定的排列顺序；路由提示可按需消费同一枚举器。"""
+    files, authority = iter_source_files(project_root, extra_excludes, extra_extensions)
+    return sorted(set(files)), authority
 
 
 def _measure(path: Path, max_bytes: int = 1048576) -> Tuple[int, int, bool]:
@@ -217,9 +232,10 @@ def count_file_nonblank_lines(file_path: Path, max_bytes: int = 1048576) -> int:
         return 0
 
 
-def calculate_metrics(files: List[Path], project_root: Path) -> Dict[str, Any]:
-    """汇总实际可读的源码。保留跳过与截断计数，便于区分完整测量和下界。"""
-    total_bytes = total_lines = truncated = skipped = 0
+def calculate_metrics(files: Iterable[Path], project_root: Path, *,
+                      stop_at: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """默认完整统计。仅在给定路由阈值且已达标时，提前返回实测下界。"""
+    total_files = total_bytes = total_lines = truncated = skipped = 0
     lang_dist: Dict[str, int] = {}
     # 父目录在本次测量内只解析一次。每个文件仍由 open_plain 单独核对 lstat 和句柄。
     root = Path(project_root).resolve()
@@ -235,14 +251,19 @@ def calculate_metrics(files: List[Path], project_root: Path) -> Dict[str, Any]:
         except (OSError, RuntimeError, ValueError):
             skipped += 1
             continue
+        total_files += 1
         total_bytes += size
         total_lines += lines
         truncated += int(partial)
         ext = path.suffix.lower() or path.name.lower()
         lang_dist[ext] = lang_dist.get(ext, 0) + 1
+        if stop_at is not None:
+            sample = {"source_files": total_files, "source_bytes": total_bytes, "code_lines": total_lines}
+            if evaluate_thresholds(sample, stop_at)[0] == "eligible":
+                break
     return {
         "project_root": str(project_root),
-        "source_files": len(files) - skipped,
+        "source_files": total_files,
         "source_bytes": total_bytes,
         "code_lines": total_lines,
         "skipped_files": skipped,

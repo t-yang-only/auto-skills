@@ -1146,6 +1146,75 @@ class PrivateSyncTest(unittest.TestCase):
         self.assertIn("正文保留在本机", remote)
         self.assertEqual({rel: (self.root / rel).read_bytes() for rel in unsafe}, originals)
 
+    def test_local_timeline_and_registry_summaries_do_not_publish_clipped_private_fields(self):
+        self.initialize()
+        self.put("memory/config.yaml", "sync:\n  enabled: true\n")
+        day = self.put("memory/daily/2026-02-01.md", "ordinary daily entry\n")
+        timeline = private.build_timeline()
+        scope = policy.Scope(memory=True)
+        self.assertIsNone(policy.payload_reason("TIMELINE.md", timeline.read_bytes(), scope))
+        self.assertIn("TIMELINE.md", policy.inspect(self.root, scope).selected)
+
+        # 截取 60 或 120 个字符会抹去排除依据。摘要必须在截取前审核整段。
+        prefix = "private-fixture-heading"
+        text = prefix + " " + "x" * 128 + " qa@example.invalid"
+        day.write_bytes(text.encode())
+        local = private.build_timeline().read_bytes()
+        self.assertIn(prefix.encode(), local)
+        self.assertNotIn(b"qa@example.invalid", local)
+        self.assertIn(policy.TIMELINE_LOCAL_MARK.encode(), local)
+        self.assertEqual(policy.payload_reason("TIMELINE.md", local), "timeline-local")
+        rc, why = self.preview("--explain", "TIMELINE.md")
+        self.assertEqual((rc, why["reason"]), (0, "timeline-local"))
+        self.assertIn("timeline --for-sync", why["hint"])
+        self.assertIn("--plan", why["hint"])
+        self.assertNotIn(prefix, json.dumps(why))
+        self.assertNotIn("TIMELINE.md", policy.inspect(self.root, scope).selected)
+        shared = private.build_timeline(for_sync=True).read_text(encoding="utf8")
+        self.assertNotIn(prefix, shared)
+        self.assertNotIn(policy.TIMELINE_LOCAL_MARK, shared)
+        self.assertIn("正文保留在本机", shared)
+        self.assertEqual(day.read_bytes(), text.encode())
+
+        top = self.root.parent / "sample"
+        top.mkdir()
+        project = {"name": "sample", "path": str(top), "top": str(top)}
+        pid, shard = registry.pid_of(registry.identity_of(project))
+        pdir = registry.project_dir_of(pid, shard)
+        profile = pdir / "profile.md"
+        summary = self.root / "registry/index/summary.md"
+        with mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(registry, "host_key", return_value="lab"):
+            self.assertTrue(registry.register_event("note", project=project, note=text, purpose=text))
+            self.assertTrue(registry.register_event("note", project=project, note="ordinary project detail"))
+            self.assertNotIn(prefix.encode(), profile.read_bytes())
+            self.assertIn("ordinary project detail", profile.read_text(encoding="utf8"))
+            events = next(pdir.glob("events-*.jsonl"))
+            original = events.read_bytes()
+            self.assertIn(prefix.encode(), original)
+            # 重建既有派生视图，并保留完整事件供本机查询。
+            profile.write_bytes(b"old generated view\n")
+            self.assertEqual(registry.rebuild()["failed"], 0)
+            self.assertIn(prefix, registry.render_profile(pid, pdir, full=True, local=True))
+            for doc in (profile, summary):
+                contents = doc.read_text(encoding="utf8")
+                self.assertIn("内容保留在本机", contents)
+                self.assertNotIn(prefix, contents)
+            self.assertIn("ordinary project detail", profile.read_text(encoding="utf8"))
+            self.assertEqual(events.read_bytes(), original)
+        plan = policy.inspect(self.root, scope)
+        for path in (timeline, profile, summary):
+            self.assertIn(path.relative_to(self.root).as_posix(), plan.selected)
+        for path in (events, pdir / "project.json", day):
+            self.assertNotIn(path.relative_to(self.root).as_posix(), plan.selected)
+        self.assertTrue(policy.commit(self.root, plan, "reviewed views")["ok"])
+        self.assertTrue(policy.push(self.root, scope)["pushed"])
+        for path in (timeline, profile, summary):
+            actual = self.git("show", "main:" + path.relative_to(self.root).as_posix(), cwd=self.remote)
+            self.assertNotIn(prefix, actual)
+            self.assertNotIn("qa@example.invalid", actual)
+        self.assertEqual(events.read_bytes(), original)
+
     def test_explicit_init_preserves_existing_documents(self):
         self.initialize()
         self.put("PROJECT.md", "committed notes\n")
@@ -1822,6 +1891,95 @@ class PrivateSyncTest(unittest.TestCase):
         self.assertEqual(json.loads((reader / rel).read_bytes()), second)
         self.assertFalse(policy.inspect(reader, enabled).selected)
 
+    @requires_yaml
+    def test_approved_explanation_uses_only_requested_path_and_local_references(self):
+        import knowledge_entries as knowledge
+        self.initialize()
+        reader = self.root.parent / "reader"
+        self.git("clone", "--quiet", str(self.remote), str(reader))
+        config = "knowledge:\n  sync_approved: true\n"
+        self.put("config.yaml", config)
+        (reader / "config.yaml").write_text(config, encoding="utf-8")
+        scope = policy.load_scope(self.root)
+        store = knowledge.KnowledgeStore(self.root / "knowledge")
+        first = dict(project="demo", title="合入流程", text="合入前请检查测试结果并确认归档的内容。")
+        second = dict(project="other", title="交付流程", text="交付前请确认操作手册已经更新。")
+        ids = [store.propose(**entry)["id"] for entry in (first, second)]
+        rel, other = ("knowledge/approved/" + ident + ".json" for ident in ids)
+        for entry, ident in zip((first, second), ids):
+            store.transition(entry["project"], ident, "approve")
+        disabled = "knowledge:\n  sync_approved: false\n"
+        self.put("config.yaml", disabled)
+        with mock.patch.object(policy, "_disk_bytes", side_effect=AssertionError("disabled content")), \
+                mock.patch.object(policy, "_approval_history", side_effect=AssertionError("disabled history")):
+            rc, why = self.preview("--explain", rel)
+            self.assertEqual((rc, why["reason"]), (0, "knowledge-off"))
+        self.put("config.yaml", config)
+        self.assertTrue(policy.commit(self.root, policy.inspect(self.root, scope), "two approved entries")["ok"])
+        oid = self.git("rev-parse", "HEAD:" + rel)
+        baseline = (self.root / ".git/index").read_bytes()
+        payloads, disk = policy._payloads, policy._disk_bytes
+
+        def one_object(root, ids):
+            self.assertIn(list(ids), ([], [oid]))
+            return payloads(root, ids)
+
+        def one_path(root, name):
+            self.assertEqual(name, rel)
+            return disk(root, name)
+
+        def preview(root):
+            no_network = AssertionError("read-only preview")
+            with mock.patch.object(sync, "EVOLUTION_DIR", root), \
+                    mock.patch.object(policy, "_remote_oid", side_effect=no_network), \
+                    mock.patch.object(policy, "_knowledge_lock", side_effect=no_network), \
+                    mock.patch.object(policy, "_disk_bytes", one_path), \
+                    mock.patch.object(policy, "_payloads", one_object):
+                rc, why = self.preview("--explain", rel)
+            self.assertEqual(rc, 0)
+            self.assertEqual(why["history_scope"], "approved-path")
+            self.assertFalse(why["remote_checked"])
+            self.assertIn("--plan", why["history_hint"])
+            for value in (rel, other, str(self.remote), first["text"], second["text"]):
+                self.assertNotIn(value, json.dumps(why, ensure_ascii=False))
+            return why
+
+        pending = preview(self.root)
+        self.assertEqual((pending["reason"], pending["history_changes"], pending["incoming_changes"]),
+                         ("clean", 1, 0))
+        self.assertEqual(pending["history_reasons"], {})
+        self.assertEqual((self.root / ".git/index").read_bytes(), baseline)
+        self.assertTrue(policy.push(self.root, scope)["pushed"])
+        self.git("fetch", "--quiet", "origin", "main", cwd=reader)
+        incoming = preview(reader)
+        self.assertEqual((incoming["reason"], incoming["incoming_changes"]), ("missing", 1))
+        self.assertEqual(incoming["incoming_reasons"], {})
+        self.assertTrue(policy.pull(reader, scope)["ok"])
+        clean = preview(reader)
+        self.assertEqual((clean["reason"], clean["incoming_changes"]), ("clean", 0))
+        with mock.patch.object(store, "_finish_decision", side_effect=OSError("interrupted")):
+            with self.assertRaises(OSError):
+                store.transition("demo", ids[0], "revoke")
+        with mock.patch.object(policy, "_disk_bytes", side_effect=AssertionError("clean body")), \
+                mock.patch.object(policy, "payload_reason", side_effect=AssertionError("clean review")):
+            report = policy.preview(self.root, scope)
+            self.assertEqual(report["tracked_reasons"], {"withdrawn": 1})
+            self.assertEqual(report["selected"], 0)
+            self.assertEqual(preview(self.root)["reason"], "withdrawn")
+        store.transition("demo", ids[0], "revoke")
+        deletion = preview(self.root)
+        self.assertEqual((deletion["reason"], deletion["selected"]), ("deletion", True))
+        report = policy.preview(self.root, scope)
+        self.assertEqual((report["tracked_reasons"], report["deletions"]), ({}, 1))
+        self.assertTrue(policy.commit(self.root, policy.inspect(self.root, scope), "withdraw entry")["ok"])
+        self.assertTrue(policy.push(self.root, scope)["pushed"])
+        self.assertEqual(preview(self.root)["reason"], "withdrawn")
+        self.git("fetch", "--quiet", "origin", "main", cwd=reader)
+        self.assertEqual(preview(reader)["incoming_changes"], 1)
+        self.assertTrue(policy.pull(reader, scope)["ok"])
+        self.assertFalse((reader / rel).exists())
+        self.assertTrue((reader / other).exists())
+
     def test_knowledge_history_reopened_after_review_stays_local(self):
         import knowledge_entries as knowledge
         self.initialize()
@@ -1857,6 +2015,11 @@ class PrivateSyncTest(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD"), previous)
         self.assertEqual(self.git("diff", "--cached"), changes)
         self.assertEqual(policy.preview(self.root, enabled)["history_reasons"], {"approval-changed": 1})
+        with mock.patch.object(policy, "load_scope", return_value=enabled):
+            rc, why = self.preview("--explain", rel)
+        self.assertEqual((rc, why["reason"], why["selected"]), (0, "deletion", True))
+        self.assertEqual(why["history_reasons"], {"approval-changed": 1})
+        self.assertIn("整仓", why["history_hint"])
         plan = policy.inspect(self.root, enabled)
         self.assertEqual(plan.selected, {rel: None})
         self.assertTrue(policy.commit(self.root, plan, "withdraw offline")["committed"])
@@ -1870,6 +2033,9 @@ class PrivateSyncTest(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(plan_status["history_reasons"], {"approval-changed": 1})
             self.assertEqual(plan_status["pending_commits"], 3)
+            rc, why = self.preview("--explain", rel)
+            self.assertEqual((rc, why["reason"], why["history_changes"]), (0, "clean", 3))
+            self.assertEqual(why["history_reasons"], plan_status["history_reasons"])
             with contextlib.redirect_stdout(io.StringIO()) as text:
                 self.assertEqual(sync.print_status(), 0)
             self.assertIn("审批", text.getvalue())
@@ -2810,4 +2976,7 @@ print(json.dumps(registry.flush_push(branch="main", commit="abc1234")))
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--offline-part"]:
+        from run_checks import run_unittest_part
+        sys.exit(run_unittest_part(sys.modules[__name__], sys.argv[2:]))
     unittest.main(verbosity=2)

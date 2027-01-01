@@ -793,6 +793,23 @@ def _sync_custom_change(message: str) -> None:
                    "请运行 python scripts/auto_router.py sync-private --status 检查同步状态。", file=sys.stderr)
 
 
+# 技能名只允许字母/数字/._-，且不以符号开头。这条正则同时是路径穿越的第一道闸：
+# remove 会拼 base/name 再删目录，`../x`、`a/b` 这类值必须在拼接前就被拒。
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _windows_alias(name: str) -> bool:
+    """Win32 会忽略尾部点或空格。设备名即使带扩展名也不能当作普通目录。"""
+    return (name not in (".", "..")
+            and (name.endswith((".", " ")) or re.fullmatch(
+                r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", name.partition(".")[0].rstrip(), re.I) is not None))
+
+
+def _valid_tool_name(name: str) -> bool:
+    return (isinstance(name, str) and _TOOL_NAME_RE.fullmatch(name) is not None
+            and name.casefold() != "registry.json" and not (os.name == "nt" and _windows_alias(name)))
+
+
 def add_external_tool(
     source_path: str,
     tool_name: Optional[str] = None,
@@ -804,8 +821,15 @@ def add_external_tool(
     """
     将外部工具或技能纳入对应目录，默认存入 .evolution/custom_skills/，同步取决于本机设置。
     """
+    if (target not in ("public", "custom") or not isinstance(source_path, (str, os.PathLike))
+            or not str(source_path).strip()):
+        print("[ERROR] 请指定有效的源目录和归类目标。", file=sys.stderr)
+        return False
     try:
         candidate = Path(source_path)
+        if os.name == "nt" and any(_windows_alias(part) for part in candidate.parts):
+            print("[ERROR] 源目录包含 Windows 保留名称或不明确的结尾。", file=sys.stderr)
+            return False
         if _is_link_like(candidate):
             raise OSError("源目录是链接或不可访问")
         src = candidate.resolve()
@@ -830,13 +854,13 @@ def add_external_tool(
     if warns:
         print("[!] 门禁提示 %d 项（放行；具体影响见上面的每条提示）" % len(warns))
 
-    name = tool_name or src.name
+    name = src.name if tool_name is None else tool_name
     # 名字与落点必须在写盘前校验。`--name ../x` 会让 target_dir 越出技能根，
     # 而下面「目标已存在 → 先 rmtree 覆盖」就会删掉根外的真实目录再写入
     # （实测：能删掉 .evolution/escaped/important.txt 并写进该目录）。
     # remove_tool 早有这两道闸，add 必须同源——只堵出口不堵入口等于没堵。
-    if not name or not _TOOL_NAME_RE.fullmatch(name):
-        print(f"[ERROR] 技能名不合法: {name!r}（只允许字母/数字/._-，且不以符号开头）")
+    if not _valid_tool_name(name):
+        print("[ERROR] 技能名不合法或属于保留名称。请用字母或数字开头，仅使用字母、数字、点、下划线或连字符。")
         return False
     try:
         mode = _write_mode(target)
@@ -872,8 +896,6 @@ def add_external_tool(
 
     try:
         _guard_scope(base, PUBLIC_REGISTRY_FILE if target == "public" else CUSTOM_REGISTRY_FILE)
-        if name.casefold() == "registry.json":
-            raise OSError("技能名不得占用台账文件")
         expected = _existing_directory(target_dir)
         overwritten = expected is not None
         file_count = _check_tree(src, copying=True)
@@ -911,11 +933,6 @@ def add_external_tool(
     return True
 
 
-# 技能名只允许字母/数字/._-，且不以符号开头。这条正则同时是路径穿越的第一道闸：
-# remove 会拼 base/name 再删目录，`../x`、`a/b` 这类值必须在拼接前就被拒。
-_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-
-
 def remove_tool(
     name: str,
     target: str = "custom",
@@ -929,8 +946,11 @@ def remove_tool(
     与 SKILL.md 一致）与路由层都会跟着错，而错误现场看起来像"技能本身有问题"。
     回滚必须是可执行的工具，不是文档里的一句话。
     """
-    if not name or not _TOOL_NAME_RE.fullmatch(name):
-        print(f"[ERROR] 技能名不合法: {name!r}（只允许字母/数字/._-，且不以符号开头）")
+    if target not in ("public", "custom"):
+        print("[ERROR] 归类目标必须为 public 或 custom。", file=sys.stderr)
+        return False
+    if not _valid_tool_name(name):
+        print("[ERROR] 技能名不合法或属于保留名称。请用字母或数字开头，仅使用字母、数字、点、下划线或连字符。")
         return False
 
     try:
@@ -997,24 +1017,52 @@ def remove_tool(
     return True
 
 
+class _SingleValue(argparse.Action):
+    """拒绝空参数和前后冲突的重复选项，避免最后一个值悄悄改变操作目标。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if not values.strip():
+            parser.error(f"{option_string} 的参数不能为空")
+        previous = getattr(namespace, self.dest, None)
+        if previous is not None and previous != values:
+            parser.error(f"{option_string} 重复且值不同，请只指定一个值")
+        setattr(namespace, self.dest, values)
+
+
 def main():
     parser = argparse.ArgumentParser(description="auto-skills 新增工具纳管、双轨归类与私有 Git 自动同步引擎 (v3.0)")
     parser.add_argument("--scan", action="store_true", help="扫描公共 tools/ 与私有 custom_skills/ 重新生成台账")
-    parser.add_argument("--add", help="要收拢纳管的外部工具/技能路径")
+    parser.add_argument("--add", action=_SingleValue, help="要收拢纳管的外部工具/技能路径")
     # 位置参数是 `auto_router.py install-skill <目录>` 这条文档路径的支撑：
     # 此前 install-skill 会把 <目录> 原样交给本模块，而本模块只认 --add，
     # 于是「照文档敲」得到 `error: unrecognized arguments`（退出码 2）。
     parser.add_argument("dir", nargs="?", help="（可选，等价于 --add）要纳管的技能目录")
-    parser.add_argument("--name", help="指定技能名称 (可选，缺省取目录名)")
-    parser.add_argument("--category", default="general", help="技能类别 (verify/implement/design/acquire 等)")
-    parser.add_argument("--target", choices=["custom", "public"], default="custom", help="归类目标：custom=用户私有进化区(默认)，public=公共内置区")
+    parser.add_argument("--name", action=_SingleValue, help="指定技能名称 (可选，缺省取目录名)")
+    parser.add_argument("--category", action=_SingleValue, help="技能类别 (verify/implement/design/acquire 等)")
+    parser.add_argument("--target", choices=["custom", "public"], action=_SingleValue, help="归类目标：custom=用户私有进化区(默认)，public=公共内置区")
     parser.add_argument("--no-push", action="store_true", help="私有技能纳管后不自动触发私有 Git 推送")
     parser.add_argument("--list", action="store_true", help="列出当前所有已登记工具与私有技能")
     parser.add_argument("--status", action="store_true", help="只读检查未完成的纳管操作，输出 JSON")
-    parser.add_argument("--remove", help="卸载已纳管的技能/工具（删目录 + 重扫台账 + 记 journal）")
+    parser.add_argument("--remove", action=_SingleValue, help="卸载已纳管的技能/工具（删目录 + 重扫台账 + 记 journal）")
     parser.add_argument("--dry-run", action="store_true", help="配合 --add/--remove：过门禁、报计划，但不写盘")
 
     args = parser.parse_args()
+
+    # 先确认唯一操作，再检查目录、建立写锁或修改台账。位置参数和 --add 可指向同一目录。
+    if args.dir is not None and not args.dir.strip():
+        parser.error("位置参数中的技能目录不能为空")
+    adding = args.add is not None or args.dir is not None
+    removing = args.remove is not None
+    if sum((adding, removing, args.list, args.status, args.scan)) > 1:
+        parser.error("添加、移除、--scan、--list 和 --status 每次只能选择一项")
+    if not adding and (args.name is not None or args.category is not None):
+        parser.error("--name 和 --category 只适用于添加技能")
+    if args.scan and args.target is not None:
+        parser.error("--scan 扫描全部可写台账，不能指定 --target")
+    if not (adding or removing or args.list or args.scan or args.status) and (args.target or args.no_push):
+        parser.error("请先指定添加、移除或查询操作，刷新台账请使用 --scan")
+    args.target = args.target or "custom"
+    args.category = args.category or "general"
 
     if args.status:
         if sys.argv[1:] != ["--status"]:

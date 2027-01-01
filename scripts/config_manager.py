@@ -342,6 +342,7 @@ def error_hint(message: Any) -> str:
         "技能根或其 .dist 是链接/重解析点（可能指向别的副本）",
         "覆盖层顶层不是映射（mapping）",
         "基础层顶层不是映射（mapping）",
+        "更新期间配置发生变化，请核对后重试",
     ):
         return text
     if text.startswith("覆盖层不可用："):
@@ -451,13 +452,22 @@ def invalidate_config_cache() -> None:
 
 
 def deep_merge(base: dict, override: dict) -> dict:
-    res = dict(base)
-    for k, v in override.items():
-        if k in res and isinstance(res[k], dict) and isinstance(v, dict):
-            res[k] = deep_merge(res[k], v)
+    # 两层可能重复引用同一组 YAML 锚点。仅在两侧都是同一映射时复用结果，
+    # 防止连续写入拆散未修改的别名，也不能把不同服务的基础值拼在一起。
+    return _merge_mappings(base, override, {})
+
+
+def _merge_mappings(base: dict, override: dict, merged: dict) -> dict:
+    pair = (id(base), id(override))
+    if pair in merged:
+        return merged[pair]
+    result = merged[pair] = dict(base)
+    for key, value in override.items():
+        if isinstance(result.get(key), dict) and isinstance(value, dict):
+            result[key] = _merge_mappings(result[key], value, merged)
         else:
-            res[k] = v
-    return res
+            result[key] = value
+    return result
 
 
 def get_default_config() -> Dict[str, Any]:
@@ -538,19 +548,29 @@ def _config_write_lock(path: Path):
     return runtime_io.file_lock(path)
 
 
+# 只在持有写锁、刷新更新依据的过程中保存本次真正读到的文件内容。
+_UPDATE_INPUTS = ContextVar("auto_skills_update_inputs", default=None)
+
+
 def _read_config_text(path: Path, *, errors: str = "strict") -> str:
     """Windows 替换窗口可能短暂拒绝读。永久拒绝仍须上报，不能把它视作空文档。"""
     import time
 
     for delay in (0.002, 0.004, 0.008) if os.name == "nt" else ():
         try:
-            return path.read_text(encoding="utf-8", errors=errors)
+            text = path.read_text(encoding="utf-8", errors=errors)
+            break
         except PermissionError:
             time.sleep(delay)
-    return path.read_text(encoding="utf-8", errors=errors)
+    else:
+        text = path.read_text(encoding="utf-8", errors=errors)
+    inputs = _UPDATE_INPUTS.get()
+    if inputs is not None:
+        inputs[path] = text
+    return text
 
 
-def _atomic_config_write(path: Path, text: str) -> None:
+def _atomic_config_write(path: Path, text: str, *, check: Optional[Callable[[], None]] = None) -> None:
     """持锁者在同目录写完后原子替换，失败时原文件与缓存都保持不变。"""
     import tempfile
     import time
@@ -573,6 +593,8 @@ def _atomic_config_write(path: Path, text: str) -> None:
             tmp.chmod(stat.S_IMODE(mode) & 0o777)
         # Windows 上另一进程短暂打开文件读取时可能拒绝 replace。
         for attempt in range(6):
+            if check is not None:
+                check()
             try:
                 os.replace(tmp, path)
                 tmp = None
@@ -886,7 +908,8 @@ def _override_problem():
 
 
 @_serialized
-def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
+def save_config(cfg: Dict[str, Any], target: str = "override", *,
+                _before_replace: Optional[Callable[[], None]] = None) -> bool:
     """保存配置。
 
     target 决定写到哪一层，默认 "override"（覆盖层）：
@@ -983,7 +1006,7 @@ def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
                     print("        修好它，或把它移走/改名后重跑（移走后会自动重建）。",
                           file=sys.stderr)
                     return False
-            _atomic_config_write(_target_path, text)
+            _atomic_config_write(_target_path, text, check=_before_replace)
             invalidate_config_cache()
             if target != "base":
                 _clear_override_error()
@@ -1291,15 +1314,11 @@ def update_values(changes: Dict[str, Any]) -> bool:
 
 
 def _load_for_update() -> Optional[Dict[str, Any]]:
-    # 分发前的只读预检可能已预热缓存。权限变化不一定改变文件签名，
-    # 记录客户端连接时应实际验证可访问性，也不能把一次临时拒绝留在缓存中。
-    refresh = _PRESERVE_MISSING_BASE.get()
-    if refresh:
-        invalidate_config_cache()
+    # 原位编辑可能保留大小、时间和文件标识。读缓存仍用于普通查询，但不能作为写入依据。
+    invalidate_config_cache()
     cfg = load_config()
     if _reject_bad_snapshot():
-        if refresh:
-            invalidate_config_cache()
+        invalidate_config_cache()
         return None
     return cfg
 
@@ -1307,6 +1326,18 @@ def _load_for_update() -> Optional[Dict[str, Any]]:
 def _update_signature() -> tuple:
     sig = _config_sig()
     return sig + (_file_sig(EXAMPLE_CONFIG) if sig[0] is None else None,)
+
+
+def _same_setting(private: dict, parts: list[str], value: Any) -> bool:
+    """只跳过私有层已明确保存的同值。继承值即使相同也可能需要用户显式覆盖。"""
+    current = private
+    for key in parts:
+        if not isinstance(current, dict) or key not in current:
+            return False
+        current = current[key]
+    # Python 的相等关系会把 False 和 0（包括嵌套列表里的值）视为相同。
+    return (type(current) is type(value)
+            and yaml.safe_dump(current, sort_keys=False) == yaml.safe_dump(value, sort_keys=False))
 
 
 def _patch_override(target: dict, parts: list[str], value: Any) -> None:
@@ -1339,43 +1370,67 @@ def _update_batch(updates: Dict[str, Callable[[Any], Any]]) -> bool:
         return False
     try:
         with _config_write_lock(EVOLUTION_OVERRIDE):
-            # 等锁时其他写者可能已完成更新，必须重新检查磁盘签名。
-            signature = _update_signature() if _PRESERVE_MISSING_BASE.get() else None
-            cfg = _load_for_update()
+            # 等锁时其他写者可能已完成更新。只跟踪本次读取，不把私有原文留在常驻缓存中。
+            signature = _update_signature()
+            inputs = {}
+            token = _UPDATE_INPUTS.set(inputs)
+            try:
+                cfg = _load_for_update()
+            finally:
+                _UPDATE_INPUTS.reset(token)
             if cfg is None:
                 return False
-            private = None
-            if signature is not None and signature[0] is None:
-                # 内置默认值只用于本次取值，不能把它们写成覆盖层，压住以后首次加载的范本。
+
+            def check_inputs() -> None:
+                # 其他程序未必使用本项目的写锁。即使时间戳、大小和文件标识未变，
+                # 仍要在最终替换前核对本次读取的内容，包括 Windows 重试期间的外改。
                 try:
-                    if _override_path_problem() or signature[-1] == ("unstatable",):
-                        raise OSError("配置路径不可用")
-                    private = _read_override_mapping() if signature[1] is not None else {}
-                except Exception as exc:
-                    print(f"[ERROR] 无法核实本机配置（{type(exc).__name__}），已停止更新。", file=sys.stderr)
-                    return False
+                    if (_update_signature() == signature
+                            and all(_read_config_text(p) == text for p, text in inputs.items())):
+                        return
+                except (OSError, UnicodeError):
+                    pass
+                invalidate_config_cache()
+                raise OSError("更新期间配置发生变化，请核对后重试")
+
+            expected = {p for p, sig in zip((CONFIG_FILE, EVOLUTION_OVERRIDE, EXAMPLE_CONFIG),
+                                             (signature[0], signature[1], signature[-1])) if sig is not None}
+            if set(inputs) != expected or _update_signature() != signature:
+                invalidate_config_cache()
+                raise OSError("更新期间配置发生变化，请核对后重试")
+            try:
+                private = (_config_mapping(inputs[EVOLUTION_OVERRIDE], "覆盖层")
+                           if EVOLUTION_OVERRIDE in inputs else {})
+            except Exception as exc:
+                invalidate_config_cache()
+                print(f"[ERROR] 无法核实本机配置（{error_hint(exc)}），已停止更新。", file=sys.stderr)
+                return False
+            # 缺少基础层且延迟初始化时，内置默认值仅参与读取，不能盖住未来的范本。
+            target = private if _PRESERVE_MISSING_BASE.get() and signature[0] is None else cfg
+            changed = False
             for parts, modifier in paths:
                 curr = cfg
                 for key in parts[:-1]:
-                    if key not in curr or curr[key] is None:
-                        curr[key] = {}
-                    elif not isinstance(curr[key], dict):
+                    child = curr.get(key)
+                    if child is not None and not isinstance(child, dict):
                         print("[ERROR] 拒绝写入：配置的上级键不是映射，请先检查原值。", file=sys.stderr)
                         return False
-                    curr = curr[key]
+                    curr = child or {}
                 try:
-                    value = modifier(curr.get(parts[-1]))
-                    if private is None:
-                        curr[parts[-1]] = value
-                    else:
-                        _patch_override(private, parts, value)
+                    value = modifier(copy.deepcopy(curr.get(parts[-1])))
+                    if not _same_setting(private, parts, value):
+                        _patch_override(target, parts, value)
+                        changed = True
                 except Exception as e:
                     print(f"[ERROR] 处理配置更新失败：{type(e).__name__}。", file=sys.stderr)
                     return False
-            if signature is not None and _update_signature() != signature:
-                print("[ERROR] 更新期间配置发生变化，请核对后重试。", file=sys.stderr)
-                return False
-            return save_config(cfg if private is None else private)
+            if not changed:
+                check_inputs()
+                return True
+            saved = save_config(target, _before_replace=check_inputs)
+            if not saved:
+                invalidate_config_cache()
+            return saved
     except OSError as e:
         print(f"[ERROR] 更新配置失败：{error_hint(e)}。", file=sys.stderr)
         return False

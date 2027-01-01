@@ -457,6 +457,8 @@ def _check_done_start_time(project, database, cli):
             ("START-LOCK", claimed, holder, "进行中", claimed),
             ("START-ROW", None, holder, "进行中", entered),
             ("START-INVALID", "2025-02-30 00:00:00", holder, "进行中", entered),
+            ("REISSUE-LOCK", claimed, holder, "进行中", claimed),
+            ("REISSUE-ROW", None, holder, "进行中", entered),
             ("START-OTHER", None, "NM-LEGACY-008", "进行中", None),
             ("START-HISTORY", None, holder, "已完成", None),
             ("START-UNKNOWN", None, None, None, None)):
@@ -470,7 +472,23 @@ def _check_done_start_time(project, database, cli):
             row = (owner, tid, "LEGACY", "旧任务", "", "", "", "", "", "", entered, "", status)
             with reg.open("a", encoding="utf-8") as stream:
                 stream.write("| " + " | ".join(row) + " |\n")
-        done = cli("done", "--task-id", tid, "--changes", "归档")
+        lease_args = ()
+        if tid.startswith("REISSUE-"):
+            # 同一编号的别轮记录在后面。补发租约只能参照本轮仍在进行的那一行。
+            with reg.open("a", encoding="utf-8") as stream:
+                for who, task, state in (("NM-LEGACY-008", tid, "进行中"),
+                                         (holder, tid + "-OTHER", "进行中"),
+                                         (holder, tid, "已完成")):
+                    other = (who, task, "LEGACY", "其他记录", "", "", "", "", "", "", claimed, "", state)
+                    stream.write("| " + " | ".join(other) + " |\n")
+            result = cli("claim", "--task-id", tid, "--task", "续领", "--client", "LEGACY", "--json")
+            saved = json.loads(lock.read_bytes())
+            db = _db_rows(database, "SELECT holder_id, claimed_at FROM nm_tasks WHERE task_id=?", (tid,))
+            check(f"{tid} 补发租约不重置认领时间",
+                  result.returncode == 0 and saved.get("lease_id") and saved.get("holder_id") == holder
+                  and saved.get("claimed_at") == expected and db == [(holder, expected)])
+            lease_args = ("--lease", saved.get("lease_id", ""))
+        done = cli("done", "--task-id", tid, "--changes", "归档", *lease_args)
         rows = _db_rows(database, "SELECT start_time, done_time FROM nm_work_logs WHERE task_id=?", (tid,))
         check(f"{tid} 归档采用原始认领时间，未知时留空",
               done.returncode == 0 and not lock.exists() and len(rows) == 1
