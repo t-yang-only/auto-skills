@@ -71,7 +71,7 @@ python scripts/knowledge_base.py revoke ENTRY_ID --project demo
 
 ### 如何处理拒绝或冲突
 
-使用 `--json` 时失败原因写入标准错误中的 `code` 字段。不要将整个拒绝样本贴入操作日志。
+使用 `--json` 时，内容或状态检查失败会把原因写入标准错误中的 `code` 字段。请完整拼写 `--reopen`、`--apply` 等选项，命令行参数错误显示用法并返回 2。不要将整个拒绝样本贴入操作日志。
 
 | 结果或错误码 | 处理办法 |
 | --- | --- |
@@ -94,6 +94,14 @@ python scripts/knowledge_base.py revoke ENTRY_ID --project demo
 python -B scripts/auto_router.py kb audit --project demo --json
 python -B scripts/knowledge_base.py audit --project demo --id ENTRY_ID --json
 ```
+
+若发现问题但不清楚是哪一条，可在获准查看该项目的终端使用以下命令。问题列表只返回已核实属于本项目的标识和问题类别，不显示标题、正文、来源或其他项目的标识。
+
+```sh
+python -B scripts/auto_router.py kb audit --project demo --show-ids --limit 20 --json
+```
+
+`affected_count` 为有问题的条目总数。同一条目的多个问题合并在一行。`entries` 给出本页标识和各自的 `issues`。若 `next_after` 有值，保留 `--show-ids` 并传入 `--after 上页末条标识`。每页默认 20 条，最多 100 条。不要与 `--id` 同用。标识也应在项目授权范围内传递。
 
 - `counts` 只统计能核实属于本项目的待审、批准、拒绝和撤回记录。
 - `issues` 反映同一条目并存的版本。遇到 `finish_approval`、`finish_rejection`、`finish_withdrawal`，先保留原件并核对上一次审批操作，再用原标识和已审阅的版本摘要重试。出现 `revision_conflict` 或 `preserved_pending` 时，先比较两份来源，避免覆盖不同版本。拒绝标记已写入但原草稿尚未移除时，带 `--reopen` 重新提交相同内容会启动新一轮审批。

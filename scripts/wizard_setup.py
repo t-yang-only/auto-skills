@@ -165,6 +165,10 @@ if __package__:
     from . import config_manager
     from .runtime_io import file_lock, print_text, strict_json_load
 else:
+    # Windows 长路径直启有时会将 sys.path[0] 留空。只为脚本入口补回本包目录。
+    if __name__ == "__main__" and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SCRIPT_DIR for entry in sys.path):
+        sys.path.insert(0, str(SCRIPT_DIR))
     import config_manager
     from runtime_io import file_lock, print_text, strict_json_load
 
@@ -1412,6 +1416,9 @@ def link_agents(agent_names: Optional[List[str]] = None, mode: str = "auto", *,
     if not todo:
         return result
     if mode == "copy":
+        if not _copy_config_ready():
+            result["errors"].append("连接配置不可用，未更新独立副本")
+            return result
         _template_notice()
         before = len(CONNECT_FAILURES)
         result["copied"] = connect_agents([name for name, _ in todo], copies_only=True)
@@ -1446,6 +1453,9 @@ def link_agents(agent_names: Optional[List[str]] = None, mode: str = "auto", *,
                 result["errors"].append(f"{name}: 链接失败 {detail}")
                 continue
             # 只有系统明确不支持链接且原入口不是链接时才允许回退。
+            if not _copy_config_ready():
+                result["errors"].append(f"{name}: 连接配置不可用，未回退到独立副本")
+                continue
             print_text(f"  [!] 无法创建链接（{detail}），尝试复制")
             before = len(CONNECT_FAILURES)
             copied = connect_agents(agent_names=[name], copies_only=True)
@@ -1626,8 +1636,8 @@ def connect_agents(agent_names: Optional[List[str]] = None, *, copies_only=False
     key = "agent_connections.connected_agents"
 
     def merge(prior):
-        if prior is not None and not isinstance(prior, list):
-            raise ValueError("连接配置应为列表")
+        if prior is not None and (not isinstance(prior, list) or any(not isinstance(n, str) for n in prior)):
+            raise ValueError("连接配置应为字符串列表")
         scope = {name for name, _ in selected}
         merged = [name for name in (prior or []) if name not in scope]
         merged.extend(name for name in connected if name not in merged)
@@ -1717,6 +1727,11 @@ def _preflight_setup(*, initialize: bool = False):
         if not _valid_setup_config(cfg):
             return None
     return cfg
+
+
+def _copy_config_ready() -> bool:
+    """仅在确实要更新连接清单时检查。缺 PyYAML 的旧安装仍可恢复文件，保存失败单独报告。"""
+    return config_manager.yaml is None or _preflight_setup() is not None
 
 
 def _setup_links(snapshot):
@@ -1927,6 +1942,7 @@ def _deployment_preview(args):
     if args.connect_agents and _blocked_connections(_selected(args.agent_names)):
         return 1
     failed = False
+    writes_connections = False
     rows = check_deployment(verbose=False, agent_names=args.agent_names)
     # 最后一个客户端改用副本后，正式部署仍会先检查上次共享快照的恢复记录。
     if args.deploy and args.mode != "copy":
@@ -2006,16 +2022,24 @@ def _deployment_preview(args):
             if (row.get("unmanaged") and not (args.link and linked)
                     and not (args.connect_agents and linked and target.is_file())):
                 raise _DeploymentError("无法确认归属，保留现有入口")
-            if record.get("pending"):
+            copy_target = not linked
+            if pending := record.get("pending"):
                 action = "需先恢复上次部署"
+                if args.deploy:
+                    # 恢复后以原入口为准。已登记副本有校验值，链接和无记录旧安装不作推断。
+                    copy_target = bool(record.get("checksum") and record.get("id") == pending["old"])
             elif not action.startswith("略过"):
                 _safe_to_replace(target, record)
                 if row.get("link_wrong_target") and args.connect_agents:
                     raise _DeploymentError("链接指向错误，需先运行 --deploy")
+            if copy_target and ((args.link and args.mode == "copy") or (args.deploy and args.mode != "link")):
+                writes_connections = True
         except (OSError, ValueError, RuntimeError) as error:
             failed = True
             action = f"拒绝操作（{_deployment_error(error)}）"
         print(f"  {row['name']}: {action}  {target}")
+    if writes_connections and not _copy_config_ready():
+        return 1
     return int(failed)
 
 
@@ -2048,6 +2072,10 @@ def _deploy(mode):
                 repair.append(row)
         elif status in ("stale", "ok", "leaked"):
             copies.append(row)
+
+    # 先恢复上轮事务，再核对本轮会写入的连接清单，避免混合部署只发布了一半。
+    if copies and mode != "link" and not _copy_config_ready():
+        sys.exit(1)
 
     BUILD_DIST_WARNINGS.clear()
     if links and mode != "copy":

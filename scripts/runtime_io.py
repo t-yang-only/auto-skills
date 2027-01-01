@@ -12,6 +12,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Union
 
@@ -385,6 +386,57 @@ def file_lock(path: Union[Path, str], timeout: float = 10.0, *,
             del owned[key]
     finally:
         os.close(fd)
+
+
+@lru_cache(maxsize=1)
+def _exclusive_rename():
+    """Resolve a native no-replace rename only when first publishing a new file."""
+    if sys.platform not in ("linux", "darwin"):
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "linux":
+            move = libc.renameat2
+            move.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        else:
+            move = libc.renamex_np
+            move.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        move.restype = ctypes.c_int
+    except (AttributeError, ImportError, OSError):
+        return None
+    return move
+
+
+def publish_new_file(source: Union[Path, str], target: Union[Path, str]) -> None:
+    """Publish a completed temporary file without replacing a concurrent edit.
+
+    Both paths must be on the same filesystem. The caller owns the temporary
+    name and cleans it up on failure. Never fall back to an overwriting rename.
+    """
+    if os.name == "nt":
+        os.rename(source, target)
+        return
+    move = _exclusive_rename()
+    if move is not None:
+        import ctypes
+        src, dst = os.fsencode(source), os.fsencode(target)
+        if b"\0" in src or b"\0" in dst:
+            raise ValueError("路径含无效字符")
+        # Avoid a two-link interval. A stopped writer would otherwise leave
+        # an entry that subsequent independent-file checks must reject.
+        if sys.platform == "linux":
+            rc = move(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            rc = move(src, dst, 4)  # Darwin RENAME_EXCL
+        if rc == 0:
+            return
+        code = ctypes.get_errno()
+        if code not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise OSError(code, os.strerror(code))
+    # Older kernels and filesystems may support only an exclusive link.
+    os.link(source, target)
+    os.unlink(source)
 
 
 def _independent_file_stat(path: Path) -> os.stat_result:

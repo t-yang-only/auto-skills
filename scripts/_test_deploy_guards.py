@@ -1149,6 +1149,118 @@ def _entry_manifest(wiz, home):
     return manifest
 
 
+def test_wizard_script_paths(wiz, home):
+    """从短工作目录启动长路径脚本，避免 Windows 创建子进程时先拒绝过长的 cwd。"""
+    location = home / "中文 path"
+    while len(str(location)) < 270:
+        location /= "installation-segment"
+    repo, env = _cli_fixture(location)
+    env.pop("PYTHONPATH", None)
+    script = repo / "scripts/wizard_setup.py"
+    before = _entry_manifest(wiz, home)
+
+    def launch(*args, package=False):
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", *args], cwd=home,
+                              env=dict(env, PYTHONPATH=str(repo)) if package else env,
+                              capture_output=True, timeout=45)
+
+    relative = os.path.relpath(script, home)
+    imported = launch("-c", "import sys; before = list(sys.path); import scripts.wizard_setup; "
+                      "assert sys.path == before", package=True)
+    module = launch("-m", "scripts.wizard_setup", "--check-deploy", package=True)
+    check("从长路径包导入向导不改变调用者的模块搜索目录",
+          imported.returncode == module.returncode == 0 and module.stdout
+          and before == _entry_manifest(wiz, home))
+    # 其他平台也重放 Windows 的空目录首项，确保该分支确实执行。
+    empty = "import runpy, sys; sys.argv.pop(0); sys.path[0] = ''; runpy.run_path(sys.argv[0], run_name='__main__')"
+    for label, args in (("绝对路径", (str(script),)), ("相对路径", (relative,)),
+                        ("空搜索首项", ("-c", empty, relative))):
+        proc = launch(*args, "--check-deploy")
+        check(f"含空格中文长路径向导通过{label}启动，查询与包入口一致",
+              proc.returncode == 0 and proc.stdout == module.stdout and before == _entry_manifest(wiz, home),
+              "" if proc.returncode == 0 else proc.stderr.decode("utf-8", "replace")[-120:])
+
+
+def test_copy_config_guard(wiz, home):
+    """有副本时先验证连接清单。纯链接不写配置，异常配置也不妨碍恢复该入口。"""
+    yaml = wiz.config_manager.yaml
+    if yaml is None:
+        skip("副本连接配置预检", "缺 pyyaml，无法验证覆盖层结构")
+        return
+    repo, env = _cli_fixture(home)
+    codex = next(name for name, path in wiz.KNOWN_AGENT_PATHS if path.parent.name == ".codex")
+    copy = home / ".codex/skills/auto-skills"
+    link = home / ".zcode/skills/auto-skills"
+    for root in (copy, link):
+        root.parent.mkdir(parents=True)
+    setup = ("--link", "--mode", "copy", "--agent", "codex")
+    linked = ("--link", "--mode", "link", "--agent", "zcode")
+    if _cli(repo, env, *setup).returncode or _cli(repo, env, *linked).returncode:
+        check("预置副本和共享入口", False)
+        return
+    override = repo / ".evolution/config.yaml"
+    source = repo / "next.md"
+    source.write_bytes(b"upgrade")
+    (copy / "config").mkdir(exist_ok=True)
+    (copy / "config/gateway.token").write_bytes(b"test fixture")
+    (copy / "notes.md").write_bytes(b"personal")
+    for args, value in ((setup, "null"), (("--deploy", "--mode", "copy"), "[7]"),
+                        (("--deploy",), "[{key: private-test-marker}]")):
+        override.write_text("agent_connections:\n  connected_agents: " + value + "\n", encoding="utf-8")
+        before = _entry_manifest(wiz, home)
+        for extra in (("--dry-run",), ()):
+            proc = _cli(repo, env, *args, *extra)
+            check(f"连接清单损坏时 {' '.join(args + extra)} 不切换入口或清理旧副本",
+                  proc.returncode == 1 and "agent_connections.connected_agents" in proc.stderr
+                  and "private-test-marker" not in proc.stderr + proc.stdout
+                  and "Traceback" not in proc.stderr and before == _entry_manifest(wiz, home))
+
+    prior = override.read_bytes()
+    check("纯链接更新与略过既有链接的复制命令不写连接清单",
+          _cli(repo, env, *linked).returncode == 0 and (link / "next.md").is_file()
+          and _cli(repo, env, "--link", "--mode", "copy", "--agent", "zcode").returncode == 0
+          and link.samefile(repo / ".dist/snapshot") and override.read_bytes() == prior)
+
+    # 两次重命名之间旧副本暂时缺位。此时若配置被改坏，预演应同时报告恢复和配置问题。
+    override.write_bytes(b"agent_connections: {connected_agents: []}\n")
+    original = wiz._identity(copy)
+    worker = home / "interrupt.py"
+    worker.write_text("""import os, sys
+sys.path.insert(0, 'scripts')
+import wizard_setup as wizard
+move = wizard._move
+def cut(src, dst, expected):
+    move(src, dst, expected)
+    if src.name == 'auto-skills':
+        os._exit(73)
+wizard._move = cut
+sys.exit(wizard.main())
+""", encoding="utf-8")
+    crash = _cli(repo, env, *setup, script=worker)
+    override.write_bytes(prior)
+    before = _entry_manifest(wiz, home)
+    for args in (setup, ("--deploy",)):
+        plan = _cli(repo, env, *args, "--dry-run")
+        check(f"中断后的 {' '.join(args)} 预演保留恢复记录并检查连接清单",
+              crash.returncode == 73 and not copy.exists() and plan.returncode == 1
+              and "恢复" in plan.stdout and "agent_connections.connected_agents" in plan.stderr
+              and before == _entry_manifest(wiz, home))
+    retry = _cli(repo, env, "--deploy")
+    check("允许恢复旧副本，修正连接配置前不重新分发",
+          retry.returncode == 1 and wiz._identity(copy) == original and not wiz._record(copy).get("pending")
+          and (copy / "config/gateway.token").is_file() and override.read_bytes() == prior)
+    override.write_bytes(b"saved: &old {connected_agents: [Other]}\nmirror: *old\nagent_connections: *old\n")
+    proc = _cli(repo, env, "--deploy")
+    current = yaml.safe_load(override.read_bytes())
+    backups = list(copy.parent.glob(".auto-skills.previous-*"))
+    check("修正后重试更新副本并保留用户备注与未修改的配置别名",
+          proc.returncode == 0 and (copy / "next.md").is_file() and len(backups) == 1
+          and (backups[0] / "notes.md").read_bytes() == b"personal"
+          and not (backups[0] / "config/gateway.token").exists()
+          and current["saved"] is current["mirror"] and current["saved"]["connected_agents"] == ["Other"]
+          and current["agent_connections"]["connected_agents"] == ["Other", codex])
+
+
 def test_record_drift(wiz, home):
     """管理记录应与已交付内容比对。源端更新、旧安装和已卸载入口单独处理。"""
     repo, env = _cli_fixture(home)
@@ -1851,7 +1963,8 @@ def run_cases(isolated):
         test_read_only_cli(pathlib.Path(tmp), has_yaml=wiz.config_manager.yaml is not None)
     with tempfile.TemporaryDirectory() as tmp:
         test_agent_cli(wiz, pathlib.Path(tmp))
-    for probe in (test_installed_cli, test_installed_source, test_record_drift):
+    for probe in (test_installed_cli, test_installed_source, test_record_drift,
+                  test_copy_config_guard, test_wizard_script_paths):
         with tempfile.TemporaryDirectory() as tmp:
             probe(wiz, pathlib.Path(tmp))
     for shared in (True, False):

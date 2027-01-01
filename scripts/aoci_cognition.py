@@ -33,12 +33,15 @@ if __name__ == "__main__":
 SELF_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SELF_DIR.parent
 
-# 导入本地库存与度量引擎
-try:
+# 包调用与直接执行都只使用配套版本的枚举和文件发布逻辑。
+if __package__:
+    from . import aoci_inventory as inv
+    from .runtime_io import publish_new_file
+else:
+    if str(SELF_DIR) not in sys.path:
+        sys.path.insert(0, str(SELF_DIR))
     import aoci_inventory as inv
-except ImportError:
-    sys.path.insert(0, str(SELF_DIR))
-    import aoci_inventory as inv
+    from runtime_io import publish_new_file
 
 
 _HEADERS = {
@@ -51,7 +54,10 @@ _HEADERS = {
 def _get_cognition_config() -> Dict[str, Any]:
     """索引操作只读配置。缺少配置时不创建或修复任何文件。"""
     try:
-        import config_manager
+        if __package__:
+            from . import config_manager
+        else:
+            import config_manager
         with config_manager.read_only_config():
             cfg = config_manager.get_value("cognition", {})
         return cfg if isinstance(cfg, dict) else {}
@@ -149,13 +155,11 @@ def _create(path: Path, content: str) -> None:
             stream.write(content.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        if os.name == "nt":
-            os.rename(tmp, path)  # Windows rename 拒绝覆盖，保持单一链接。
-        else:
-            os.link(tmp, path)
-    finally:
+        publish_new_file(tmp, path)
+    except BaseException:
         with suppress(FileNotFoundError):
             os.unlink(tmp)
+        raise
 
 
 def init_aoci_volumes(project_root: Path, project_name: Optional[str] = None, locale: str = "zh-CN") -> Dict[str, Any]:

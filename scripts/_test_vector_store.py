@@ -688,7 +688,9 @@ os._exit(71)
         self.sync()
         previous = list(self.provider.calls)
         for query in ("用户：记录项目部署流程", "user: show my raw query", "assistant: summary",
-                      '{"role":"user","content":"raw question"}', "raw_prompt: scene from a private chat"):
+                      '{"role":"user","content":"raw question"}', "raw_prompt: scene from a private chat",
+                      "Human: first question\nGPT: following answer",
+                      "[id:ef1234] 用户：请说明情况。 助手：以下是经过。"):
             result = self.find(query)
             self.assertEqual((result["mode"], result["reason"]), ("lexical", "local_only"))
         self.assertEqual(self.provider.calls, previous)

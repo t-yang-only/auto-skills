@@ -485,7 +485,7 @@ def cmd_search(reg, args):
 
 def _add_entry_commands(sub, read_only):
     def command(name, description):
-        p = sub.add_parser(name, help=description)
+        p = sub.add_parser(name, help=description, allow_abbrev=False)
         p.add_argument("--project", required=True, help="项目短标识，同名项目共享审核队列")
         p.add_argument("--json", action="store_true", help="输出结构化结果")
         return p
@@ -496,8 +496,11 @@ def _add_entry_commands(sub, read_only):
     p.add_argument("--query", help="限定标题或正文中的字面关键词")
     p.add_argument("--after", help="从上页的 next_after 标识继续查看，不与 --id 同用")
     p.add_argument("--limit", type=int, default=20)
-    p = command("audit", "只读检查知识状态和审批中断，仅显示计数与问题类别")
+    p = command("audit", "只读检查知识状态和审批中断，默认仅显示计数与问题类别")
     p.add_argument("--id", help="只核查一个完整的条目标识")
+    p.add_argument("--show-ids", action="store_true", help="按页列出本项目可核实的问题标识，不显示正文")
+    p.add_argument("--after", help="配合 --show-ids 从上页 next_after 继续")
+    p.add_argument("--limit", type=int, help="配合 --show-ids，每页 1 到 100 条，默认 20")
     command("vector-status", "只读查看向量接口、已批准条目数和本地索引状态")
     if read_only:
         return
@@ -534,7 +537,8 @@ def _entry_command(args):
             result = store.propose(project=args.project, title=args.title, kind=args.kind, text=text,
                                    source=args.source, dry_run=args.dry_run, reopen=args.reopen)
         elif args.cmd == "audit":
-            result = store.audit(args.project, ident=args.id)
+            result = store.audit(args.project, ident=args.id, show_ids=args.show_ids,
+                                 limit=args.limit, after=args.after)
         elif args.cmd == "review":
             result = store.review_page(args.project, args.state, ident=args.id, query=args.query,
                                        limit=args.limit, after=args.after)
@@ -574,6 +578,12 @@ def _entry_command(args):
         for label, key in (("当前项目", "issues"), ("无法验证归属", "unverified")):
             for reason, count in sorted(result[key].items()):
                 print(f"  {label}  {reason}  {count}")
+        if args.show_ids:
+            print(f"本项目可核实的问题条目共 {result['affected_count']} 条")
+            for entry in result["entries"]:
+                print(f"  {entry['id']}  {', '.join(entry['issues'])}")
+            if result["next_after"]:
+                print(f"继续查看请使用 --show-ids --after {result['next_after']}")
         if not result["ok"]:
             print("检查未修改文件。请保留原件，核对版本与审核状态后再操作。")
     elif args.cmd == "vector-prune":

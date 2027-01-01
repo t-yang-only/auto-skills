@@ -21,11 +21,13 @@ from typing import Any, Iterator, Optional
 if __package__:
     from . import private_sync_policy, project_registry, untrusted_text
     from .nm_register import FileMutex
+    from .runtime_io import publish_new_file as _publish_new
 else:
     import private_sync_policy
     import project_registry
     import untrusted_text
     from nm_register import FileMutex
+    from runtime_io import publish_new_file as _publish_new
 
 
 KINDS = ("fact", "decision", "procedure", "lesson", "preference")
@@ -52,16 +54,6 @@ _RAW_FIELD = re.compile(
     r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:raw[_ -]?(?:prompt|input)|user[_ -]?query|"""
     r"""system[_ -]?prompt|original[_ -]?prompt|原始提示词|原始输入|原始对话|用户原话|transcript)"""
     r"""["']?[ \t]*(?:[:：=]|\r?$)""")
-_PROMPT_VALUE = re.compile(
-    r"""(?im)(?:^|[{\[,])[ \t]*["'](?:prompts?|user[_ -]?prompt)["'][ \t]*:[ \t]*["'\[]""")
-_ROLE = re.compile(
-    r"""(?im)(?:^|[{\[,\-])[ \t]*["']?(?:role|speaker|from)["']?[ \t]*:[ \t]*["']?"""
-    r"""(?:user|assistant|system|tool|developer|human|gpt|用户|助手)\b""")
-_MESSAGE = re.compile(
-    r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages|text|value)["']?[ \t]*:""")
-_DIALOGUE_TAG = re.compile(r"(?is)<(user|assistant|用户|助手)>[^<]+</\1>")
-_DIALOGUE_HEADING = re.compile(
-    r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(user|assistant|用户|助手)(?:\*\*)?[ \t]*\r?$")
 _LOCAL = re.compile(
     r"(?i)(?:(?<![a-z0-9])[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<![a-z0-9_./-])~[\\/]|"
     r"\$(?:HOME|\{HOME\}|env:(?:USERPROFILE|APPDATA|LOCALAPPDATA))[\\/]|"
@@ -129,13 +121,8 @@ def _clean(value: str, length: int, *, multiline: bool = False) -> str:
 
 
 def _is_transcript(text: str) -> bool:
-    if (_TRANSCRIPT.search(text) or _RAW_FIELD.search(text)
-            or _PROMPT_VALUE.search(text) or _DIALOGUE_TAG.search(text)):
-        return True
-    if _ROLE.search(text) and _MESSAGE.search(text):
-        return True
-    sides = {m.group(1).casefold() in ("user", "用户") for m in _DIALOGUE_HEADING.finditer(text)}
-    return len(sides) == 2
+    return bool(_TRANSCRIPT.search(text) or _RAW_FIELD.search(text)
+                or private_sync_policy.contains_session_export(text))
 
 
 def _check_content(combined: str) -> None:
@@ -309,17 +296,16 @@ def _write(target: Path, record: dict) -> None:
     try:
         # The review lock serializes cooperating writers. A concurrent import
         # must not be overwritten even if it appears after the existence check.
-        if os.name == "nt":
-            os.rename(name, target)  # Windows rename refuses an existing name.
-        else:
-            os.link(name, target)  # Same-directory, exclusive publication on POSIX.
+        _publish_new(name, target)
+        name = None
     except FileExistsError:
         raise KnowledgeError("目标条目在写入期间出现，原件已保留", "revision_conflict") from None
     finally:
-        try:
-            os.unlink(name)
-        except FileNotFoundError:
-            pass
+        if name is not None:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
 
 
 class KnowledgeStore:
@@ -546,8 +532,9 @@ class KnowledgeStore:
             self._approved_checks.pop(ident, None)
         self._path(state, ident).unlink()
 
-    def audit(self, project: str, *, ident: Optional[str] = None) -> dict:
-        """Summarize validated project records without displaying data or mutating recovery state.
+    def audit(self, project: str, *, ident: Optional[str] = None, show_ids: bool = False,
+              limit: Optional[int] = None, after: Optional[str] = None) -> dict:
+        """Summarize validated project records. Only expose issue IDs on explicit request.
 
         Damaged records cannot safely be attributed to any project. Count them
         separately across the inspected files, without names, identifiers or text.
@@ -555,6 +542,16 @@ class KnowledgeStore:
         validate_project(project)
         if ident is not None:
             _validate_id(ident)
+        if type(show_ids) is not bool or (show_ids and ident is not None):
+            raise KnowledgeError("--show-ids 仅用于项目问题列表，不能和 --id 同用", "invalid_scope")
+        if not show_ids and (limit is not None or after is not None):
+            raise KnowledgeError("核查翻页需要明确指定 --show-ids", "invalid_cursor")
+        if after is not None and (not isinstance(after, str) or not _ID.fullmatch(after)):
+            raise KnowledgeError("请提供上一页末条标识", "invalid_cursor")
+        limit = 20 if limit is None else limit
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise KnowledgeError("条数范围为 1 到 100")
+        shown, affected, more = [], 0, False
         counts = dict(pending=0, approved=0, rejected=0, revoked=0)
         issues: dict[str, int] = {}
         unverified: dict[str, int] = {}
@@ -580,10 +577,10 @@ class KnowledgeStore:
                         continue
                     files.setdefault(path.stem, []).append(state)
 
-        for key, locations in files.items():
+        for key in sorted(files) if show_ids else files:
             records = {}
             failed = False
-            for state in locations:
+            for state in files[key]:
                 try:
                     entry = self._read(state, key)
                 except KnowledgeError as exc:
@@ -606,26 +603,39 @@ class KnowledgeStore:
             marker = records.get("decisions")
             pending = records.get("pending")
             approved = records.get("approved")
+            reasons = []
             if marker:
                 counts[marker["state"]] += 1
                 if approved:
-                    note(issues, "finish_withdrawal" if marker["state"] == "revoked" and
-                         marker.get("target_digest") == approved["digest"] else "revision_conflict")
+                    same = marker["state"] == "revoked" and marker.get("target_digest") == approved["digest"]
+                    reasons.append("finish_withdrawal" if same else "revision_conflict")
                 if pending:
-                    note(issues, "finish_rejection" if marker["state"] == "rejected" and
-                         marker.get("target_digest") == pending["digest"] else "preserved_pending")
-                continue
-            if approved:
-                counts["approved"] += 1
-            if pending and approved:
-                if _proposal_digest(approved) == pending["digest"]:
-                    note(issues, "finish_approval")
-                    continue
-                note(issues, "revision_conflict")
-            if pending:
-                counts["pending"] += 1
-        return {"project": project, "ok": not (issues or unverified), "network": False,
-                "counts": counts, "issues": issues, "unverified": unverified}
+                    same = marker["state"] == "rejected" and marker.get("target_digest") == pending["digest"]
+                    reasons.append("finish_rejection" if same else "preserved_pending")
+            else:
+                if approved:
+                    counts["approved"] += 1
+                if pending and approved and _proposal_digest(approved) == pending["digest"]:
+                    reasons.append("finish_approval")
+                elif pending:
+                    counts["pending"] += 1
+                    if approved:
+                        reasons.append("revision_conflict")
+            if reasons:
+                affected += 1
+                for reason in reasons:
+                    note(issues, reason)
+                if show_ids and (after is None or key > after):
+                    if len(shown) < limit:
+                        shown.append({"id": key, "issues": reasons})
+                    else:
+                        more = True
+
+        result = {"project": project, "ok": not (issues or unverified), "network": False,
+                  "counts": counts, "issues": issues, "unverified": unverified}
+        if show_ids:
+            result.update(affected_count=affected, entries=shown, next_after=shown[-1]["id"] if more else None)
+        return result
 
     def review_page(self, project: str, state: str = "pending", *, ident: Optional[str] = None,
                     query: Optional[str] = None, limit: int = 20, after: Optional[str] = None) -> dict:

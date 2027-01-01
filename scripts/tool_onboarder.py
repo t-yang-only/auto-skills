@@ -12,6 +12,8 @@ tool_onboarder.py — 新增工具与技能自动化纳管、双轨归类与私�
 3. 【双轨台账维护】：
    - 公共工具维护 `tools/registry.json`
    - 私有自定义工具维护 `.evolution/custom_skills/registry.json`
+   - 显式配置的私有技能目录若是经核实的 .evolution 独立子目录，仅在本机维护。
+     外部目录只查询登记表，不接管、不自动迁移或修改文件。
 4. 【私有技能的可选同步】：
    - 本地安装、更新或删除成功后，先记录操作，再按本机 private_sync.auto_push 和隔离设置检查同步。
    - 仅在已配置私有远端时逐文件审核，符合规则的变更才能提交和推送。
@@ -45,13 +47,14 @@ import json
 import importlib
 import stat
 import tempfile
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 import shutil
 import argparse
 import re
-from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple
+from pathlib import Path, PureWindowsPath
+from typing import Dict, List, Any, NamedTuple, Optional, Tuple
 
 if __name__ == "__main__" and any(arg in ("--list", "--status", "--dry-run", "--help", "-h") for arg in sys.argv[1:]):
     sys.dont_write_bytecode = True
@@ -64,6 +67,7 @@ PUBLIC_REGISTRY_FILE = PUBLIC_TOOLS_DIR / "registry.json"
 EVOLUTION_DIR = SKILL_ROOT / ".evolution"
 CUSTOM_SKILLS_DIR = EVOLUTION_DIR / "custom_skills"
 CUSTOM_REGISTRY_FILE = CUSTOM_SKILLS_DIR / "registry.json"
+_DEFAULT_CUSTOM = CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE
 
 # description 契约词表的唯一来源在 skill_contract.py：判据（_test_registry.py）
 # 与纳管入口（本文件）共用一份。此前这套词表只活在判据里、入口不查，于是
@@ -439,9 +443,41 @@ def _listed_tools(base_dir: Path, registry_file: Path, scope_name: str) -> Dict[
     return registry.get("tools", {})
 
 
+class _PrivateCatalog(NamedTuple):
+    directory: Path
+    registry: Path
+    kind: str
+
+
+# 嵌套的预览、拷贝和重扫使用同一个落点。下一轮调用仍要读取最新配置。
+_CATALOG = ContextVar("tool_onboarder_catalog", default=None)
+
+
+@contextmanager
+def _catalog_call():
+    if _CATALOG.get() is not None:
+        yield
+        return
+    token = _CATALOG.set({})
+    try:
+        yield
+    finally:
+        _CATALOG.reset(token)
+
+
+def _private_catalog() -> _PrivateCatalog:
+    request = _CATALOG.get()
+    if request is None:
+        return _configured_catalog()
+    if "private" not in request:
+        request["private"] = _configured_catalog()
+    return request["private"]
+
+
 def _scopes():
+    private = _private_catalog()
     return ((PUBLIC_TOOLS_DIR, PUBLIC_REGISTRY_FILE, "public_tools"),
-            (CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE, "custom_skills"))
+            (private.directory, private.registry, "custom_skills"))
 
 
 _SOURCE_HINT = "请回到源码目录运行 python scripts/wizard_setup.py --check-deploy。"
@@ -454,6 +490,10 @@ _SCOPE_HINTS = {
     "PUBLIC_SOURCE_REQUIRED": "公共工具只能在源码目录内更新。" + _SOURCE_HINT,
     "INVALID_CATALOG": "请先备份并修复 registry.json，检查重复字段、无效数值和 tools 结构，再执行 --status。",
     "UNSAFE_CATALOG": "请检查技能根、.evolution 和 registry.json 的链接、文件类型及访问权限。",
+    "UNVERIFIED_CATALOG": "无法确认配置的私有技能目录，请检查 PyYAML 和 evolution_vault.custom_skills_dir。",
+    "EXTERNAL_CATALOG": "配置的外部私有技能目录仅可查询。请在该目录的所属工具中维护，或在核对备份后显式改回默认目录。",
+    "UNSAFE_PRIVATE_ROOT": "请使用 .evolution 的独立普通子目录存放技能，不得使用多层目录、其他功能目录或链接。",
+    "CATALOG_CHANGED": "操作期间私有技能目录配置已改变，请重新核对 --list 和 --status 后再试。",
 }
 
 
@@ -465,7 +505,8 @@ class ScopeError(OSError):
 
 def _scope_failure(exc: OSError) -> Dict[str, Any]:
     code = exc.code if isinstance(exc, ScopeError) else "UNSAFE_CATALOG"
-    reason = "invalid_registry" if code == "INVALID_CATALOG" else "unsafe_or_unreadable"
+    reason = {"INVALID_CATALOG": "invalid_registry", "EXTERNAL_CATALOG": "external_read_only",
+              "CATALOG_CHANGED": "location_changed"}.get(code, "unsafe_or_unreadable")
     return {"status": "error", "reason": reason, "warning_code": code,
             "recovery_hint": _SCOPE_HINTS[code]}
 
@@ -497,9 +538,118 @@ def _verify_registries(scopes) -> None:
         _read_registry(path)
 
 
+_RESERVED_PRIVATE = frozenset({
+    "knowledge", "memory", "registry", "secrets", "profile", "stats", "state", "journal",
+    "obsidian_sync", "db_spool", "vector", "vectors", "vector_store", "config", "backups", "archive",
+})
+
+
+def _configured_catalog(*, refresh: bool = False) -> _PrivateCatalog:
+    """读取与路由器一致的配置。嵌入方显式替换的目录仍按原接口处理。"""
+    fallback = _PrivateCatalog(CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE, "default")
+    if (CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE) != _DEFAULT_CUSTOM:
+        return fallback
+    try:
+        config = _sibling("config_manager")
+        if refresh:
+            config.invalidate_config_cache()
+        vault, issue = config.read_value_status("evolution_vault", {})
+        if issue == "MISSING_PYYAML" and not any(os.path.lexists(p) for p in
+                                                  (config.CONFIG_FILE, config.EVOLUTION_OVERRIDE)):
+            return fallback
+        if issue or not isinstance(vault, dict):
+            raise ScopeError("UNVERIFIED_CATALOG")
+        raw = vault.get("custom_skills_dir")
+        if raw in (None, ""):
+            return fallback
+        if not isinstance(raw, str) or not raw.strip() or any(ord(c) < 32 for c in raw):
+            raise ScopeError("UNSAFE_PRIVATE_ROOT")
+        path, win = Path(raw), PureWindowsPath(raw)
+        if (raw.startswith(("\\", "//", "/\\")) or (win.anchor and not path.is_absolute())
+                or any(":" in p for p in (win.parts[1:] if win.anchor else win.parts))):
+            raise ScopeError("UNSAFE_PRIVATE_ROOT")
+        if not path.is_absolute():
+            path = SKILL_ROOT / path
+        if path == CUSTOM_SKILLS_DIR:
+            return fallback
+        # 受管副本不能借旧配置读取源机器上的自定义位置。
+        source_issue = config.deployment_source_issue()
+        if source_issue:
+            raise ScopeError(source_issue)
+        verified = validate_evolution_root(EVOLUTION_DIR)
+        if ".." in win.parts:
+            # 允许 ../other/skills 这样的外部登记表查询，不允许借此重新进入私有区写入。
+            if any(_is_link_like(p) for p in reversed(path.parents)):
+                raise ScopeError("UNSAFE_PRIVATE_ROOT")
+            path = Path(os.path.abspath(path))
+            if path.is_relative_to(EVOLUTION_DIR) or path.is_relative_to(verified):
+                raise ScopeError("UNSAFE_PRIVATE_ROOT")
+        if path.is_relative_to(PUBLIC_TOOLS_DIR):
+            raise ScopeError("UNSAFE_PRIVATE_ROOT")
+        for parent in (EVOLUTION_DIR, verified):
+            if path == parent / "custom_skills":
+                return fallback
+            if path.is_relative_to(parent):
+                if (path.parent != parent or path.name.casefold() in _RESERVED_PRIVATE
+                        or not re.fullmatch(r"[^\W_][\w -]*", path.name) or _windows_alias(path.name)):
+                    raise ScopeError("UNSAFE_PRIVATE_ROOT")
+                local = EVOLUTION_DIR / path.name
+                return _PrivateCatalog(local, local / "registry.json", "local")
+        return _PrivateCatalog(path, path / "registry.json", "external")
+    except ScopeError:
+        raise
+    except (Exception, SystemExit):
+        raise ScopeError("UNVERIFIED_CATALOG") from None
+
+
+def _check_dedicated_directory(private: _PrivateCatalog) -> None:
+    """非默认目录不能有无关数据，防止把普通用户目录的子项当作工具替换。"""
+    if private.kind != "local":
+        return
+    try:
+        if _existing_directory(private.directory) is None:
+            return
+        for item in private.directory.iterdir():
+            if item == private.registry:
+                _, registry = _read_registry(item)
+                if "tools" not in registry or registry.get("scope") not in (None, "custom_skills"):
+                    raise ScopeError("UNSAFE_PRIVATE_ROOT")
+                continue
+            if item.name == ".registry.json.autoskills.guard":
+                _guard_scope(item.parent, item)
+                continue
+            if item.name.lower().startswith((".onboard-", ".registry.json.")) and item.name.lower().endswith(".tmp"):
+                continue  # 由 _pending 单独处理，不自动清理
+            if not _valid_tool_name(item.name) or _existing_directory(item) is None:
+                raise ScopeError("UNSAFE_PRIVATE_ROOT")
+            entry = (item / "SKILL.md").lstat()
+            if _link_stat(entry) or not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise ScopeError("UNSAFE_PRIVATE_ROOT")
+    except ScopeError:
+        raise
+    except OSError:
+        raise ScopeError("UNSAFE_PRIVATE_ROOT") from None
+
+
+def _list_private() -> dict:
+    private = _private_catalog()
+    if private.kind == "external":
+        # 只读取明确登记的信息，不能枚举一个由配置指向的任意外部目录。
+        if any(_is_link_like(p) for p in (*reversed(private.directory.parents), private.directory)):
+            raise ScopeError("UNSAFE_PRIVATE_ROOT")
+        _guard_scope(private.directory, private.registry)
+        print_text("[INFO] 私有技能来自 evolution_vault.custom_skills_dir 指定的外部目录，"
+                   "仅展示已登记的技能。", file=sys.stderr)
+        return _read_registry(private.registry)[1].get("tools", {})
+    if private.kind == "local":
+        _guard_scope(private.directory, private.registry)
+        _check_dedicated_directory(private)
+        print_text(f"[INFO] 私有技能目录 .evolution/{private.directory.name}，仅在本地维护。", file=sys.stderr)
+    return _listed_tools(private.directory, private.registry, "custom_skills")
+
+
 def _write_mode(target: str = "custom") -> str:
     """合法快照只写共享私有区。独立副本须由本机确认且不触发外发。"""
-    _guard_scope(CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE)
     try:
         config = _sibling("config_manager")
         local_only, issue = config.deployment_write_scope()
@@ -517,11 +667,21 @@ def _write_mode(target: str = "custom") -> str:
         mode = "shared" if os.path.normcase(SKILL_ROOT.parent.name) == ".dist" else "source"
     if mode != "source" and target == "public":
         raise ScopeError("PUBLIC_SOURCE_REQUIRED")
+    private = _private_catalog()
+    if private.kind == "external":
+        if target != "public":
+            raise ScopeError("EXTERNAL_CATALOG")
+    else:
+        _guard_scope(private.directory, private.registry)
+        _check_dedicated_directory(private)
     return mode
 
 
 def _writable_scopes(target: str = "custom"):
-    return _scopes() if _write_mode(target) == "source" else _scopes()[1:]
+    mode = _write_mode(target)
+    if target == "public" and _private_catalog().kind == "external":
+        return _scopes()[:1]
+    return _scopes() if mode == "source" else _scopes()[1:]
 
 
 # 当前线程的发布流程会重入台账扫描。只能忽略自己实际创建的这一处暂存。
@@ -554,6 +714,12 @@ def _pending(scopes, active=None):
                     yield scope, "registry", path
 
 
+def _preview_pending(target: str) -> bool:
+    scopes = _writable_scopes(target)
+    _verify_registries(scopes if _private_catalog().kind == "external" else _scopes())
+    return any(_pending(scopes))
+
+
 def _intent(stage: Path) -> Dict[str, str]:
     """只读可信的短标记，损坏、链接及未知内容统一留待人工核对。"""
     try:
@@ -576,6 +742,7 @@ def _intent(stage: Path) -> Dict[str, str]:
     return {}
 
 
+@_catalog_call()
 def maintenance_status(*, registries_checked: bool = False) -> Dict[str, Any]:
     """此查询不建目录和锁。观察到临时文件时也可能是正常操作尚在执行。"""
     try:
@@ -592,14 +759,28 @@ def maintenance_status(*, registries_checked: bool = False) -> Dict[str, Any]:
     return result
 
 
+def _check_binding(*, refresh: bool = False) -> None:
+    """等待写锁、复制和扫描期间配置可能被改动，不得继续覆盖旧位置。"""
+    if _CATALOG.get() is None:
+        return
+    private = _private_catalog()
+    if private != _configured_catalog(refresh=refresh):
+        raise ScopeError("CATALOG_CHANGED")
+    if private.kind == "local":
+        _guard_scope(private.directory, private.registry)
+        _check_dedicated_directory(private)
+
+
 @contextmanager
 def _locked_scopes(scopes):
     """始终按公共、私有的顺序加锁。安装或卸载期间的全量扫描可重入同一批锁。"""
+    _check_binding(refresh=True)
     _verify_registries(scopes)
     with ExitStack() as locks:
         for base, registry, _ in scopes:
             base.mkdir(parents=True, exist_ok=True)
             locks.enter_context(file_lock(registry))
+        _check_binding()
         # 取得全部锁之后才判断，避免把仍在执行的其他进程当成中断。
         if any(_pending(scopes, _ACTIVE_STAGE.get())):
             raise PendingOperation("发现未确认的临时项，已停止覆盖。请先执行 --status。")
@@ -631,6 +812,31 @@ def _write_registry(path: Path, data: Optional[bytes]) -> None:
             tmp.unlink(missing_ok=True)
 
 
+def _preserve_keywords(base: Path, previous: dict, current: dict) -> None:
+    """手填触发词优先精确匹配。只有两种拼写确实指向同一普通目录时才兼容大小写变化。"""
+    aliases = {}
+    for name in previous:
+        key = name.casefold()
+        aliases[key] = name if key not in aliases else None
+    counts = Counter(map(str.casefold, current))
+    for name, item in current.items():
+        old = name
+        if name not in previous:
+            key = name.casefold()
+            old = aliases.get(key)
+            if counts[key] != 1 or not _valid_tool_name(old) or not _valid_tool_name(name):
+                continue
+            try:
+                a, b = _existing_directory(base / old), _existing_directory(base / name)
+            except OSError:
+                continue
+            if a is None or b is None or not a.st_ino or not os.path.samestat(a, b):
+                continue
+        prior = previous[old]
+        if isinstance(prior, dict) and isinstance(prior.get("keywords"), (str, list)):
+            item["keywords"] = prior["keywords"]
+
+
 def _refresh_scopes(scopes) -> List[Dict[str, Any]]:
     """先构造所有新台账，再逐份替换。后一份失败时按原始字节恢复先前的文件。"""
     with _locked_scopes(scopes), ExitStack() as rollback:
@@ -638,13 +844,10 @@ def _refresh_scopes(scopes) -> List[Dict[str, Any]]:
         for base, path, scope in scopes:
             old, previous = _read_registry(path)
             current = _collect_registry(base, scope)
-            # 用户手填的触发词不在 SKILL.md 中，重扫时应按技能名保留。
-            for name, item in current["tools"].items():
-                prior = previous.get("tools", {}).get(name)
-                if isinstance(prior, dict) and isinstance(prior.get("keywords"), (str, list)):
-                    item["keywords"] = prior["keywords"]
+            _preserve_keywords(base, previous.get("tools", {}), current["tools"])
             content = json.dumps(current, ensure_ascii=False, indent=2).encode("utf-8")
             prepared.append((path, old, content, current))
+        _check_binding(refresh=True)
         for path, old, content, _ in prepared:
             if content != old:
                 _write_registry(path, content)
@@ -653,12 +856,17 @@ def _refresh_scopes(scopes) -> List[Dict[str, Any]]:
         return [item[3] for item in prepared]
 
 
+@_catalog_call()
 def scan_dir(base_dir: Path, registry_file: Path, scope_name: str) -> Dict[str, Any]:
-    if base_dir in (PUBLIC_TOOLS_DIR, CUSTOM_SKILLS_DIR):
+    private = _private_catalog()
+    if base_dir == CUSTOM_SKILLS_DIR and base_dir != private.directory:
+        raise ScopeError("CATALOG_CHANGED")
+    if base_dir in (PUBLIC_TOOLS_DIR, private.directory):
         _write_mode("public" if base_dir == PUBLIC_TOOLS_DIR else "custom")
     return _refresh_scopes(((base_dir, registry_file, scope_name),))[0]
 
 
+@_catalog_call()
 def scan_and_refresh_all() -> Dict[str, Any]:
     """源码刷新双台账，已部署入口只刷新私有台账，公共区不加锁、不写入。"""
     scopes = _writable_scopes()
@@ -732,7 +940,8 @@ def _publish_skill(target: Path, expected, *, source: Optional[Path] = None,
                    category: str = "general", file_count: int = 0) -> None:
     """拷贝、校验、换目录、更新台账。仅在两份台账成功后清理原版本。"""
     scope = "public" if target.parent == PUBLIC_TOOLS_DIR else "custom"
-    with _locked_scopes(_writable_scopes(scope)):
+    scopes = _writable_scopes(scope)
+    with _locked_scopes(scopes):
         # 临时目录必须位于目标盘；源可以在其他驱动器，绝不移动源文件。
         stage = Path(tempfile.mkdtemp(dir=target.parent, prefix=".onboard-", suffix=".tmp"))
         incoming, old = stage / "incoming", stage / "old"
@@ -754,6 +963,7 @@ def _publish_skill(target: Path, expected, *, source: Optional[Path] = None,
                         raise OSError("无法写入技能类别")
                 if any(level == GATE_BLOCK for level, _, _ in preflight_skill_dir(incoming)):
                     raise OSError("临时副本未通过复核")
+            _check_binding(refresh=True)
             current = _existing_directory(target)
             if ((current is None) != (expected is None)
                     or current is not None and not os.path.samestat(current, expected)):
@@ -767,7 +977,10 @@ def _publish_skill(target: Path, expected, *, source: Optional[Path] = None,
                     rollback.callback(target.rename, incoming)
                 token = _ACTIVE_STAGE.set(stage)
                 try:
-                    scan_and_refresh_all()
+                    if scope == "public" and len(scopes) == 1:
+                        _refresh_scopes(scopes)  # 外部私有目录只读，公共安装只更新公共台账
+                    else:
+                        scan_and_refresh_all()
                 finally:
                     _ACTIVE_STAGE.reset(token)
                 rollback.pop_all()
@@ -810,6 +1023,19 @@ def _valid_tool_name(name: str) -> bool:
             and name.casefold() != "registry.json" and not (os.name == "nt" and _windows_alias(name)))
 
 
+def _warn_builtin_name(name: str) -> None:
+    """同名安装仍可保留，但路由会先查内置技能。精简安装可能没有成员模块。"""
+    try:
+        catalog = _sibling("skill_catalog")
+        builtins = (m[0] for m in catalog.MEMBERS if m[0] not in catalog.OPTIONAL_MEMBERS)
+        if any(key.casefold() == name.casefold() for key in builtins):
+            print_text(f"[WARN] 私有技能【{name}】与内置成员同名，路由优先使用内置技能。"
+                       "如需单独匹配，请用 --name 指定其他名称。", file=sys.stderr)
+    except (ImportError, AttributeError):
+        pass
+
+
+@_catalog_call()
 def add_external_tool(
     source_path: str,
     tool_name: Optional[str] = None,
@@ -867,7 +1093,7 @@ def add_external_tool(
     except OSError as exc:
         print(f"[ERROR] 无法确认技能台账位置：{exc}")
         return False
-    base = PUBLIC_TOOLS_DIR if target == "public" else CUSTOM_SKILLS_DIR
+    base = PUBLIC_TOOLS_DIR if target == "public" else _private_catalog().directory
     # 自环/循环链接上 resolve() 会抛异常（3.11 是 `RuntimeError: Symlink loop from ...`，
     # 3.13 起改抛 OSError(ELOOP)），且发生在下面两道闸**之前**，于是「拒绝写入」变成了
     # 未捕获崩溃（agy 第 39 轮 A 实测 dry_run 与非 dry_run 均崩）。根自身与落点都要包住
@@ -892,18 +1118,19 @@ def add_external_tool(
         return False
 
     target_dir = base / name
-    scope_desc = "公共工具区 (tools/)" if target == "public" else "用户私有进化区 (.evolution/custom_skills/)"
+    scope_desc = "公共工具区 (tools/)" if target == "public" else f"用户私有进化区 (.evolution/{base.name}/)"
 
     try:
-        _guard_scope(base, PUBLIC_REGISTRY_FILE if target == "public" else CUSTOM_REGISTRY_FILE)
+        _guard_scope(base, PUBLIC_REGISTRY_FILE if target == "public" else _private_catalog().registry)
         expected = _existing_directory(target_dir)
         overwritten = expected is not None
         file_count = _check_tree(src, copying=True)
         if overwritten:
             _check_tree(target_dir)
+        if target == "custom":
+            _warn_builtin_name(name)
         if dry_run:
-            _verify_registries(_scopes())
-            if any(_pending(_writable_scopes(target))):
+            if _preview_pending(target):
                 raise OSError("请先执行 --status 检查未完成的纳管操作")
             print("[dry-run] 将通过门禁并纳管【%s】→ %s（%s）"
                   % (name, scope_desc, "覆盖已存在目录" if overwritten else "新建"))
@@ -927,12 +1154,13 @@ def add_external_tool(
     except Exception:
         pass
 
-    if target == "custom" and auto_push_private and mode != "copy":
+    if target == "custom" and auto_push_private and mode != "copy" and _private_catalog().kind == "default":
         _sync_custom_change(f"feat: onboard custom skill [{name}]")
 
     return True
 
 
+@_catalog_call()
 def remove_tool(
     name: str,
     target: str = "custom",
@@ -958,7 +1186,7 @@ def remove_tool(
     except OSError as exc:
         print(f"[ERROR] 无法确认技能台账位置：{exc}")
         return False
-    base = PUBLIC_TOOLS_DIR if target == "public" else CUSTOM_SKILLS_DIR
+    base = PUBLIC_TOOLS_DIR if target == "public" else _private_catalog().directory
     entry = base / name
     try:
         root = base.resolve()
@@ -983,14 +1211,13 @@ def remove_tool(
         return False
 
     try:
-        _guard_scope(base, PUBLIC_REGISTRY_FILE if target == "public" else CUSTOM_REGISTRY_FILE)
+        _guard_scope(base, PUBLIC_REGISTRY_FILE if target == "public" else _private_catalog().registry)
         expected = _existing_directory(entry)
         if expected is None:
             return False
         files = _check_tree(entry)
         if dry_run:
-            _verify_registries(_scopes())
-            if any(_pending(_writable_scopes(target))):
+            if _preview_pending(target):
                 raise OSError("请先执行 --status 检查未完成的纳管操作")
             print(f"[dry-run] 将删除 {resolved}（{files} 个文件）并重扫台账，未做任何改动")
             return True
@@ -1011,7 +1238,7 @@ def remove_tool(
     except Exception:
         pass
 
-    if target == "custom" and auto_push_private and mode != "copy":
+    if target == "custom" and auto_push_private and mode != "copy" and _private_catalog().kind == "default":
         _sync_custom_change(f"chore: remove custom skill [{name}]")
 
     return True
@@ -1029,6 +1256,7 @@ class _SingleValue(argparse.Action):
         setattr(namespace, self.dest, values)
 
 
+@_catalog_call()
 def main():
     parser = argparse.ArgumentParser(description="auto-skills 新增工具纳管、双轨归类与私有 Git 自动同步引擎 (v3.0)")
     parser.add_argument("--scan", action="store_true", help="扫描公共 tools/ 与私有 custom_skills/ 重新生成台账")
@@ -1076,9 +1304,7 @@ def main():
 
     if args.dry_run and (args.remove or args.add or args.dir):
         try:
-            scopes = _writable_scopes(args.target)
-            _verify_registries(_scopes())
-            if any(_pending(scopes)):
+            if _preview_pending(args.target):
                 print(json.dumps({"status": "pending", "recovery_hint": "请先执行 --status。" + _RECOVERY_HINT},
                                  ensure_ascii=False))
                 sys.exit(1)
@@ -1122,8 +1348,7 @@ def main():
         try:
             combined = {
                 "public_tools": _listed_tools(PUBLIC_TOOLS_DIR, PUBLIC_REGISTRY_FILE, "public_tools"),
-                "custom_private_skills": _listed_tools(CUSTOM_SKILLS_DIR, CUSTOM_REGISTRY_FILE,
-                                                       "custom_skills"),
+                "custom_private_skills": _list_private(),
             }
         except ScopeError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)

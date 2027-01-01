@@ -101,6 +101,59 @@ class TestEntries(unittest.TestCase):
         self.assertEqual(selected["counts"]["rejected"], 1)
         self.assertEqual(sum(selected["counts"].values()), 1)
 
+    def test_audit_problem_ids_are_opt_in_paginated_and_verified(self):
+        def interrupted(project, index):
+            spec = dict(EXAMPLE, project=project, text=CONTENT + str(index))
+            key = self.store.propose(**spec)["id"]
+            draft = self.root / "pending" / (key + ".json")
+            before = draft.read_bytes()
+            self.store.transition(project, key, "approve")
+            draft.write_bytes(before)
+            return key
+
+        keys = sorted(interrupted("alpha", i) for i in range(7))
+        foreign = interrupted("beta", 0)
+        clean = self.store.propose(**EXAMPLE)["id"]
+        broken = "e" * 32
+        (self.root / "pending" / (broken + ".json")).write_bytes(b'{"project":"alpha","text":"hidden-test"}')
+        before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
+        raw = self.run_cli("audit", "--project", "alpha", "--json", rc=1).stdout
+        self.assertNotIn("entries", json.loads(raw))
+        self.assertFalse(any(key in raw for key in (*keys, foreign, clean, broken)))
+        first = self.run_cli("audit", "--project", "alpha", "--show-ids", "--limit", "3", "--json", rc=1)
+        result = json.loads(first.stdout)
+        self.assertEqual(result["affected_count"], 7)
+        self.assertEqual(result["issues"], {"finish_approval": 7})
+        self.assertEqual(len(result["unverified"]), 1)
+        self.assertEqual(result["entries"], [{"id": key, "issues": ["finish_approval"]} for key in keys[:3]])
+        self.assertEqual(result["next_after"], keys[2])
+        for hidden in (CONTENT, EXAMPLE["title"], EXAMPLE["source"], "hidden-test", foreign, clean, broken):
+            self.assertNotIn(hidden, first.stdout + first.stderr)
+        self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.read_bytes())
+                                  for p in self.root.rglob("*") if p.is_file()})
+        self.store.transition("alpha", keys[2], "approve")
+        second = self.store.audit("alpha", show_ids=True, after=keys[2], limit=3)
+        self.assertEqual(second["affected_count"], 6)
+        self.assertEqual([row["id"] for row in second["entries"]], keys[3:6])
+        last = self.store.audit("alpha", show_ids=True, after=second["next_after"], limit=3)
+        self.assertEqual([row["id"] for row in last["entries"]], keys[6:])
+        self.assertIsNone(last["next_after"])
+        shown = self.run_cli("audit", "--project", "alpha", "--show-ids", "--limit", "1", rc=1)
+        self.assertIn(keys[0], shown.stdout)
+        self.assertIn("--after", shown.stdout)
+        self.assertNotIn(keys[1], shown.stdout)
+
+    def test_problem_id_listing_never_implied_by_limit_or_abbreviated_flags(self):
+        for options in ({"after": "a" * 32}, {"limit": 1}, {"show_ids": 1},
+                        {"show_ids": True, "after": "not-an-id"},
+                        {"show_ids": True, "ident": "a" * 32},
+                        {"show_ids": True, "limit": True}, {"show_ids": True, "limit": 101}):
+            with self.subTest(options=options), self.assertRaises(ke.KnowledgeError):
+                self.store.audit("alpha", **options)
+        self.run_cli("audit", "--project", "alpha", "--show", rc=2)
+        self.run_cli("vector-prune", "--project", "alpha", "--ap", rc=2)
+        self.assertFalse(self.root.exists())
+
     def test_audit_reports_invalid_records_without_displaying_them(self):
         key = self.store.propose(**EXAMPLE)["id"]
         self.store.transition("alpha", key, "approve")
@@ -352,6 +405,10 @@ class TestEntries(unittest.TestCase):
                '{"role":"assistant","text":"a verbatim answer"}',
                '聊天导出\n> 1. **用户**：请保留原始消息的每个字。',
                '<user>这是聊天记录中的原始问题</user>',
+               'Human: please explain why this happened\nGPT: here is the complete answer',
+               '## Human\nHere is my original question.\n## GPT\nHere is the complete reply.',
+               '[id:abcd1234] 用户：请核对资料。 助手：已核对完成。',
+               '- [02:02] [id:abcd1234] 用户：请记录这件事。\n- [02:03] 助手：已记录。',
                '[2026-09-20T02:32:34.521Z] 用户：请保留原始问题。')
         private = ('请联系alice@example.invalid确认结果。',
                    '核对文件：~/.local/project/config',
@@ -367,6 +424,8 @@ class TestEntries(unittest.TestCase):
                         self.store.propose(**dict(EXAMPLE, text=text))
                     self.assertEqual(err.exception.code, expected)
                     self.assertNotIn(text, str(err.exception))
+        self.assertEqual(self.store.propose(**dict(EXAMPLE, project="prompt"),
+                                            dry_run=True)["action"], "would_stage")
         for sample in ('请查看相对路径 docs/guide.md 下的公开说明。',
                        '迁移时保持 https://example.invalid/~team/docs 可用。',
                        '工具包的名称是 prompt-lab 和 assistant-ui。',
@@ -578,8 +637,7 @@ class TestEntries(unittest.TestCase):
 
     def test_atomic_publish_failure_is_recoverable(self):
         ident = self.store.propose(**EXAMPLE)["id"]
-        publish = "rename" if os.name == "nt" else "link"
-        with patch.object(ke.os, publish, side_effect=OSError("injected publish error")):
+        with patch.object(ke, "_publish_new", side_effect=OSError("injected publish error")):
             with self.assertRaises(OSError):
                 self.store.transition("alpha", ident, "approve")
         self.assertEqual(self.store.list("alpha")[0]["text"], CONTENT)

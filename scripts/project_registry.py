@@ -97,7 +97,7 @@ from __future__ import annotations
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
     from .runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
-                              file_lock, note_optional_failure)
+                              file_lock, note_optional_failure, publish_new_file)
     from . import private_sync_policy as _policy
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
@@ -108,7 +108,7 @@ else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys
             for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
     from runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
-                              file_lock, note_optional_failure)
+                              file_lock, note_optional_failure, publish_new_file)
     import private_sync_policy as _policy
 from functools import lru_cache
 
@@ -3460,9 +3460,15 @@ def register_event(
         # 顺序固定为同步锁（如有）→ 单项目锁 → 登记库事件锁。
         # 同一项目的读改写和索引判定需串行，其他项目可并行渲染与处理事实。
         with _FileLock(pdir / "project.json", timeout=10.0):
-            if not force_pid:
-                _remember_binding(pid, info)
             first_sight = not pdir.exists()
+            shared = not first_sight and _SharedProfiles.candidate(pdir)
+            if shared and not _SharedProfiles().read(pdir):
+                raise ValueError("unverified-shared-profile")
+            if not force_pid:
+                if shared:
+                    _read_binding(pid)  # 已损坏的本机映射必须在追加前报错。
+                else:
+                    _remember_binding(pid, info)
             pdir.mkdir(parents=True, exist_ok=True)
 
             pts = [str(x).strip() for x in (key_points or []) if str(x).strip()]
@@ -3480,7 +3486,7 @@ def register_event(
             # 传错会让每次事件都读到空快照 → known 恒空 → 别名索引每个事件重复追加一遍
             # （两份独立评审都独立指到了这个现象，根因就是这一行）。
             prev = _load_project_json(pdir)
-            legacy = _policy.legacy_registry_record(prev) or (pdir / "portable.json").exists()
+            legacy = shared or _policy.legacy_registry_record(prev) or (pdir / "portable.json").exists()
             known = set(prev.get("aliases") or []) | set(prev.get("names") or [])
             if not legacy and (first_sight or not pj.exists()):
                 _atomic_write(pj, json.dumps(
@@ -3503,6 +3509,8 @@ def register_event(
                 "pid": pid,
                 "machine": _portable_machine(),
             }
+            if shared:
+                event["summary_only"] = True
             for key, val in (("actor", actor), ("task", task), ("note", note),
                              ("result", result), ("name", display_name),
                              ("purpose", purpose or info.get("purpose", ""))):
@@ -3550,6 +3558,17 @@ def register_event(
                 _note_error("append_event(%s)" % stage, _append_failure)
                 note_optional_failure("项目登记(%s)" % stage, _append_failure)
                 return False
+
+            if shared:
+                # 共享摘要不补造快照、索引或主机档案。本机路径只在事件成功后单独登记。
+                if not force_pid:
+                    try:
+                        _remember_binding(pid, info)
+                    except Exception as exc:
+                        # 事件已真实落盘。不能让可重建的路径映射故障诱发重复投递。
+                        _note_error("binding-after-append", OSError("local-binding"))
+                        note_optional_failure("事件已登记，本机路径映射未写入。请核对目录权限，无需重复登记", exc)
+                return True
 
             # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件
             projects, alias_index = _index_paths(root, host_key())
@@ -3835,18 +3854,226 @@ def _view_text(value, *, local=False) -> str:
     return text
 
 
+_PROFILE_NOTE = ("> 本文件由 `project_registry.py` 从事件流生成，**改它无效**（重建即覆盖）。"
+                 "要补事实请用 `project_registry.py event --note ...`。")
+_PROFILE_END = ("4. 发现本文件缺事实（作用/要点/坑）就用 `event --stage note --note` 补，"
+                "别直接改这个文件。")
+_SHARED_NOTE = ("本机仅有共享摘要，缺少完整快照和历史。新增事件独立保留，rebuild 将保留该摘要和现有索引。"
+                "请在具备完整记录的来源端重建。")
+
+
+class _SharedProfiles:
+    """仅供一次查询或重建。项目短名来自结构化索引，Markdown 只作身份核对和本机展示。"""
+
+    def __init__(self):
+        self.labels = None
+
+    @staticmethod
+    def _labels(root):
+        labels = {}
+        folder = root / "index"
+        if not _inside_root(folder):
+            return labels
+        for path in sorted(folder.glob("projects-*.jsonl")):
+            rel = "index/" + path.name
+            if _policy.path_reason("registry/" + rel, _policy.Scope()):
+                continue
+            reason, raw = _policy._disk_bytes(root, rel)
+            if reason:
+                continue
+            try:
+                rows = list(_policy._record_rows(raw.decode("utf-8-sig")))
+            except (ValueError, RecursionError):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                pid = row.get("pid")
+                if not isinstance(pid, str) or not re.fullmatch("[0-9a-f]{10}", pid):
+                    continue
+                name, at = row.get("name"), row.get("at")
+                if (set(row) != {"at", "pid", "shard", "name"} or row["shard"] != pid[:2]
+                        or not isinstance(name, str) or not name or len(name) > 120
+                        or not isinstance(at, str) or not _standard_event_time(at)
+                        or (pid in labels and labels[pid] and labels[pid][0] != name)):
+                    labels[pid] = None
+                elif pid not in labels or (labels[pid] and _ts_key(at) > _ts_key(labels[pid][1])):
+                    labels[pid] = (name, at)
+        return labels
+
+    @staticmethod
+    def candidate(pdir: Path, *, strict=False) -> bool:
+        if os.path.lexists(pdir / "portable.json"):
+            return False
+        snapshot = pdir / "project.json"
+        has_snapshot = os.path.lexists(snapshot)
+        has_profile = os.path.lexists(pdir / "profile.md")
+        streams = list(pdir.glob("events-*.jsonl"))
+        if not streams:
+            return has_profile and not has_snapshot
+        # 老版迁移也使用 v2+，只有明确标过来源的事件才进入共享摘要模式。
+        for path in streams:
+            if not path.name.startswith("events-v2+"):
+                continue
+            try:
+                with open(path, "rb", opener=checked_jsonl_opener) as fh:
+                    first = _policy._parse_row(fh.readline(_policy.MAX_BYTES + 1))
+            except (OSError, ValueError, RecursionError):
+                return has_profile and not has_snapshot
+            if not isinstance(first, dict) or "summary_only" not in first:
+                continue
+            if not has_snapshot:
+                return True
+            # 收到不完整/损坏的快照不能让仅含追加事件的项目恢复覆写。
+            try:
+                data = _doc(snapshot)
+                primary = [p for p in streams if not p.name.startswith("events-v2+")]
+                return not (data and data.get("pid") == pdir.name
+                            and data.get("identity") == "project:" + pdir.name
+                            and isinstance(data.get("names"), list) and data["names"]
+                            and all(isinstance(s, str) and s.strip() for s in data["names"])
+                            and primary and all(_SharedProfiles._stream(p, pdir.name, strict=strict, source=True)
+                                                for p in primary))
+            except (OSError, ValueError, RecursionError):
+                return True
+        return False
+
+    @staticmethod
+    def _rows(stream, strict):
+        if strict:
+            yield from stream
+            return
+        # 追加前只核对首尾两行，不让日常登记成本随历史长度增长。
+        first = stream.readline(_policy.MAX_BYTES + 1)
+        if not first or len(first) > _policy.MAX_BYTES:
+            raise ValueError("shared-stream")
+        yield first
+        start = stream.tell()
+        end = stream.seek(0, os.SEEK_END)
+        if end < start:
+            raise ValueError("shared-stream")
+        size = min(end - start, 96 * 1024)
+        while size > 0:
+            stream.seek(end - size)
+            tail = stream.read(size)
+            if len(tail) != size:
+                raise ValueError("shared-stream")
+            tail = tail.removesuffix(b"\n")
+            if size == end - start or b"\n" in tail:
+                yield tail.rsplit(b"\n", 1)[-1]
+                return
+            if size >= _policy.MAX_BYTES:
+                raise ValueError("shared-stream")
+            size = min(end - start, size * 2, _policy.MAX_BYTES)
+
+    @staticmethod
+    def _stream(path, pid, *, strict, source=False):
+        # 显式重建和巡检逐条核对，包含已轮转的历史。
+        host = _host_of_event_file(path)
+        decode = StrictJSONDecoder().decode
+        with open(path, "rb", opener=checked_jsonl_opener) as stream:
+            seen = False
+            for raw in _SharedProfiles._rows(stream, strict):
+                row = decode(raw.decode("utf-8-sig"))
+                if (not isinstance(row, dict) or type(row.get("v")) is not int or row["v"] != SCHEMA_VERSION
+                        or row.get("pid") != pid or not isinstance(row.get("machine"), dict)
+                        or row["machine"].get("host") != host or not isinstance(row.get("at"), str)
+                        or not _standard_event_time(row["at"]) or not isinstance(row.get("stage"), str)
+                        or row["stage"] not in STAGES):
+                    return False
+                # 同步回执保持既有格式，不能单独作为摘要模式的起点。
+                if source:
+                    if "summary_only" in row:
+                        return False
+                elif row.get("summary_only") is not True and not (
+                        seen and set(row) == {"v", "at", "stage", "pid", "machine", "actor", "result", "pushed"}
+                        and row["stage"] == "push" and row["actor"] == "sync_evolution"
+                        and row["result"] == "pushed" and isinstance(row["pushed"], dict)
+                        and set(row["pushed"]) == {"repo", "branch", "commit", "at"}):
+                    return False
+                seen = True
+            return seen
+
+    def read(self, pdir: Path, *, strict=False):
+        pid = pdir.name
+        if not re.fullmatch("[0-9a-f]{10}", pid) or pdir.parent.name != pid[:2]:
+            return None
+        root = registry_dir()
+        try:
+            if pdir != root / "projects" / pid[:2] / pid or not _inside_root(pdir):
+                return None
+            files = {p.name for p in pdir.iterdir()}
+            if "profile.md" not in files:
+                return None
+            active = files - {"profile.md", "history"}
+            if active:
+                if any(not re.fullmatch(r"events-v2\+[a-zA-Z0-9_.-]+\.jsonl", s) for s in active):
+                    return None
+                streams = _event_files(pdir, strict=True) if strict else [pdir / s for s in active]
+                for path in streams:
+                    rel = "registry/" + path.relative_to(root).as_posix()
+                    if _policy.path_reason(rel, _policy.Scope()) or not self._stream(path, pid, strict=strict):
+                        return None
+            elif ("history" in files or
+                  _policy._source_file(root, ".local/projects/" + pid + ".json")[0] != "missing"):
+                # 有本机定位或归档却丢失事实源，不能当成刚收到的共享摘要。
+                return None
+            if self.labels is None:
+                self.labels = self._labels(root)
+            label = self.labels.get(pid)
+            if not label:
+                return None
+            name, at = label
+            if (len(name.splitlines()) != 1 or name == _WHOLE_HIDE or _portable_name(name) != name
+                    or _view_text(name) != name):
+                return None
+            rel = "projects/%s/%s/profile.md" % (pid[:2], pid)
+            reason, raw = _policy._disk_bytes(root, rel)
+            if reason or _policy.payload_reason("registry/" + rel, raw):
+                return None
+            text = raw.decode("utf-8-sig")
+            lines = text.rstrip("\r\n").splitlines()
+            prefix = ["# %s（`%s`）" % (name, pid), "", _PROFILE_NOTE, "",
+                      "| 项 | 值 |", "| --- | --- |", "| 身份键 | `project:%s` |" % pid]
+            if (lines[:len(prefix)] != prefix or lines[-1] != _PROFILE_END
+                    or sum(s.startswith("# ") for s in lines) != 1
+                    or sum(s.startswith("| 身份键 |") for s in lines) != 1
+                    or [s for s in lines if s.startswith("## ")] != [
+                        "## 核心要点", "## 已知叫法（不同 Agent 用哪个名字都能检索到）",
+                        "## 阶段时间线（最近 15 条）", "## 接手步骤（给下一个 Agent）"]):
+                return None
+            return {"name": name, "at": at, "text": text}
+        except (OSError, ValueError, RecursionError):
+            return None
+
+    def display(self, pdir, facts):
+        if not facts["pj"]:
+            shared = self.read(pdir)
+            if shared:
+                latest = max(shared["at"], facts["last_at"], key=_ts_key)
+                return {"name": shared["name"], "last_at": latest, "summary_only": True}
+        return {"name": (facts["names"] or [pdir.name])[0], "last_at": facts["last_at"]}
+
+
 def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> str:
     def field(value):
         return _view_text(value, local=local)
 
     f = _merge_facts(pdir, full=full)
+    received = ""
+    if local and pid == pdir.name and not f["pj"]:
+        shared = _SharedProfiles().read(pdir)
+        if shared:
+            received = "> " + _SHARED_NOTE + "\n\n" + shared["text"]
+            if not f["events"]:
+                return received
+            received += "\n---\n\n> 以下视图仅根据本机可见的追加事件生成。\n\n"
     top = (f["paths"] or [""])[0] if local else ""
     display = field((f["names"] or [pid])[0])
     lines: List[str] = []
     lines.append("# %s（`%s`）" % (display, pid))
     lines.append("")
-    lines.append("> 本文件由 `project_registry.py` 从事件流生成，**改它无效**（重建即覆盖）。"
-                 "要补事实请用 `project_registry.py event --note ...`。")
+    lines.append(_PROFILE_NOTE)
     lines.append("")
     lines.append("| 项 | 值 |")
     lines.append("| --- | --- |")
@@ -3908,10 +4135,9 @@ def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> 
     lines.append("2. 查本仓库的 nm-skills 台账，确认没有别人正在做：")
     lines.append("   `python <skills>/scripts/nm_register.py board --root \"%s\"`" % (top or "."))
     lines.append("3. 有在跑的锁就换任务或等它释放；没有就 `claim` 后开工（会自动记进本文件）。")
-    lines.append("4. 发现本文件缺事实（作用/要点/坑）就用 `event --stage note --note` 补，"
-                 "别直接改这个文件。")
+    lines.append(_PROFILE_END)
     lines.append("")
-    return "\n".join(lines) + "\n"
+    return received + "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------------- #
@@ -4006,7 +4232,7 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
     # 1) 别名索引（跨机器：index/aliases-*.jsonl）
     for rec in _read_jsonl_index("aliases-*.jsonl"):
         pid = rec.get("pid")
-        if not pid:
+        if not isinstance(pid, str) or not re.fullmatch("[0-9a-f]{10}", pid):
             continue
         s = hit(rec.get("alias")) or hit(rec.get("alias_norm"))
         if s:
@@ -4017,7 +4243,7 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
     # 2) 路径/名称索引
     for rec in _read_jsonl_index("projects-*.jsonl"):
         pid = rec.get("pid")
-        if not pid:
+        if not isinstance(pid, str) or not re.fullmatch("[0-9a-f]{10}", pid):
             continue
         s = max(hit(pid), hit(rec.get("name")), hit(rec.get("path")))
         if s:
@@ -4044,6 +4270,7 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
                 scored[pid] = (s, {"pid": pid, "alias": ""})
 
     rows: List[Dict[str, Any]] = []
+    shared = _SharedProfiles()
     for pid, (score, meta) in scored.items():
         pdir = _find_pdir(pid)
         if pdir is None:
@@ -4052,11 +4279,10 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         rows.append({
             "pid": pid,
             "score": score,
-            "name": (f["names"] or [pid])[0],
+            **shared.display(pdir, f),
             "matched_alias": meta.get("alias", ""),
             "path": (f["paths"] or [""])[0],
             "purpose": f["purpose"],
-            "last_at": f["last_at"],
             "last_stage": (f["events"][-1].get("stage") if f["events"] else ""),
             "profile": str(pdir / ("portable.json" if (pdir / "portable.json").exists() else "profile.md")),
         })
@@ -4089,7 +4315,7 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
     seen: Dict[str, Dict[str, Any]] = {}
     for rec in _read_jsonl_index("projects-*.jsonl"):
         pid = rec.get("pid")
-        if not pid:
+        if not isinstance(pid, str) or not re.fullmatch("[0-9a-f]{10}", pid):
             continue
         cur = seen.get(pid)
         if not cur or str(rec.get("at", "")) > str(cur.get("at", "")):
@@ -4099,6 +4325,7 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
         if folder.name not in seen and (folder / "portable.json").is_file():
             seen[folder.name] = {}
     rows = []
+    shared = _SharedProfiles()
     for pid, rec in seen.items():
         pdir = _find_pdir(pid)
         if pdir is None:
@@ -4106,10 +4333,9 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
         f = _merge_facts(pdir)
         rows.append({
             "pid": pid,
-            "name": (f["names"] or [pid])[0],
+            **shared.display(pdir, f),
             "path": (f["paths"] or [""])[0],
             "purpose": f["purpose"],
-            "last_at": f["last_at"],
             "stages": f["stages"],
             "profile": str(pdir / ("portable.json" if (pdir / "portable.json").exists() else "profile.md")),
         })
@@ -4261,6 +4487,9 @@ def _rebuild_project(root: Path, pdir: Path):
             damaged = True
             previous = {}
     f = _merge_facts(pdir, full=True, strict=True)
+    if not previous and not portable.exists() and (
+            not f["events"] or any("summary_only" in row for row in f["events"])):
+        raise ValueError("project-facts-absent")
     pid = f["pj"].get("pid") or pdir.name
     pj = {
         "v": SCHEMA_VERSION,
@@ -4391,6 +4620,8 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
               "scrub_failed": scrub_failed, "recovered_snapshots": 0, "failed": scrub_failed}
     hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
     projects, locations = [], {}
+    shared = _SharedProfiles()
+    partial_projects = 0
     errors = (OSError, RuntimeError, ValueError, TypeError, _policy.PolicyError)
     try:
         root = registry_dir()
@@ -4400,6 +4631,11 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
         for pdir in _all_project_dirs():
             try:
                 with _FileLock(pdir / "project.json", timeout=10.0):
+                    if shared.candidate(pdir, strict=True):
+                        if not shared.read(pdir, strict=True):
+                            raise ValueError("unverified-shared-profile")
+                        partial_projects += 1
+                        continue
                     pj, recovered = _rebuild_project(root, pdir)
                     result["recovered_snapshots"] += int(recovered)
                     locations[pdir.name] = pdir
@@ -4410,7 +4646,9 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
             except errors:
                 result["failed"] += 1
         # 不能把部分重建的视图覆盖到一份完整索引上。
-        if not result["failed"]:
+        if partial_projects:
+            result.update(partial_projects=partial_projects, index_preserved=True, hint=_SHARED_NOTE)
+        if not result["failed"] and not partial_projects:
             output = _index_views(root, projects, hosts_seen, locations)
             with _registry_lock():
                 if _index_state(root) != initial:
@@ -4470,6 +4708,10 @@ def _verified_receipt(pdir: Path, expected: str, pushed: Dict[str, Any],
         import private_sync_policy as policy
 
     with _FileLock(pdir / "project.json", timeout=10.0):
+        if _SharedProfiles.candidate(pdir):
+            if not _SharedProfiles().read(pdir):
+                return False
+            update_profile = False
         path = receipt_event_path(pdir)
         root = registry_dir().parent
         relative = path.relative_to(root).as_posix()
@@ -4690,7 +4932,8 @@ def _install_bytes_once(path: Path, raw: bytes) -> None:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
-        os.link(temporary, path)
+        publish_new_file(temporary, path)
+        temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -4900,6 +5143,8 @@ def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
 
     no_events, stale_profile = 0, 0
     imported = set()
+    shared = _SharedProfiles()
+    partial_projects = set()
     for pdir in dirs:
         try:
             if _policy.valid_portable_record(_doc(pdir / "portable.json"), pdir.name):
@@ -4908,12 +5153,21 @@ def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
                     continue
         except (OSError, ValueError, RecursionError):
             pass
+        if shared.candidate(pdir, strict=True):
+            if shared.read(pdir, strict=True):
+                partial_projects.add(pdir)
+            else:
+                ok = False
+                msgs.append("[FAIL] 共享摘要与登记源无法相互核对。请保留原件并检查来源端、索引及事件。")
+            continue
         if not list(pdir.glob("events-*.jsonl")):
             no_events += 1
         if not (pdir / "profile.md").exists():
             stale_profile += 1
     if imported:
         msgs.append("portable projects : %d（仅收到短名摘要的项目可继续本机登记）" % len(imported))
+    if partial_projects:
+        msgs.append("[WARN] %d 个项目%s" % (len(partial_projects), _SHARED_NOTE))
     if no_events:
         ok = False
         msgs.append("[FAIL] %d 个项目目录没有事件流（脏目录，建议 rebuild 后清理）" % no_events)
@@ -4925,6 +5179,8 @@ def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
     # 但落后太多就意味着有人正在读一份过时的时间线（`show` 会重渲，`rebuild` 会全刷）。
     stale_view = 0
     for pdir in dirs:
+        if pdir in partial_projects:
+            continue
         prof = pdir / "profile.md"
         evs = sorted(pdir.glob("events-*.jsonl"))
         if not (prof.exists() and evs):
@@ -4940,8 +5196,13 @@ def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
 
     err = root / (".errors-%s.log" % host_key())
     if err.exists():
-        n = len(_tail_lines(err, 1000))
+        diagnostic_rows = _tail_lines(err, 1000)
+        n = len(diagnostic_rows)
         msgs.append("errors(this host) : %d 行" % n)
+        late = sum(row.split("\t", 2)[1:2] == ["binding-after-append"] for row in diagnostic_rows)
+        if late:
+            msgs.append("[WARN] %d 条事件已登记，但当时本机路径映射未写入。请核对目录权限，无需重复登记。" % late)
+            n -= late
         if n:
             # 有失败就变红：这条日志只增不减，若永远只当信息行打印，长期失败会让
             # 「体检通过」与事实脱钩（本项目已多次踩过「静默失败看起来一切正常」）。
@@ -4951,7 +5212,7 @@ def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
     # project.json 是唯一被多机同写的文件：git 合并冲突会让它不可解析，此后每次事件
     # 都静默 return False，而 profile.md 仍从事件流正常渲染 —— 看起来一切正常。必须报出来。
     bad_pj: List[str] = []
-    idx_pids = {r.get("pid") for r in _read_jsonl_index("projects-*.jsonl")}
+    idx_pids = {r["pid"] for r in _read_jsonl_index("projects-*.jsonl") if isinstance(r.get("pid"), str)}
     missing_idx: List[str] = []
     for pdir in dirs:
         f = pdir / "project.json"
@@ -5232,7 +5493,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
 
-    p_rb = sub.add_parser("rebuild", help="从事件流重建派生视图，损坏的可读快照先备份到 registry/.local/recovery/")
+    p_rb = sub.add_parser("rebuild", help="从事件流重建派生视图。仅有共享摘要时保留其原件和现有索引，"
+                          "损坏的可读快照先备份到 registry/.local/recovery/")
     p_rb.add_argument("--scrub-events", action="store_true",
                       help="同时把历史事件行按脱敏规则就地重写（显式迁移）")
     p_paths = sub.add_parser("migrate-paths", help="只读预演旧登记路径分离，原件和 Git 历史保留")
@@ -5267,9 +5529,12 @@ def _main(argv: Optional[List[str]] = None) -> int:
         else:
             if not rows:
                 print("未命中：%s" % args.query)
+            if any(r.get("summary_only") for r in rows):
+                print(_SHARED_NOTE)
             for r in rows:
+                display = r["name"] + "（仅共享摘要）" if r.get("summary_only") else r["name"]
                 print("- %s  [%s]\n    路径: %s\n    作用: %s\n    最近: %s (%s)\n    摘要: %s" % (
-                    r["name"], r["pid"], r["path"], r["purpose"] or "-",
+                    display, r["pid"], r["path"], r["purpose"] or "-",
                     r["last_at"] or "-", r["last_stage"] or "-", r["profile"]))
         return 0 if rows else 1
 
@@ -5293,8 +5558,11 @@ def _main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(rows, ensure_ascii=False, indent=2))
         else:
+            if any(r.get("summary_only") for r in rows):
+                print(_SHARED_NOTE)
             for r in rows:
-                print("%-10s %-30s %s" % (r["last_at"][:10] or "-", r["name"][:30],
+                display = r["name"] + "（仅共享摘要）" if r.get("summary_only") else r["name"]
+                print("%-10s %-30s %s" % (r["last_at"][:10] or "-", display[:30],
                                           r["path"]))
             print("\n共 %d 条（--limit 可调）" % len(rows))
         return 0

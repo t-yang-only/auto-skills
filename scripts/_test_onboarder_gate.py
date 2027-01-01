@@ -220,7 +220,6 @@ def transaction_checks(root: Path):
               all(to._windows_alias(n) for n in ("sample.", "sample..", "sample ", "NUL", "aux.txt", "COM1.md"))
               and not any(to._windows_alias(n) for n in (".", "..", "sample.1", "compile", "COM10", "alpha-beta")))
 
-
         index.write_bytes(b"{incomplete")
         invalid = snapshot()
         ok = add()
@@ -387,6 +386,18 @@ def transaction_checks(root: Path):
                       result.returncode == 0 and (private / "snapshot-skill" / "SKILL.md").is_file()
                       and "snapshot-skill" in json.loads(index.read_bytes())["tools"],
                       f"exit={result.returncode}")
+                import config_manager as config
+                if config.yaml:
+                    custom = private.parent / "team-skills"
+                    current = index.read_bytes(), index.stat().st_mtime_ns
+                    (private.parent / "config.yaml").write_text(
+                        "evolution_vault:\n  custom_skills_dir: .evolution/team-skills\n", encoding="utf-8")
+                    added = onboard("--add", str(source), "--name", "selected-skill", "--no-push")
+                    check("H22e 快照沿已核实的共享入口使用选定目录，不改旧台账",
+                          added.returncode == 0 and (custom / "selected-skill/SKILL.md").is_file()
+                          and "selected-skill" in json.loads((custom / "registry.json").read_bytes())["tools"]
+                          and (index.read_bytes(), index.stat().st_mtime_ns) == current)
+                    (private.parent / "config.yaml").unlink()
                 denied = onboard("--add", str(source), "--target", "public", "--dry-run")
                 check("H22d 快照只刷新私有区，公共区不创建文件或锁",
                       denied.returncode == 1 and json.loads(denied.stdout)["warning_code"] == "PUBLIC_SOURCE_REQUIRED"
@@ -428,6 +439,12 @@ def interrupted_checks(root: Path):
     env = dict(os.environ, AUTO_SKILLS_SYNC_DISABLE="1", AUTO_SKILLS_JOURNAL_DIR=str(root / "journal"),
                AUTO_SKILLS_REGISTRY_DIR=str(root / "events"), AUTO_SKILLS_DB_ISOLATE=str(root / "audit.db"),
                AUTO_SKILLS_STATS_DIR=str(root / "stats"))
+
+    home = root / "home"
+    home.mkdir()
+    env.update(HOME=str(home), USERPROFILE=str(home), HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):],
+               APPDATA=str(home / "AppData/Roaming"), LOCALAPPDATA=str(home / "AppData/Local"),
+               XDG_CONFIG_HOME=str(home / ".config"))
 
     def run(*args):
         return subprocess.run([sys.executable, "-B", "-X", "utf8", *args], cwd=root, env=env,
@@ -587,6 +604,219 @@ tools.add_external_tool("source/sample", auto_push_private=False)
     scanned = run(*routed, "--scan")
     check("I11 带 BOM 的旧台账经重扫保留全部手填关键词与原顺序",
           scanned.returncode == 0 and json.loads(index.read_bytes())["tools"]["sample"]["keywords"] == words)
+
+    alternate = base / "Sample"
+    same = alternate.exists() and alternate.samefile(target)
+    changed = run(*routed, "--add", str(src), "--name", "Sample", "--no-push")
+    entries = json.loads(index.read_bytes())["tools"]
+    if same:
+        check("I12 不区分大小写的目录覆盖后保留手填触发词",
+              changed.returncode == 0 and entries["Sample"].get("keywords") == words
+              and run(direct, "--add", str(src), "--name", "sample", "--no-push").returncode == 0
+              and json.loads(index.read_bytes())["tools"]["sample"].get("keywords") == words)
+    else:
+        check("I12 区分大小写的两个目录不共享触发词",
+              changed.returncode == 0 and "keywords" not in entries["Sample"]
+              and entries["sample"].get("keywords") == words
+              and run(direct, "--remove", "Sample", "--no-push").returncode == 0)
+    ambiguous = {"sample": {}}
+    to._preserve_keywords(base, {"Sample": {"keywords": words}, "SAMPLE": {"keywords": "other"}}, ambiguous)
+    check("I13 旧名只有大小写差异且存在歧义时不猜测", ambiguous == {"sample": {}})
+
+    initial = inventory()
+    preview = run(*routed, "--add", str(src), "--name", "RETRO", "--dry-run")
+    check("I14 预演提醒内置名称冲突且无写入",
+          preview.returncode == 0 and "内置" in preview.stderr and "--name" in preview.stderr
+          and inventory() == initial)
+    install = run(direct, "--add", str(src), "--name", "retro", "--no-push")
+    check("I15 内置同名只提示不阻止私有安装",
+          install.returncode == 0 and "内置" in install.stderr and "--name" in install.stderr
+          and (base / "retro/SKILL.md").is_file()
+          and run(*routed, "--remove", "retro", "--no-push").returncode == 0)
+
+    configured_directory_checks(root, run, inventory)
+
+
+def configured_directory_checks(root, run, inventory):
+    """两个目录故意保留同名技能，校验列表、预览、安装和卸载是否使用同一个选定位置。"""
+    import config_manager as config
+
+    if not config.yaml:
+        skip("配置私有技能目录需要 PyYAML")
+        return
+    print("\n[K] 按明确配置选取私有技能目录")
+    direct = "scripts/tool_onboarder.py"
+    routed = ("scripts/auto_router.py", "install-skill")
+    vault = root / ".evolution"
+    old = vault / "custom_skills"
+    selected = vault / "team-one"
+    cfg = vault / "config.yaml"
+    source = root / "source/sample"
+
+    def choose(path):
+        cfg.write_text(json.dumps({"evolution_vault": {"custom_skills_dir": str(path)}}), encoding="utf-8")
+
+    def saved(folder):
+        return {p: state for p, state in inventory().items() if p.is_relative_to(folder.relative_to(root))}
+
+    original = saved(old)
+    choose(".evolution/team-one")
+    before = inventory()
+    preview = run(*routed, "--add", str(source), "--dry-run")
+    listing = run(direct, "--list")
+    check("K1 预览和列表指向配置位置，不创建目录或锁",
+          preview.returncode == listing.returncode == 0 and "team-one" in preview.stdout
+          and "team-one" in listing.stderr and json.loads(listing.stdout)["custom_private_skills"] == {}
+          and inventory() == before)
+
+    added = run("-c", """
+import sys
+sys.path.insert(0, "scripts")
+import tool_onboarder as t
+def unexpected_sync(*a, **kw):
+    raise SystemExit(71)
+t._sync_custom_change = unexpected_sync
+sys.exit(0 if t.add_external_tool("source/sample") else 1)
+""")
+    listing = run(*routed, "--list")
+    router = run("scripts/auto_router.py", "--list")
+    paths = [row["resolved_path"] for row in json.loads(router.stdout)["members"] if row["skill"] == "sample"]
+    check("K2 安装后两份列表可定位新技能，保留旧目录且不启动同步",
+          router.returncode == listing.returncode == added.returncode == 0
+          and "sample" in json.loads(listing.stdout)["custom_private_skills"]
+          and len(paths) == 1 and Path(paths[0]).samefile(selected / "sample/SKILL.md")
+          and saved(old) == original)
+
+    before = saved(selected)
+    changed = run("-c", """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import tool_onboarder as t
+config = Path(".evolution/config.yaml")
+copy = t.shutil.copytree
+def change(*a, **kw):
+    result = copy(*a, **kw)
+    st = config.stat()
+    config.write_bytes(config.read_bytes().replace(b"team-one", b"team-two"))
+    os.utime(config, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return result
+t.shutil.copytree = change
+sys.exit(0 if t.add_external_tool("source/sample", auto_push_private=False) else 1)
+""")
+    check("K3 复制期间配置原位换根时终止，保留两处原件",
+          changed.returncode == 1 and "CATALOG_CHANGED" in changed.stdout
+          and saved(selected) == before and saved(old) == original and not (vault / "team-two").exists())
+
+    choose(selected)
+    removed = run(*routed, "--remove", "sample", "--no-push")
+    check("K4 绝对路径选中同一个合法目录，删除不误伤旧位置的同名技能",
+          removed.returncode == 0 and not (selected / "sample").exists()
+          and json.loads((selected / "registry.json").read_bytes())["tools"] == {} and saved(old) == original)
+
+    outside = root / "custom-read-only"
+    make_skill(outside, "external-only")
+    (outside / "registry.json").write_text('{"tools": {"external-only": {"keywords": ["check-list"]}}}',
+                                           encoding="utf-8")
+    choose(outside)
+    before = inventory()
+    listing = run(*routed, "--list")
+    blocked = (run(*routed, "--status"), run(direct, "--remove", "sample", "--dry-run"))
+    check("K5 外部目录只列已登记的技能，清晰提示只读且拒绝写入",
+          listing.returncode == 0 and "EXTERNAL_CATALOG" in listing.stderr
+          and list(json.loads(listing.stdout)["custom_private_skills"]) == ["external-only"]
+          and all(q.returncode == 1 and json.loads(q.stdout)["warning_code"] == "EXTERNAL_CATALOG"
+                  and str(outside) not in q.stdout for q in blocked)
+          and all(q.returncode == 1 for q in (run(direct, "--scan"), run(*routed, "--add", str(source), "--no-push"),
+                                             run(direct, "--remove", "external-only", "--no-push")))
+          and inventory() == before)
+    prior = saved(outside)
+    public = run(direct, "--add", str(source), "--target", "public", "--name", "public-only")
+    check("K6 源目录显式更新公共工具，外部目录及旧私有目录均不变",
+          public.returncode == 0 and (root / "tools/public-only/SKILL.md").is_file()
+          and saved(outside) == prior and saved(old) == original)
+
+    for name in ("knowledge", "registry", "secrets", "memory", "profile", "stats", "journal", "state",
+                 "obsidian_sync", "custom_skills/subdir", "team-one/../knowledge"):
+        choose(".evolution/" + name)
+        before = inventory()
+        status = run(direct, "--status")
+        check("K7 拒绝复用已有功能目录或间接路径 " + name, status.returncode == 1
+              and json.loads(status.stdout)["warning_code"] == "UNSAFE_PRIVATE_ROOT"
+              and run(direct, "--scan").returncode == 1 and inventory() == before)
+
+    choose(selected)
+    foreign = selected / "not-a-skill"
+    foreign.mkdir()
+    (foreign / "preserve.txt").write_text("unrelated", encoding="utf-8")
+    before = inventory()
+    status = run(*routed, "--status")
+    check("K8 含无关资料的目录不得作为独立技能目录",
+          status.returncode == 1 and json.loads(status.stdout)["warning_code"] == "UNSAFE_PRIVATE_ROOT"
+          and run(direct, "--remove", "not-a-skill", "--no-push").returncode == 1 and inventory() == before)
+
+    alias = vault / "linked-skills"
+    if make_directory_link(alias, outside):
+        try:
+            choose(alias)
+            check("K9 不沿目录链接改动技能和台账", run(direct, "--scan").returncode == 1
+                  and run(*routed, "--remove", "external-only", "--no-push").returncode == 1
+                  and saved(outside) == prior and saved(old) == original)
+        finally:
+            remove_directory_link(alias)
+    else:
+        skip(f"K9 本机不能创建{LINK_KIND}")
+
+    cfg.write_text("evolution_vault: [invalid\n", encoding="utf-8")
+    before = inventory()
+    status = run(direct, "--status")
+    check("K10 配置损坏不能回落到默认目录", status.returncode == 1
+          and json.loads(status.stdout)["warning_code"] == "UNVERIFIED_CATALOG"
+          and run(direct, "--remove", "sample", "--no-push").returncode == 1 and inventory() == before)
+
+    unrelated = vault / "team-three"
+    unrelated.mkdir()
+    (unrelated / "registry.json").write_text('{"unrelated": "preserve"}', encoding="utf-8")
+    choose(unrelated)
+    before = inventory()
+    status = run(direct, "--status")
+    check("K11 同名文件缺少工具映射时保留原字节，不推断为技能登记表",
+          status.returncode == 1 and json.loads(status.stdout)["warning_code"] == "UNSAFE_PRIVATE_ROOT"
+          and run(direct, "--list").returncode == run(direct, "--scan").returncode == 1
+          and run(*routed, "--add", str(source), "--no-push").returncode == 1 and inventory() == before)
+
+    spaced = vault / "团队 甲"
+    choose(spaced)
+    added = run(*routed, "--add", str(source), "--no-push")
+    listed = run(direct, "--list")
+    check("K12 中文和内部空格可用于独立目录，技能名规则不变",
+          added.returncode == listed.returncode == 0 and spaced.name in listed.stderr
+          and "sample" in json.loads(listed.stdout)["custom_private_skills"]
+          and (spaced / "sample/SKILL.md").is_file()
+          and run(direct, "--remove", "sample", "--no-push").returncode == 0 and saved(old) == original)
+
+    linked = vault / "team-hard"
+    (linked / "demo").mkdir(parents=True)
+    try:
+        os.link(source / "SKILL.md", linked / "demo/SKILL.md")
+    except (OSError, NotImplementedError):
+        skip("K13 本机不支持硬链接")
+    else:
+        choose(linked)
+        before = inventory()
+        status = run(*routed, "--status")
+        check("K13 目录中已有共享硬链接入口时拒绝重扫和删除",
+              status.returncode == 1 and json.loads(status.stdout)["warning_code"] == "UNSAFE_PRIVATE_ROOT"
+              and run(direct, "--scan").returncode == run(direct, "--remove", "demo", "--no-push").returncode == 1
+              and inventory() == before)
+
+    choose(root / "tools/public-only")
+    before = inventory()
+    status = run(direct, "--status")
+    check("K14 自定义根嵌入公共技能目录时阻止双重角色",
+          status.returncode == 1 and json.loads(status.stdout)["warning_code"] == "UNSAFE_PRIVATE_ROOT"
+          and run(direct, "--remove", "public-only", "--target", "public").returncode == 1
+          and inventory() == before)
 
 
 def automatic_sync_checks(root: Path):

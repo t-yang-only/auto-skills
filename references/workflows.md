@@ -124,6 +124,8 @@ python -B scripts/auto_router.py install-skill --add ../export-check --target cu
 
 每次调用只选一种操作。不要把列表、扫描、安装和卸载混在同一条命令中。`--scan` 会检查两类工具，不接受 `--target`。
 
+若提示与内置成员同名，路由会优先使用内置成员。可以在预演时加 `--name export-check-local` 确认新名称。若设置了 `evolution_vault.custom_skills_dir`，请先核对列出的技能是否来自预期目录。只有默认的 `.evolution/custom_skills/` 才按私有技能规则参与自动同步。其他目录的维护范围见[升级指南](upgrade-guide.md)。
+
 `custom` 面向本机私有扩展。`public` 会改动公共工具区，需要代码审查。正式纳管前检查技能的来源、使用许可、文件清单和会执行的命令。`--no-push` 可抑制本次私有技能纳管触发的推送。卸载会删目录，先用 `--remove 名称 --dry-run` 核实。若状态提示操作中断，请保留事务记录和备份。
 
 ### 核查私有库

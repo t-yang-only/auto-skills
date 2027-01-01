@@ -415,11 +415,7 @@ class SQLiteVectorStore:
                     conn.execute(f"PRAGMA user_version={API_VERSION}")
                     conn.commit()
                 if not self._exists():
-                    if os.name == "nt":
-                        os.rename(candidate, self.path)
-                    else:
-                        os.link(candidate, self.path)
-                        candidate.unlink()
+                    ke._publish_new(candidate, self.path)
 
     def _journal(self):
         # This adapter creates rollback-mode databases. Never follow a sidecar link

@@ -29,7 +29,8 @@
 from __future__ import annotations
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams, note_optional_failure
+    from .runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
+                              note_optional_failure, publish_new_file)
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
@@ -38,7 +39,8 @@ else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys
             _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
             for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams, note_optional_failure
+    from runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
+                              note_optional_failure, publish_new_file)
 
 import json
 import os
@@ -437,13 +439,11 @@ def _drop_legacy(rel: Optional[str] = None) -> None:
 
 
 def _publish_temp(temp: Path, target: Path, *, replace: bool) -> None:
-    """首次生成不覆盖同时出现的用户文件。POSIX 用同目录硬链接原子占位。"""
+    """首次生成不覆盖同时出现的用户文件。"""
     if replace:
         os.replace(temp, target)
-    elif os.name == "nt":
-        os.rename(temp, target)
     else:
-        os.link(temp, target)
+        publish_new_file(temp, target)
 
 
 def _entry_snapshot(rel: str, *, only_missing=False):
@@ -480,6 +480,7 @@ def _write(rel: str, text: str, snapshot, generated) -> Optional[Path]:
             raise FileExistsError
         if temp is not None:
             _publish_temp(temp, p, replace=original is not None)
+            temp = None
         if generated is not None:
             generated[rel] = policy._fingerprint(raw)
         return p

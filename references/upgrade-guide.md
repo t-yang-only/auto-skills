@@ -108,7 +108,7 @@ python scripts/auto_router.py sync-private --status
 python scripts/sync_evolution.py --explain config.yaml --json
 ```
 
-用 `--explain` 核对单个文件，路径从私有库根目录算起。例如 `config.yaml` 或 `knowledge/approved/ENTRY_ID.json`。也可运行 `python scripts/auto_router.py sync-private --explain config.yaml --json`。`path_allowed` 表示所在路径符合规则，`selected` 表示本轮是否选中，`reason` 和 `hint` 说明原因及处理办法。`content_checked` 为假时并未检查正文。`tracked` 为真而 `selected` 为假很常见，例如文件已跟踪且没有变化，或历史文件已改为仅限本机。
+用 `--explain` 核对单个文件，路径从私有库根目录算起。例如 `config.yaml` 或 `knowledge/approved/ENTRY_ID.json`。也可运行 `python scripts/auto_router.py sync-private --explain config.yaml --json`。`path_allowed` 表示所在路径符合规则，`selected` 表示本轮是否选中，`reason` 和 `hint` 说明原因及处理办法。`content_checked` 只说明本次是否检查了工作区文件的正文。它为假时，仍可能按规则检查 Git 中的批准版本。`tracked` 为真而 `selected` 为假很常见，例如文件已跟踪且没有变化，或历史文件已改为仅限本机。
 
 启用批准知识同步后，指定已批准条目的 `--explain` 还会按该路径核对本机已有的 Git 历史。`history_scope` 为 `approved-path` 时，`history_changes` 和 `incoming_changes` 表示两端对应路径的变化数。`history_reasons`、`incoming_reasons` 和 `history_hint` 用于排查版本变化或撤回。`selected` 仅说明当前工作区是否选中该文件。整批能否同步请结合 `--plan` 判断，引用信息都来自本机，不会在预演时刷新远端。
 
@@ -121,7 +121,7 @@ python scripts/sync_evolution.py --explain config.yaml --json
 | `selected`、`deletions` | 当前符合提交规则的文件数及其中的删除数 |
 | `excluded`、`reasons` | 本轮留在本机的改动与分类原因 |
 | `prestaged`、`conflicts` | 已经由用户暂存的项目、尚未解决的冲突 |
-| `tracked_excluded`、`tracked_reasons` | 历史已跟踪、当前规则将排除的路径，即使工作区干净也可能大于零 |
+| `tracked_excluded`、`tracked_reasons` | 已跟踪且路径、文件类型或撤回标记不符合当前规则的条目。工作区干净时也可能大于零 |
 | `pending_commits`、`history_blocked`、`history_reasons` | 本地跟踪引用推算的待推送提交及阻断原因 |
 | `memory_filter_issue` | `memory-filter-pending` 表示旧版本仍在本机排除记忆文件。确认确实希望开启记忆同步后，用 `agent_memory.py config --set sync.enabled=true` 刷新，再单独查看预览 |
 | `operation_pending` | 仓库是否仍有未完成的 Git 操作 |
@@ -129,6 +129,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 | `auto_ready` | 本机配置、分支和历史是否满足自动同步前提。禁用环境变量会使其为假 |
 | `auto_lock_present` | 本机是否已有自动同步锁。锁文件存在时，先核对占用它的进程 |
 | `remote_checked` | 预览不联网，值为 `false`。本地引用可能落后远端 |
+
+`tracked_excluded` 不统计历史中所有不合规的正文。预览会检查本轮需要审核的改动，不会逐一读取所有未变化的已跟踪文件。对于具体路径，用 `--explain` 核对当前准入情况。永久排除的文件只查元数据，正文不会出现在结果中。
 
 自动同步使用独立的候选索引，保留用户已暂存的改动。未发布的提交中只要包含被禁止的变更，后续提交删掉同一个文件也不能让早先提交自动通过。出现分歧、冲突或内容风险时保留现场，先核实本地和远端差异。
 
@@ -180,6 +182,12 @@ python -B scripts/project_registry.py migrate-paths --pid PROJECT_ID --apply --j
 
 旧项目的 `project.json` 损坏时，先备份并用 `python scripts/project_registry.py doctor` 核对。`python scripts/project_registry.py rebuild` 会写入重建结果。它从事件流恢复可用字段，把损坏的原件单独保存在 `registry/.local/recovery/`。完成后再次运行检查。返回非零时保留备份，检查失败项目和相应事件流。
 
+### 接收端只有项目摘要时
+
+另一台机器可能只收到允许共享的项目简介和索引。`list`、`find`、`show` 和 `doctor` 会提示资料不完整。此时请先核实项目身份。新增的本机事件会单独记录，系统不会把摘要当成完整事实来还原项目历史。
+
+用 `python scripts/project_registry.py list --json` 或 `python scripts/project_registry.py find 关键词 --json` 核对条目。`summary_only: true` 表示只能核实共享摘要。`rebuild` 只把成功重建的项目计入 `projects`，跳过的摘要项目单独计入 `partial_projects`。只要有一个摘要项目，`index_preserved: true` 表示整份总览和索引均保留，防止用部分数据覆盖完整记录。取得完整且可核实的事实来源后再重建。旧客户端可以读取原有事件格式，在执行重建的机器上也需要本版保护措施。
+
 ### 跨机器复用项目记忆
 
 机器间用相同项目标识关联，绝对目录可以不同。`memory/projects/index.json` 是本机绑定表，始终从自动同步排除。只有确认愿意共享相应记忆时，才在两台机器分别开启记忆同步。如果只想同步经过审核的知识，无需开启记忆同步。
@@ -198,7 +206,16 @@ python scripts/tool_onboarder.py --status
 
 两条命令都只查询本机安装状态。`clear` 表示没有待核查项。`pending` 表示有进行中或未完成的安装记录。先确认是否仍有进程在安装，核对临时目录里的意图记录、原目录备份和台账。确认保留内容并备份后再手工移出残留项，复查成功后按需执行 `python scripts/tool_onboarder.py --scan` 更新台账。`error` 表示状态无法读取，此时不要覆盖安装。`pending` 和 `error` 都返回非零退出码。
 
-在共享快照上扫描或增删私有技能时，写入位置是已经核实的源码 `.evolution/custom_skills/`。公共工具请从源码目录维护。独立副本需要在自己的 `.evolution/config.yaml` 确认 `is_configured: true` 并使用默认私有目录。入口异常时从源码运行 `python scripts/wizard_setup.py --check-deploy`，避免在错误的快照目录内新建私有区。
+在共享快照上扫描或增删私有技能时，默认写入已核实的源码 `.evolution/custom_skills/`。公共工具请从源码目录维护。独立副本需要在自己的 `.evolution/config.yaml` 确认 `is_configured: true` 并使用默认私有目录。入口异常时从源码运行 `python scripts/wizard_setup.py --check-deploy`，避免在错误的快照目录内新建私有区。
+
+若配置了 `evolution_vault.custom_skills_dir`，相对路径从技能源码根目录算起。`.evolution/` 下专用于技能的一级普通目录可在本机维护，例如 `.evolution/team_tools`。非默认目录不参与自动同步。外部目录只允许查看已登记的成员，不会自动扫描或改写。更换目录不会搬迁旧技能。先核对 `install-skill --list` 和 `--status`。
+
+| 提示 | 处理方法 |
+| --- | --- |
+| `EXTERNAL_CATALOG` | 到外部目录所属工具中维护对应台账 |
+| `UNSAFE_PRIVATE_ROOT` | 检查是否误用多层路径、链接、已有功能目录或混有其他资料的目录 |
+| `UNVERIFIED_CATALOG` | 检查 PyYAML、配置是否可读和路径字段的类型 |
+| `CATALOG_CHANGED` | 操作期间目录配置改变，先核对新旧台账，再重新预演 |
 
 台账检查返回 `INVALID_CATALOG` 时，先备份当前 `registry.json`，检查重复字段、非有限数字和 `tools` 的结构。修复后再运行 `python scripts/auto_router.py install-skill --status`。私有台账无法解析时，路由和 `--list` 会跳过该目录并报告 `INVALID_PRIVATE_CATALOG`，其余有效目录仍可使用。
 
@@ -246,7 +263,15 @@ python scripts/db_sync.py --status --strict
 
 离线回归默认使用 SQLite。可在已初始化、与日常业务隔离的空白测试库运行 `python scripts/_test_failover.py --live-mysql`。该测试用专用环境变量 `AUTO_SKILLS_TEST_MYSQL_HOST`、`AUTO_SKILLS_TEST_MYSQL_USER`、`AUTO_SKILLS_TEST_MYSQL_PASSWORD`、`AUTO_SKILLS_TEST_MYSQL_DATABASE` 和可选的 `AUTO_SKILLS_TEST_MYSQL_PORT`。请通过测试环境提供凭据。它会写入并清理本轮测试标记，禁止指向工作数据库。
 
+## 首次写入时中断
+
+只有在目标仍不存在时才会发布新建的知识条目、决定标记和本地索引。Windows 使用 [os.rename](https://docs.python.org/3/library/os.html#os.rename)，Linux 优先使用 [renameat2](https://man7.org/linux/man-pages/man2/rename.2.html)，macOS 优先使用 [RENAME_EXCL](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/stdio.h)。支持这些操作时，发布和移走临时名称在同一步完成。
+
+旧系统或文件系统缺少对应能力时，兼容路径会先创建硬链接，再移走临时名称。若刚好在两步间强制结束进程，工具将拒绝把仍有多个链接的文件当作独立记录。保留相关文件并核对路径和备份，确认来源后再恢复。不要批量删除未知链接。
+
 ## 发布本机快照
+
+Windows 上如果独立副本复制长时间无响应，先核对工作目录、`TEMP` 和 `TMP` 的路径长度。可在本次终端中使用较短的普通本机目录后重试。保留尚未核实的恢复记录和旧快照。
 
 用 `--check-deploy` 查看哪些客户端已连接、哪些仍缺失。预演后确认目标，再执行更新。首次安装时只连接自己需要的宿主。
 

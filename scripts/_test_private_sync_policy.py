@@ -1215,6 +1215,245 @@ class PrivateSyncTest(unittest.TestCase):
             self.assertNotIn("qa@example.invalid", actual)
         self.assertEqual(events.read_bytes(), original)
 
+        # 收件端不能因只收到摘要而把空的项目事实覆写回来源端。
+        reader = self.root.parent / "view-reader"
+        self.git("clone", "--quiet", str(self.remote), str(reader))
+        index = reader / "registry/index"
+        folder = reader / pdir.relative_to(self.root)
+        view = folder / "profile.md"
+        snapshots = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in [view, *index.glob("*")] if p.is_file()}
+        with mock.patch.dict(os.environ, {"AUTO_SKILLS_REGISTRY_DIR": str(reader / "registry")}), \
+                mock.patch.object(registry, "host_key", return_value="reader"):
+            listed = registry.list_projects()
+            found = registry.find_projects("sample")
+            self.assertEqual(len(listed), 1)
+            self.assertEqual(len(found), 1)
+            for entry in (listed[0], found[0]):
+                self.assertTrue(entry["summary_only"])
+                self.assertEqual((entry["name"], entry["pid"], entry["path"], entry["purpose"]),
+                                 ("sample", pid, "", ""))
+            local = registry.render_profile(pid, folder, full=True, local=True)
+            self.assertIn("仅有共享摘要", local)
+            self.assertIn("ordinary project detail", local)
+            self.assertNotIn(prefix, local)
+            ok, info = registry.doctor()
+            self.assertTrue(ok, info)
+            self.assertIn("仅有共享摘要", "\n".join(info))
+            for _ in range(2):
+                report = registry.rebuild()
+                self.assertEqual((report["failed"], report["projects"], report["partial_projects"]), (0, 0, 1))
+                self.assertTrue(report["index_preserved"])
+                self.assertIn("rebuild", report["hint"])
+                self.assertFalse((folder / "project.json").exists())
+                self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in snapshots}, snapshots)
+                self.assertFalse(policy.inspect(reader, scope).selected)
+
+    def test_summary_only_registration_rotation_receipts_and_complete_source(self):
+        self.initialize()
+        sender = self.root.parent / "sender-registry"
+        source = self.root.parent / "sender-checkout"
+        source.mkdir()
+        project = dict(name="original", path=str(source), top=str(source),
+                       remote_normalized="example.invalid/team/fixture")
+        pid, shard = registry.pid_of(registry.identity_of(project))
+        base = f"registry/projects/{shard}/{pid}/"
+        view = base + "profile.md"
+        catalog = "registry/index/projects-sender.jsonl"
+        complete = (base + "project.json", base + "events-sender.jsonl")
+        with mock.patch.dict(os.environ, {"AUTO_SKILLS_REGISTRY_DIR": str(sender)}), \
+                mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(registry, "host_key", return_value="sender"):
+            self.assertTrue(registry.register_event("note", project=project, note="source detail"))
+            records = {rel: (sender / rel.removeprefix("registry/")).read_text(encoding="utf8")
+                       for rel in (view, catalog, *complete)}
+        self.advance_remote({rel: records[rel] for rel in (view, catalog)})
+        self.assertTrue(policy.pull(self.root, self.scope)["ok"])
+        checkouts = self.root.parent / "reader-checkout"
+        checkouts.mkdir()
+        received = dict(project, name="local-label", path=str(checkouts), top=str(checkouts))
+        folder = self.root / base
+        snapshots = {rel: (self.root / rel).read_bytes() for rel in (view, catalog)}
+        active = folder / "events-v2+reader.jsonl"
+        with mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(registry, "host_key", return_value="reader"):
+            self.assertTrue(registry.register_event("note", project=received, note="first local detail"))
+            with mock.patch.dict(os.environ, {"AUTO_SKILLS_REGISTRY_ROTATE_BYTES": "1"}):
+                self.assertTrue(registry.register_event("note", project=received, note="second local detail"))
+            archive = next((folder / "history/reader").glob("events-*.jsonl"))
+            for path in (active, archive):
+                self.assertIs(json.loads(path.read_bytes())["summary_only"], True)
+            self.assertEqual(set(policy.inspect(self.root, self.scope).selected),
+                             {path.relative_to(self.root).as_posix() for path in (active, archive)})
+            self.assertEqual(registry.rebuild()["partial_projects"], 1)
+            row = registry.list_projects()[0]
+            self.assertTrue(row["summary_only"])
+            self.assertEqual(row["name"], "original")
+            self.assertEqual(Path(row["path"]), checkouts)
+            self.assertTrue(sync.sync_private_evolution(notify=False))
+            latest = json.loads(active.read_bytes().splitlines()[-1])
+            self.assertEqual(latest["stage"], "push")
+            self.assertNotIn("summary_only", latest)
+            self.assertEqual(registry.rebuild()["partial_projects"], 1)
+            self.assertFalse(policy.inspect(self.root, self.scope).selected)
+            self.assertTrue(registry.doctor()[0])
+            self.assertEqual({rel: (self.root / rel).read_bytes() for rel in snapshots}, snapshots)
+            self.assertFalse((folder / "project.json").exists())
+
+        third = self.root.parent / "third"
+        self.git("clone", "--quiet", str(self.remote), str(third))
+        with mock.patch.dict(os.environ, {"AUTO_SKILLS_REGISTRY_DIR": str(third / "registry")}), \
+                mock.patch.object(registry, "host_key", return_value="third"):
+            self.assertTrue(registry.doctor()[0])
+            self.assertEqual(registry.rebuild()["partial_projects"], 1)
+            self.assertTrue(registry.list_projects()[0]["summary_only"])
+            self.assertFalse(policy.inspect(third, self.scope).selected)
+            local = registry.render_profile(pid, third / base, full=True, local=True)
+            for text in ("仅有共享摘要", "source detail", "first local detail", "second local detail"):
+                self.assertIn(text, local)
+            # 来源端补齐真实快照和事件后恢复常规重建，不再依赖临时摘要。
+            self.git("pull", "--ff-only", cwd=self.root.parent / "publisher")
+            self.advance_remote({rel: records[rel] for rel in complete})
+            self.assertTrue(policy.pull(third, self.scope)["ok"])
+            report = registry.rebuild()
+            self.assertEqual((report["failed"], report["projects"]), (0, 1))
+            self.assertFalse(report.get("partial_projects"))
+            self.assertFalse(registry.list_projects()[0].get("summary_only"))
+            text = (third / view).read_text(encoding="utf8")
+            for label in ("source detail", "first local detail", "second local detail"):
+                self.assertIn(label, text)
+
+    def _shared_fixture(self):
+        source = self.root.parent / "source"
+        top = self.root.parent / "sample"
+        top.mkdir()
+        project = {"name": "sample", "path": str(top), "top": str(top)}
+        pid, shard = registry.pid_of(registry.identity_of(project))
+        with mock.patch.dict(os.environ, {"AUTO_SKILLS_REGISTRY_DIR": str(source)}), \
+                mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(registry, "host_key", return_value="sender"):
+            self.assertTrue(registry.register_event("note", project=project, note="ordinary detail"))
+            original = (registry.project_dir_of(pid, shard) / "profile.md").read_bytes()
+        rel = f"registry/projects/{shard}/{pid}/profile.md"
+        view = self.put(rel, original)
+        item = {"pid": pid, "name": "sample", "at": registry.now_iso(), "shard": shard}
+        index = self.put("registry/index/projects-sender.jsonl", json.dumps(item) + "\n")
+        self.assertTrue(registry._SharedProfiles().read(view.parent))
+        return project, item, view, index
+
+    def test_summary_only_binding_failure_does_not_retry_persisted_event(self):
+        project, item, view, _ = self._shared_fixture()
+        pid = item["pid"]
+        active = view.parent / "events-v2+reader.jsonl"
+        secret = "synthetic-private-failure"
+        with mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(registry, "host_key", return_value="reader"):
+            with mock.patch.object(registry, "_remember_binding", side_effect=PermissionError(secret)) as remember, \
+                    contextlib.redirect_stderr(io.StringIO()) as warning:
+                for _attempt in range(2):
+                    if registry.register_event("note", project=project, note="persist exactly once"):
+                        break
+                remember.assert_called_once()
+            self.assertEqual(len(active.read_bytes().splitlines()), 1)
+            self.assertEqual(json.loads(active.read_bytes())["note"], "persist exactly once")
+            self.assertIn("无需重复登记", warning.getvalue())
+            self.assertNotIn(secret, warning.getvalue())
+            self.assertNotIn(secret, (registry.registry_dir() / ".errors-reader.log").read_text(encoding="utf8"))
+            ok, details = registry.doctor()
+            self.assertTrue(ok, details)
+            self.assertIn("本机路径映射未写入", "\n".join(details))
+            self.assertTrue(registry.register_event("note", project=project, note="next event"))
+            self.assertEqual(len(active.read_bytes().splitlines()), 2)
+            binding = registry._binding_file(pid)
+            saved = binding.read_bytes()
+            original = active.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                binding.write_bytes(b"{damaged")
+                self.assertFalse(registry.register_event("note", project=project, note="must not land"))
+                self.assertEqual(active.read_bytes(), original)
+                self.assertEqual(binding.read_bytes(), b"{damaged")
+                binding.write_bytes(saved)
+                active.write_bytes(original + b"{incomplete")
+                self.assertFalse(registry.register_event("note", project=project, note="still blocked"))
+                self.assertEqual(active.read_bytes(), original + b"{incomplete")
+                self.assertEqual(binding.read_bytes(), saved)
+
+    def test_partial_summary_rejects_mismatched_indexes_and_damaged_sources(self):
+        _, item, view, index = self._shared_fixture()
+        pid, shard, original = item["pid"], item["shard"], view.read_bytes()
+        different = "f" * 10 if pid != "f" * 10 else "a" * 10
+
+        def rejected():
+            before = {f: f.read_bytes() for f in (view, index)}
+            self.assertIsNone(registry._SharedProfiles().read(view.parent))
+            report = registry.rebuild()
+            self.assertEqual(report["failed"], 1, report)
+            self.assertFalse(report.get("partial_projects"))
+            self.assertEqual({f: f.read_bytes() for f in before}, before)
+            for row in registry.list_projects():
+                self.assertFalse(row.get("summary_only"))
+            self.assertFalse((view.parent / "project.json").exists())
+
+        for data in (dict(item, pid=different), dict(item, shard="abc"), dict(item, name="other"),
+                     dict(item, at="unverified"), dict(item, extra=True)):
+            index.write_text(json.dumps(data) + "\n", encoding="utf8")
+            rejected()
+        index.write_text(json.dumps(item) + "\n" + json.dumps(dict(item, name="conflict")) + "\n",
+                         encoding="utf8")
+        rejected()
+        index.write_text(json.dumps(item) + "\n", encoding="utf8")
+        for data in (original.replace(pid.encode(), different.encode(), 1),
+                     original.replace(("project:" + pid).encode(), ("project:" + different).encode()),
+                     original[:100], original + b"tester@example.invalid\n", original + b"\xff"):
+            view.write_bytes(data)
+            rejected()
+        view.write_bytes(original)
+        link = self.root.parent / "shared-view"
+        os.link(view, link)
+        rejected()
+        link.unlink()
+        record = self.put(f"registry/.local/projects/{pid}.json", "{}\n")
+        rejected()
+        record.unlink()
+        row = {"pid": pid, "at": registry.now_iso(), "machine": {"host": "reader", "os": "fixture"},
+               "v": registry.SCHEMA_VERSION, "stage": "note", "summary_only": True, "note": "local"}
+        active = view.parent / "events-v2+reader.jsonl"
+        for data in (dict(row, pid=different), dict(row, summary_only=1),
+                     dict(row, machine={"host": "wrong"}), dict(row, at="invalid"), dict(row, stage="unknown")):
+            active.write_text(json.dumps(data) + "\n", encoding="utf8")
+            rejected()
+            self.assertFalse(registry.doctor()[0])
+        active.write_text(json.dumps(row) + "\n", encoding="utf8")
+        archive = self.put(f"registry/projects/{shard}/{pid}/history/reader/events-202601.jsonl",
+                           json.dumps(dict(row, pid=different)) + "\n")
+        self.assertFalse(registry.doctor()[0])
+        self.assertTrue(registry.rebuild()["failed"])
+        self.assertNotIn("project.json", {p.name for p in view.parent.iterdir()})
+        archive.unlink()
+        archive.parent.rmdir()
+        archive.parent.parent.rmdir()
+        # 占位、损坏、错 PID 或只到了一半的来源，均不能把追加事件当作完整历史。
+        snapshot = view.parent / "project.json"
+        for raw in (b"{}", b"\xff", json.dumps({"pid": different}).encode(),
+                    json.dumps({"pid": pid, "identity": "project:" + pid, "names": ["sample"]}).encode()):
+            snapshot.write_bytes(raw)
+            self.assertFalse(registry.doctor()[0])
+            self.assertTrue(registry.rebuild()["failed"])
+            self.assertEqual((snapshot.read_bytes(), view.read_bytes()), (raw, original))
+        primary = view.parent / "events-sender.jsonl"
+        wrong = dict(row, machine={"host": "sender"}, pid=different)
+        del wrong["summary_only"]
+        primary.write_text(json.dumps(wrong) + "\n", encoding="utf8")
+        self.assertFalse(registry.doctor()[0])
+        self.assertTrue(registry.rebuild()["failed"])
+        self.assertEqual(view.read_bytes(), original)
+        primary.unlink()
+        active.unlink()
+        damaged = self.put(f"registry/projects/{shard}/{pid}/project.json", b"\xff")
+        self.assertFalse(registry.doctor()[0])
+        self.assertTrue(registry.rebuild()["failed"])
+        self.assertEqual(damaged.read_bytes(), b"\xff")
+        self.assertEqual(view.read_bytes(), original)
+
     def test_explicit_init_preserves_existing_documents(self):
         self.initialize()
         self.put("PROJECT.md", "committed notes\n")

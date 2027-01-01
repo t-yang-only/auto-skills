@@ -1125,6 +1125,67 @@ class UsageRoots(unittest.TestCase):
         self.assertEqual(external.read_bytes(), b'{"skills":["external"]}\n')
 
 
+class ExclusivePublication(unittest.TestCase):
+    def test_actual_platform_never_replaces_an_existing_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            first, second, target = [Path(folder) / name for name in ("候选1", "候选2", "正式 文档")]
+            first.write_bytes(b"complete")
+            second.write_bytes(b"later")
+            runtime_io.publish_new_file(first, target)
+            self.assertFalse(first.exists())
+            self.assertEqual(target.read_bytes(), b"complete")
+            self.assertEqual(target.stat().st_nlink, 1)
+            with self.assertRaises(FileExistsError):
+                runtime_io.publish_new_file(second, target)
+            self.assertEqual(second.read_bytes(), b"later")
+            self.assertEqual(target.read_bytes(), b"complete")
+
+    def test_unavailable_native_rename_falls_back_to_exclusive_link(self):
+        import ctypes
+        import errno
+
+        with tempfile.TemporaryDirectory() as folder:
+            src, dst = Path(folder) / "one", Path(folder) / "two"
+            for number in (None, errno.ENOSYS, errno.EINVAL):
+                src.write_bytes(b"complete")
+                move = None if number is None else Mock(return_value=-1)
+                with self.subTest(number=number), patch.object(os, "name", "posix"), \
+                        patch.object(sys, "platform", "linux"), \
+                        patch.object(runtime_io, "_exclusive_rename", return_value=move), \
+                        patch.object(ctypes, "get_errno", return_value=number):
+                    runtime_io.publish_new_file(src, dst)
+                    with self.assertRaises(FileExistsError):
+                        collision = str(src)
+                        with open(collision, "xb") as stream:
+                            stream.write(b"later")
+                        runtime_io.publish_new_file(collision, dst)
+                self.assertEqual(src.read_bytes(), b"later")
+                self.assertEqual(dst.read_bytes(), b"complete")
+                self.assertEqual(dst.stat().st_nlink, 1)
+                src.unlink()
+                dst.unlink()
+
+    def test_native_collision_or_permission_denial_never_attempts_a_second_publication(self):
+        import ctypes
+        import errno
+
+        for platform, flags in (("linux", (-100, b"from", -100, b"to", 1)),
+                                ("darwin", (b"from", b"to", 4))):
+            for value, failure in ((errno.EEXIST, FileExistsError), (errno.EACCES, PermissionError)):
+                call = Mock(return_value=-1)
+                with self.subTest(platform=platform, value=value), patch.object(os, "name", "posix"), \
+                        patch.object(sys, "platform", platform), patch.object(os, "link") as link, \
+                        patch.object(ctypes, "get_errno", return_value=value), \
+                        patch.object(runtime_io, "_exclusive_rename", return_value=call):
+                    with self.assertRaises(failure):
+                        runtime_io.publish_new_file("from", "to")
+                    call.assert_called_once_with(*flags)
+                    link.assert_not_called()
+                    with self.assertRaises(ValueError):
+                        runtime_io.publish_new_file("from\0part", "to")
+                    self.assertEqual(call.call_count, 1)
+
+
 class ConcurrentAppends(unittest.TestCase):
     """实际开独立解释器，检查锁的生命周期和追加记录的完整性。"""
 

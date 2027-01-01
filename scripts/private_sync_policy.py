@@ -371,7 +371,12 @@ def _personal_reason(text: str) -> Optional[str]:
 def _raw_session(text: str, *, personal=False) -> bool:
     if _RAW_TEXT.search(text) or _RAW_FIELD.search(text):
         return True
-    if _ROLE_TEXT.search(text) and _MESSAGE_TEXT.search(text):
+    return contains_session_export(text, personal=personal)
+
+
+def contains_session_export(text: str, *, personal: bool = True) -> bool:
+    """跨记忆、知识与查询共用对话结构检查，各入口单独处理原始字段名。"""
+    if not personal and _ROLE_TEXT.search(text) and _MESSAGE_TEXT.search(text):
         return True
     if personal and ((":" in text and (_RECORD_PROMPT.search(text)
                                        or (_RECORD_ACTOR.search(text) and _RECORD_BODY.search(text))))
@@ -767,9 +772,10 @@ def refresh_memory_exclude(root: Path, enabled: bool) -> None:
             raise PolicyError("memory-filter-changed")
         if signature is None:
             # 不存在时用独占安装，避免覆盖并行首建的用户规则。
-            os.link(temp, path)
+            _module("runtime_io").publish_new_file(temp, path)
         else:
             os.replace(temp, path)
+        temp = None
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
