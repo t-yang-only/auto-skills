@@ -13,7 +13,6 @@
 调了一次（用 mock），保证告警路径不抛异常。
 """
 import importlib.util
-import json
 import pathlib
 import sys
 

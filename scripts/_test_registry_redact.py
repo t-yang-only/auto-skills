@@ -561,7 +561,7 @@ def main():
     case_jsons = [json.loads(p.read_text(encoding="utf-8"))
                   for p in _TMP.rglob("project.json")]
     case_jsons = [d for d in case_jsons
-                  if any("slugcase" in str(x) for x in (d.get("paths") or []))]
+                  if any("slugcase" in str(x) for x in pr._local_binding(d["pid"]).get("paths", []))]
     ck("找到 slugcase 项目", len(case_jsons) == 1, len(case_jsons))
     slugs = [d.get("slug") for d in case_jsons]
     ck("slug 里不含凭据", all("DEMO" not in str(x) for x in slugs), slugs)
@@ -624,7 +624,7 @@ def main():
                 d = json.loads(pj.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if any(marker in str(x) for x in (d.get("paths") or [])):
+            if any(marker in str(x) for x in pr._local_binding(d["pid"]).get("paths", [])):
                 ev = pj.parent / ("events-%s.jsonl" % pr.host_key())
                 if not ev.exists():
                     return []
@@ -3539,6 +3539,42 @@ def main():
     ck("T49 数值型统计字段与裸开关仍保留",
        all(pr._redact(x) == x for x in _keep49),
        [x[:20] for x in _keep49 if pr._redact(x) != x])
+
+    section("T50 批量登记复用普通字段名判断，保留逐条正文与位置检查")
+    _seen = set()
+    _counts = {}
+    _check_key = pr._is_bare_pass_key_name
+
+    def _count_key(key):
+        _counts[key] = _counts.get(key, 0) + 1
+        return _check_key(key)
+
+    _rows = [{"kind": "note", "entry": {"body": "本轮说明 " + str(i)}} for i in range(64)]
+    _rows += [{"kind": "note", "entry": {"body": ASSIGN, "items": ["保留", SK]}}]
+    _expected = [pr._redact_tree(row) for row in _rows]
+    try:
+        pr._is_bare_pass_key_name = _count_key
+        _actual = [pr._redact_tree(row, _seen=_seen) for row in _rows]
+        _batch_calls = _counts.get("body")
+        pr._redact_tree(_rows[0], _seen=set())
+    finally:
+        pr._is_bare_pass_key_name = _check_key
+    ck("T50 重复字段只在当前批内复用", _batch_calls == 1 and _counts.get("body") == 2)
+    ck("T50 同名字段后续变更仍逐条处理",
+       _actual == _expected and _actual[-1]["entry"] == {"body": W, "items": ["保留", W]}
+       and _actual[:-1] == _rows[:-1] and len(_seen) <= 1024)
+    _lines = ["第一段", "第二段🙂", "é"]
+    for _sep in ("\n", "\r\n\t", "\n  \n\t", "\n\u3000"):
+        _src = _sep.join(_lines)
+        _marks = _sep.replace("\r", "1").replace("\n", "0")
+        _marks = "".join(x if x in "01" else "1" for x in _marks)
+        _bits = _marks.join(("101", "1001", "0"))
+        _sample = ("".join(_lines), "10110010")
+        ck("T50 拼行后标记和正文同步截取 " + repr(_sep),
+           pr._flatten_tracked(_src, _bits) == _sample
+           and pr._flatten_bs_tracked(_src, _bits) == _sample)
+    ck("T50 不需要解码时保留既有位置标记",
+       pr._decode_round_tracked("正文🙂\n", "1010") == ("正文🙂\n", "1010"))
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))

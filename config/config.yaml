@@ -3,6 +3,7 @@ is_configured: false
 notifications:
   enabled: null
   serverchan_sendkey: ''
+  channels: []
 nm_skills:
   always_enable_project_ledger: true
   auto_claim_before_edit: true
@@ -14,20 +15,20 @@ persona:
     kb_sync_traits: true
     traits_cache_file: .evolution/profile/persona_girlfriend.json
 evolution_vault:
-  private_git_remote: 
+  private_git_remote: ""
   custom_skills_dir: .evolution/custom_skills
 agent_connections:
   connected_agents: []
 # ==============================================================================
-# 数据库落库（完整说明见 随仓库分发的接入指南）
+# 数据库落库（可选）
 # 一句话：落库是「旁路」——写得进去就写，写不进去只记日志，绝不影响主流程。
 # ==============================================================================
 database:
   # ── 总开关 ────────────────────────────────────────────────────────────────
   # false = 完全不落库：不连库、不建表、不写任何表、不做超期清理。
-  # 取值：null = 交给首次向导询问；true = 落库；false = 完全不落库。
+  # 新安装默认关闭。旧版完整连接配置如省略 enabled，可能仍会启用，请明确设置。
   # 想彻底不发数据时改成 false —— 或按需只关某个 streams（见下）。
-  enabled: null
+  enabled: false
 
   # ── 连接方式（三选一）──────────────────────────────────────────────────────
   #   mysql     远端 MySQL（8.x / 5.7 均可），用下面的 host/port/user/dbname
@@ -45,7 +46,7 @@ database:
   # ── 凭据来源（三选一，按下面列出的顺序解析，命中即用）──────────────────────
   #   1) password_env   环境变量名（适合 CI / 容器 / 临时覆盖）
   #   2) password_file  文件路径，相对本技能根目录；文件内容即密码 —— 推荐
-  #   3) password       直接把密码写在这里 —— 不推荐，本文件是 git 仓库会被推送
+  #   3) password       兼容旧版私有配置。公开配置必须留空
   #
   # 三者都空则报错停止（不会静默用某个内置账号连上）。
   password_file: .evolution/secrets/db.password
@@ -55,8 +56,14 @@ database:
   # sqlite 路径（type: sqlite 时生效；留空用默认 .evolution/auto_skills.db）
   sqlite_path: ''
 
+  # 两项默认关闭。请在本机覆盖层显式设为 true，详见 references/upgrade-guide.md。
+  # 自动派发的原始问题、步骤详情与本机路径
+  capture_route_context: false
+  # 同步技能台账时纳入自装技能的最小元数据
+  include_custom_skills: false
+
   # ── 分项开关：可单独关掉某一类落库，其余照常写 ─────────────────────────────
-  # 未列出的项按「开启」处理，所以旧配置不改也完全保持原行为。
+  # 数据库启用后，未单独关闭的流按开启处理。
   streams:
     task_claim: true           # -> nm_tasks               多 Agent 认领 / 租约锁
     task_done: true            # -> nm_work_logs           任务完成登记与改动清单
@@ -96,6 +103,10 @@ database:
     # 熔断打开时推送告警（复用 notifications.serverchan_sendkey；留空则不推）
     notify_on_breaker: false
 
+hk_channel:
+  direct_host: ""
+  jump_host: ""
+
 cognition:
   mode: "advisory"
   thresholds:
@@ -105,3 +116,16 @@ cognition:
     min_files_for_bytes: 20
   scope:
     extra_source_extensions: []
+
+# 放在本机 .evolution/config.yaml，可通过 sync_evolution.py --plan --json 预览。
+# 已设置私有远端时延续自动推送，未设置远端时不创建远端、不推送。
+private_sync:
+  auto_push: true
+  sync_registry: true
+  sync_journal: true
+  sync_stats: true
+  sync_handoffs: false
+
+# 只允许已审核且通过内容校验的条目参加同步。草稿、索引与向量始终留在本机。
+knowledge:
+  sync_approved: false

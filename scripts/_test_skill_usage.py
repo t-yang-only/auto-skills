@@ -16,7 +16,10 @@ import json
 import os
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
@@ -34,8 +37,11 @@ real_before = _real_snapshot()
 
 # 先隔离，再导入使用（stats_dir() 每次调用都读环境变量，顺序其实无所谓，
 # 但先隔离能保证任何提前触发的写也落在临时目录里）。
-_TMP = Path(tempfile.mkdtemp(prefix="autoskills-stats-"))
+_dirs = ExitStack()
+_TMP = Path(_dirs.enter_context(tempfile.TemporaryDirectory(prefix="autoskills-stats-")))
 os.environ["AUTO_SKILLS_STATS_DIR"] = str(_TMP)
+# 验证下级回退路径前，父进程指定的更高优先级登记目录也要在本进程撤下。
+os.environ.pop("AUTO_SKILLS_REGISTRY_DIR", None)
 os.environ.pop("AUTO_SKILLS_JOURNAL_DIR", None)
 os.environ.pop("AUTO_SKILLS_DB_ISOLATE", None)
 
@@ -126,7 +132,6 @@ check("零调用时占比不除零", rep["avg_skills_per_route"] >= 0, str(rep["
 
 print("\n[8] CLI 契约")
 import io
-from contextlib import redirect_stdout  # noqa: E402
 
 buf = io.StringIO()
 with redirect_stdout(buf):
@@ -147,13 +152,13 @@ check("人读输出含技能榜标题", "按技能" in buf2.getvalue())
 
 print("\n[9] 跟随操作日志隔离（不设 STATS_DIR 时）")
 os.environ.pop("AUTO_SKILLS_STATS_DIR", None)
-_jdir = Path(tempfile.mkdtemp(prefix="autoskills-stats-j-"))
+_jdir = Path(_dirs.enter_context(tempfile.TemporaryDirectory(prefix="autoskills-stats-j-")))
 os.environ["AUTO_SKILLS_JOURNAL_DIR"] = str(_jdir)
 check("落进 <journal>/stats", su.stats_dir() == (_jdir / "stats").resolve(), str(su.stats_dir()))
 os.environ.pop("AUTO_SKILLS_JOURNAL_DIR", None)
 
 print("\n[10] 跟随数据库隔离（_test_registry 只设它）")
-_iso = Path(tempfile.mkdtemp(prefix="autoskills-stats-db-")) / "iso.db"
+_iso = Path(_dirs.enter_context(tempfile.TemporaryDirectory(prefix="autoskills-stats-db-"))) / "iso.db"
 os.environ["AUTO_SKILLS_DB_ISOLATE"] = str(_iso)
 check("落进 <iso.db 父目录>/stats", su.stats_dir() == _iso.parent / "stats", str(su.stats_dir()))
 os.environ["AUTO_SKILLS_DB_ISOLATE"] = "1"
@@ -161,7 +166,152 @@ check("非法相对值不造垃圾目录（回落默认）",
       su.stats_dir() == SCRIPT_DIR.parent / ".evolution" / "stats", str(su.stats_dir()))
 os.environ.pop("AUTO_SKILLS_DB_ISOLATE", None)
 
-print("\n[11] 真实账本零残留")
+print("\n[11] 单遍统计和读取异常")
+
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=folder):
+    check("字符串表示一次完整技能名", su.record_route("q", "T", "retro"))
+    book = su.stats_file()
+    with book.open("a", encoding="utf-8") as f:
+        f.write('{"ts":"2000-01-01T01:00:00","skills":["old"]}\n')
+        f.write('[]\n{ 半截数据\n\n')
+    check("读取兼容列表接口、坏行独立计数", len(su.read_rows()) == 2 and su.bad_lines() == 2)
+    with patch("builtins.open", wraps=open) as opener, redirect_stdout(io.StringIO()) as out:
+        rc = su.main(["--days", "7", "--json"])
+    counts = json.loads(out.getvalue())
+    reads = [c for c in opener.call_args_list if c.args and str(c.args[0]) == str(book)]
+    check("CLI 聚合与坏行计数只扫描一次", rc == 0 and len(reads) == 1, f"reads={len(reads)}")
+    check("过滤日期后统计条数和技能名仍一致", counts["total_routes"] == 1
+          and counts["total_skill_calls"] == 1 and counts["by_skill"][0]["skill"] == "retro")
+    check("日期窗口不过滤坏行计数", counts["bad_lines"] == 2)
+    book.unlink()
+    book.mkdir()
+    with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+        rc = su.main(["--json"])
+    result = json.loads(out.getvalue())
+    check("读取失败以非零退出并保留机器可读结果", rc != 0 and bool(result.get("read_error")))
+    check("读取失败有人读诊断", "读取" in err.getvalue())
+
+print("\n[12] 历史账本字段规范化")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=folder):
+    legacy = [
+        {"skills": [" retro ", "retro", "", " ", None, 17, {"legacy": "private"}, "batch"], "n_skills": 8},
+        {"skills": "retro"},
+        {"skills": {"legacy": "private"}},
+    ]
+    book = su.stats_file()
+    raw = "".join(json.dumps(row) + "\n" for row in legacy)
+    book.write_text(raw, encoding="utf-8")
+    rep = su.report()
+    by = {item["skill"]: item["count"] for item in rep["by_skill"]}
+    check("空值与无效成员不计数，每次派发内去重", by == {"retro": 2, "batch": 1}, str(by))
+    check("技能总数等于榜单之和，历史字符串按一个名字计数",
+          rep["total_skill_calls"] == sum(by.values()) == 3)
+    check("不改变有效派发数和原账本", rep["total_routes"] == 3 and rep["bad_lines"] == 0
+          and book.read_text(encoding="utf-8") == raw and su.read_rows() == legacy)
+
+print("\n[13] 失效的显式隔离目录禁止回写默认位置")
+with tempfile.TemporaryDirectory() as folder, patch.object(su, "EVOLUTION_DIR", Path(folder)):
+    for key in ("AUTO_SKILLS_STATS_DIR", "AUTO_SKILLS_REGISTRY_DIR", "AUTO_SKILLS_JOURNAL_DIR"):
+        with patch.dict(os.environ, {key: "invalid_dir"}), \
+                patch.object(Path, "expanduser", side_effect=RuntimeError("hidden-fixture-path")), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            ok = su.record_invocation(["sample"])
+            rows = su.read_rows()
+            rc = su.main(["--json"])
+        result = json.loads(out.getvalue())
+        check(key + " 解析异常不回退、不写账本", not ok and rows == [] and not any(Path(folder).iterdir()))
+        check(key + " 只返回无路径的读取错误", rc == 1 and result.get("read_error")
+              and "hidden-fixture-path" not in (out.getvalue() + err.getvalue()))
+
+print("\n[14] 数据库隔离误填不能退回实际统计")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ), \
+        patch.object(su, "EVOLUTION_DIR", Path(folder) / "fixture/.evolution"):
+    for key in ("AUTO_SKILLS_STATS_DIR", "AUTO_SKILLS_REGISTRY_DIR", "AUTO_SKILLS_JOURNAL_DIR"):
+        os.environ.pop(key, None)
+    for bad in ("1", "false", "relative.db", "~/relative.db", folder):
+        os.environ["AUTO_SKILLS_DB_ISOLATE"] = bad
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            ok = su.record_invocation(["sample"])
+            rc = su.main(["--json"])
+        obj = json.loads(out.getvalue())
+        check("非法隔离文件拒绝实际读写", not ok and rc == 1 and obj.get("read_error")
+              and obj.get("book") is None and not list(Path(folder).iterdir()))
+    os.environ["AUTO_SKILLS_STATS_DIR"] = str(Path(folder) / "explicit")
+    check("统计目录显式指定时使用该目录", su.record_invocation(["fixture"])
+          and su.report()["total_skill_calls"] == 1 and not su.EVOLUTION_DIR.exists())
+
+print("\n[15] 末行无换行的旧账本读取不变，下一次追加入账独立成行")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=folder):
+    book = su.stats_file()
+    for raw, count, bad in ((b'{"skills":["legacy"]}', 1, 0), (b'{"skills":', 0, 1)):
+        book.write_bytes(raw)
+        before = book.stat().st_mtime_ns
+        rep = su.report()
+        check("读取不改旧文件", rep["total_routes"] == count and rep["bad_lines"] == bad
+              and book.stat().st_mtime_ns == before and book.read_bytes() == raw)
+        ok = su.record_invocation(["next"])
+        rep = su.report()
+        check("保留旧末行且新记录可读", ok and book.read_bytes().startswith(raw + b"\n")
+              and rep["total_routes"] == count + 1 and rep["bad_lines"] == bad)
+
+print("\n[16] 本地旧时间和 UTC / 显式时区混排")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=folder):
+    utc = datetime(2026, 2, 2, 23, 50, 11, 125000, tzinfo=timezone.utc)
+    east, west = timezone(timedelta(hours=8)), timezone(timedelta(hours=-5))
+    local = utc.astimezone().replace(tzinfo=None)
+    history = [
+        {"key": "old-local", "ts": (local - timedelta(seconds=1)).isoformat()},
+        {"key": "old-east", "ts": (utc - timedelta(seconds=1)).astimezone(east).isoformat()},
+        {"key": "exact-utc", "ts": "2026-02-02T23:50:11.125Z"},
+        {"key": "exact-local", "ts": local.isoformat()},
+        {"key": "exact-east", "ts": "2026-02-03T07:50:11.1250+0800"},
+        {"key": "next-west", "ts": (utc + timedelta(minutes=1)).astimezone(west).isoformat()},
+        {"key": "missing"}, {"key": "malformed", "ts": "unknown"},
+    ]
+    raw = "".join(json.dumps(row) + "\n" for row in history)
+    book = su.stats_file()
+    book.write_text(raw, encoding="utf-8")
+    for cutoff in (utc, utc.astimezone(east), local):
+        check("时区不同但时间相同的筛选边界一致", su.read_rows(since=cutoff) == history[2:])
+    local_day = local.date().isoformat()
+    check("UTC 与有偏移量的记录按本地日期汇总",
+          all(su._day_of(history[n]) == local_day for n in (2, 3, 4)))
+    check("带时区筛选不改原有时间戳或账本字节", su.read_rows() == history
+          and book.read_text(encoding="utf-8") == raw)
+    check("旧式日期和异常值可继续读取", su._parse_ts("2026-02-02T05:07:09") == datetime(2026, 2, 2, 5, 7, 9)
+          and su._parse_ts("2026-02-02T23:59:99Z") is None and su._parse_ts(None) is None)
+
+print("\n[17] 含歧义键、非法数值或编码错误的统计行独立跳过")
+with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, AUTO_SKILLS_STATS_DIR=folder):
+    book = su.stats_file()
+    first = {"skills": ["中文", "中文"], "duration": 1.25}
+    last = {"skills": "旧版\ufffd保留"}
+    invalid = [
+        b'{"skills":["hidden"],"sk\\u0069lls":["wrong"]}',
+        b'{"skills":["wrong"],"meta":{"name":"a","name":"b"}}',
+        b'{"skills":["wrong"],"duration":NaN}', b'{"skills":["wrong"],"duration":1e999}',
+        b'{"skills":["wrong\xff"]}', b'{"skills":["bad\xc3"]}',
+    ]
+    raw = (json.dumps(first, ensure_ascii=False).encode("utf-8-sig") + b"\r"
+           + b"\r\n".join(invalid) + b"\n\n" + json.dumps(last, ensure_ascii=False).encode("utf-8"))
+    book.write_bytes(raw)
+    before = book.stat().st_mtime_ns
+    with redirect_stdout(io.StringIO()) as out:
+        rc = su.main(["--json"])
+    rep = json.loads(out.getvalue())
+    check("统计与读取跳过相同的坏行，保留首尾合法记录", rc == 0 and su.read_rows() == [first, last]
+          and rep["total_routes"] == rep["total_skill_calls"] == 2
+          and rep["bad_lines"] == su.bad_lines() == len(invalid))
+    check("保留有效替换字符，不合成伪技能名", {item["skill"] for item in rep["by_skill"]} == {"中文", "旧版\ufffd保留"})
+    check("统计不重写或截断原始字节", book.read_bytes() == raw and before == book.stat().st_mtime_ns)
+    for truncated in (b"\xef", b"\xef\xbb"):
+        book.write_bytes(truncated)
+        check("未写完的 UTF-8 前缀仍计为坏行", su.bad_lines() == 1 and su.read_rows() == [])
+    book.unlink()
+    check("非有限数值不落盘", not su.record_invocation(["demo"], focus=float("nan")) and not book.exists())
+
+_dirs.close()
+print("\n[18] 真实账本零残留")
 real_after = _real_snapshot()
 check("真实 .evolution/stats 未被写入", real_after == real_before,
       f"{real_before} -> {real_after}")

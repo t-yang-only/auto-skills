@@ -48,6 +48,22 @@ def _capture_stderr(fn):
     return raised, buf.getvalue()
 
 
+def _skip_exit(reason):
+    """前置条件缺失 → 判据未执行，三态退出。
+
+    旧写法是 print 一行 [SKIP] + RESULT: SKIP + return 0：门禁把 rc=0
+    读成「通过」，而实际上一条判据都没跑。现在默认 rc=3（NOT PASS），
+    只有显式加 --allow-skip 才按放行处理。
+    """
+    print("\nRESULT: NOT PASS（判据未执行）")
+    if "--allow-skip" in sys.argv:
+        print("  [WARN] --allow-skip：按放行处理（%s）" % reason)
+        return 0
+    print("  NOT PASS: %s —— 判据未执行，不计入通过"
+          "（确认本机确实无法满足可加 --allow-skip 放行）" % reason)
+    return 3
+
+
 def main():
     spec = importlib.util.spec_from_file_location("db_sync", SCRIPT)
     ds = importlib.util.module_from_spec(spec)
@@ -55,8 +71,7 @@ def main():
         spec.loader.exec_module(ds)
     except Exception as e:
         print("  [SKIP] 无法载入 db_sync（%s: %s）" % (type(e).__name__, e))
-        print("\nRESULT: SKIP (1/1)")
-        return 0
+        return _skip_exit("无法载入 db_sync")
 
     # ---- 1. 熔断状态写失败必须出声 ----
     #

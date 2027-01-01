@@ -1,16 +1,26 @@
 """内置成员、技能根与私有扩展。供路由器和项目说明共用，不依赖 CLI。"""
 from __future__ import annotations
 
-import json
 import os
 import re
+import stat
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
-
-import config_manager
-from runtime_io import log_db_error
+from typing import Callable, Iterator, List, Optional, Tuple
 
 SELF_DIR = Path(__file__).resolve().parent
+
+if __package__:
+    from . import config_manager, runtime_io
+    from .runtime_io import log_db_error, note_optional_failure
+else:
+    import sys
+    if str(SELF_DIR) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SELF_DIR for entry in sys.path):
+        sys.path.insert(0, str(SELF_DIR))
+    import config_manager
+    import runtime_io
+    from runtime_io import log_db_error, note_optional_failure
+
 SKILL_ROOT = SELF_DIR.parent
 INTERNAL_TOOLS = SKILL_ROOT / "tools"
 
@@ -34,12 +44,40 @@ def private_evolution_tools() -> Path:
     再重载路由入口时，导入期算出的旧值会继续生效（实测：配置读到新值、成员数
     仍按旧目录算、派发直接落空）。
     """
-    return config_manager.configured_path(
-        "evolution_vault.custom_skills_dir", SKILL_ROOT,
-        SKILL_ROOT / ".evolution" / "custom_skills")
+    # 模块导入和列目录都只读。首次安装由正常的路由/向导入口负责。
+    with config_manager.read_only_config():
+        return config_manager.configured_path(
+            "evolution_vault.custom_skills_dir", SKILL_ROOT,
+            SKILL_ROOT / ".evolution" / "custom_skills")
 
 
-def candidate_roots() -> List[Path]:
+def private_entry_allowed(path: Path) -> bool:
+    """默认私有区仅接受普通目录和文件。用户另行指定的外部根沿用原有定位规则。"""
+    vault = SKILL_ROOT / ".evolution"
+    try:
+        parts = path.relative_to(vault).parts
+    except ValueError:
+        return True
+    if not parts or ".." in parts:
+        return False
+    try:
+        current = runtime_io.validate_evolution_root(vault)
+        for part in parts[:-1]:
+            current /= part
+            if runtime_io.is_link_path(current):
+                return False
+        info = (current / parts[-1]).lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and not runtime_io.is_link_stat(info))
+    except FileNotFoundError:
+        # 新装用户可能还没有私有目录或登记表。
+        return True
+    except (OSError, ValueError, runtime_io.EvolutionRootError):
+        return False
+
+
+def candidate_roots(private_tools: Optional[Path] = None,
+                    internal_tools: Optional[Path] = None) -> List[Path]:
     """固定优先根：自带工具 > 私有进化区 > 同级母技能 > 常见 harness 根。
 
     按规范化路径去重、保留首次出现：`custom_skills_dir` 指向本来就在这张表里的
@@ -47,8 +85,8 @@ def candidate_roots() -> List[Path]:
     """
     home = user_home()
     roots = [
-        INTERNAL_TOOLS,
-        private_evolution_tools(),
+        INTERNAL_TOOLS if internal_tools is None else internal_tools,
+        private_evolution_tools() if private_tools is None else private_tools,
         SKILL_ROOT.parent,
         home / ".codex" / "skills",
         home / ".agents" / "skills",
@@ -66,18 +104,18 @@ def candidate_roots() -> List[Path]:
 
 
 # 兼容读取者：导入期快照。动态取用请调上面的函数（重载后才会刷新）。
-PRIVATE_EVOLUTION_TOOLS = private_evolution_tools()
-CANDIDATE_ROOTS = candidate_roots()
+# 导入时不输出配置诊断，实际请求首次读取时照常提示。
+with config_manager.read_only_config(quiet=True):
+    PRIVATE_EVOLUTION_TOOLS = private_evolution_tools()
+CANDIDATE_ROOTS = candidate_roots(PRIVATE_EVOLUTION_TOOLS)
 
-_DISCOVERED_ROOTS_CACHE: Optional[List[Path]] = None
-_DISCOVERED_ROOTS_KEY: Optional[str] = None
 
 
 def _root_key(x: Path) -> str:
     return os.path.normcase(os.path.abspath(str(x)))
 
 
-def discover_skill_roots() -> List[Path]:
+def discover_skill_roots(fixed_roots: Optional[List[Path]] = None) -> List[Path]:
     """动态发现本机其它 harness 的 skills 根，补上硬编码列表的盲区。
 
     硬编码只覆盖 4 个 harness；实测本机存在 20+ 个 skills 根
@@ -87,25 +125,19 @@ def discover_skill_roots() -> List[Path]:
 
     判定：<home>/*/skills 与 <home>/.*/skills 中，目录里至少有一个子目录带
     SKILL.md 才算技能根（避免把恰好叫 skills 的无关目录当成根）。
-    结果按路径排序后缓存，避免每次解析都扫目录。
-
-    缓存必须随「当前固定根集合」失效：固定根在运行期可变（配置改了
-    `evolution_vault.custom_skills_dir`），只认「算过一次」会让动态根与新的固定根
-    重叠（同一根出现两次），或把让位出去的旧根永久漏掉。
+    结果按路径排序。auto_router 在单次请求内缓存结果，跨请求不缓存：
+    同一个宿主下第一次安装或卸载最后一个技能时，主目录和固定根都不会改变。
     """
-    global _DISCOVERED_ROOTS_CACHE, _DISCOVERED_ROOTS_KEY
-    fixed = {_root_key(r) for r in candidate_roots()}
-    cache_key = "|".join(sorted(fixed))
-    if _DISCOVERED_ROOTS_CACHE is not None and _DISCOVERED_ROOTS_KEY == cache_key:
-        return list(_DISCOVERED_ROOTS_CACHE)
+    home = user_home()
+    roots = candidate_roots() if fixed_roots is None else fixed_roots
+    seen = {_root_key(r) for r in roots}
 
     # Windows 上 glob 对同一目录可能返回大小写不同的多个条目，必须按规范化键去重，
     # 否则同一根会被解析两遍（实测 20 个根被算成 33 个）；_root_key 就是那个键。
     found: List[Path] = []
-    seen = set(fixed)
     try:
-        home = user_home()
-        candidates = list(home.glob("*/skills")) + list(home.glob(".*/skills"))
+        # pathlib 的通配符也覆盖点开头的目录，只需枚举一次。
+        candidates = list(home.glob("*/skills"))
     except Exception:
         candidates = []
     for cand in sorted(candidates, key=_root_key):
@@ -113,25 +145,27 @@ def discover_skill_roots() -> List[Path]:
             k = _root_key(cand)
             if not cand.is_dir() or k in seen:
                 continue
-            if any((sub / "SKILL.md").exists() for sub in cand.iterdir() if sub.is_dir()):
+            if any((sub / "SKILL.md").is_file() for sub in cand.iterdir() if sub.is_dir()):
                 found.append(cand)
                 seen.add(k)
         except Exception:
             continue
 
-    _DISCOVERED_ROOTS_CACHE = found
-    _DISCOVERED_ROOTS_KEY = cache_key
-    return list(found)
+    return found
 
 
 def all_skill_roots() -> List[Path]:
     """固定根优先，其后是动态发现的根（顺序稳定，便于排查命中来源）。"""
-    return list(candidate_roots()) + discover_skill_roots()
+    fixed = candidate_roots()
+    return fixed + discover_skill_roots(fixed)
 
 # 成员定义：(id, 说明, 类别, 激活模式, 匹配正则, 推荐阶段)
 Member = Tuple[str, str, str, str, str, str]
 
 # 名称、说明、分类、模式、匹配式、执行阶段。顺序影响匹配平局。
+# 这两个成员由宿主单独提供。在纯净安装中保留声明和匹配规则，不自动安装。
+OPTIONAL_MEMBERS = ("ppt-skill", "hacker-skills")
+
 MEMBERS: List[Member] = [
     # 0. 前置基准
     ("using-superpowers", "动手前先全盘扫描并激活适用技能（基线第0步）",
@@ -251,7 +285,11 @@ MEMBERS: List[Member] = [
      r"new.?feature|add.{0,12}(function|component|capability|功能|组件|能力)"
      r"|build( me)? |create|design|implement|scaffold|refactor|architect"
      r"|做一?个|搭建|开发|实现|设计一?个|新增|写一?个.{0,10}(程序|工具|网站|应用|组件|模块|系统)|写一?个(?:不用|不要|别用|无需)[^，。；;]{0,24}(skill|技能|程序|工具|系统)"
-     r"|功能开发|创造性|方案设计|头脑风暴|脑暴|(想想|想一下|想个|出个|出几个).{0,6}(方案|思路|点子)|方案.{0,4}(怎么做|如何做)|brainstorm",
+     r"|功能开发|创造性|方案设计|头脑风暴|脑暴|(想想|想一下|想个|出个|出几个).{0,6}(方案|思路|点子)|方案.{0,4}(怎么做|如何做)|brainstorm"
+     # 「设计 + 目标物」必须独立成支：`设计一?个` 只认「设计一个」，`设计新的鉴权架构`、
+     # `设计新版权限系统` 这类不带量词的设计意图此前整段漏进 implement
+     # （agy 第 44 轮 A3 实测：该句 pipeline 里根本没有 design）。
+     r"|设计[^，。；;]{0,8}(架构|方案|系统|机制|接口|策略|流程)",
      "design"),
 
     ("markdown-viewer", "可视化架构图、Mermaid流程图、Vega数据图表生成与渲染",
@@ -297,8 +335,18 @@ MEMBERS: List[Member] = [
 
     ("dispatching-parallel-agents", "把 2 个以上互不依赖、无共享状态的任务并行分派给多个代理",
      "implement", "match",
-     r"parallel.?agents?|dispatch.{0,8}agents?|并行.{0,6}(任务|代理|agent)"
-     r"|同时(开|跑).{0,4}(几|多)个|多任务并行|并发执行多个|互不依赖的任务",
+     # 并发数、线程或队列的参数不是分派意图。要求代理、工作动作或明确的多路分工。
+     r"parallel.?agents?|dispatch.{0,8}agents?|(?:并行|并发)\s*(?:子?代理|agents?)"
+     r"|并行\s*(?:执行|分派|安排|处理|推进|做|跑|完成)[^，,；;。！!？?\n]{0,8}(?:任务|工作)"
+     r"|(?:安排|启动|执行|分派|开启|启用|跑|做)[^，,；;。！!？?\n]{0,4}(?:并行任务|多任务并行)"
+     r"|^(?:并行任务|多任务并行)$|互不依赖的任务|并发执行多个(?:独立)?任务"
+     r"|同时(?:开|跑).{0,4}(?:几|多)个\s*(?:任务(?!页面|列表|窗口|界面)|代理|agent)"
+     r"|(?<![0-9.])(?:[2-9]|[1-9][0-9]+|[二两三四五六七八九十])\s*"
+     r"(?:(?:路|个|组)?\s*并发\s*(?:进行|执行|推进|处理|分派|分配)[^，,；;。！!？?\n]{0,8}(?:任务|工作)"
+     r"|路\s*(?:并发|并行)\s*(?:推进|开展|执行)\s*(?:优化|修复|重构|开发|验收)"
+     r"|(?:个|名|位)?\s*(?:子?代理|agents?)\s*(?:并行|并发))"
+     r"|(?:分成|拆成|拆为|分为|安排|用|开)\s*(?:[二两三四五六七八九十2-9]|[1-9][0-9]+)\s*路\s*"
+     r"(?:并发|并行)(?=任务|[，,；;。！!\n]|$)",
      "implement"),
 
     ("subagent-driven-development", "用子代理承接实现计划里的独立任务并逐项验收",
@@ -377,6 +425,9 @@ MEMBERS: List[Member] = [
      "verify", "match",
      r"security|vulnerability|safe|injection|xss|csrf|sql.?injection|hardcoded|secret"
      r"|安全审查|安全审计|安全评估|漏洞|安全加固|安全检查|安全合规|密码泄露|注入漏洞|安全(吗|性|风险)"
+     # `信息泄露 / 数据泄露 / 越权` 是最常见的中文安全诉求，此前两头落空：本成员不收，
+     # code-review 又被自己的「泄露」否决掉，整句掉成空流水线（agy 第 34 轮 R6）。
+     r"|信息泄露|数据泄露|敏感信息|越权|权限绕过|未授权访问"
      # `用最简单的方式审安全` 是「审 + 安全」的动词-宾语形态，此前零命中（agy 第 54 轮缺陷 #7）
      r"|(?:审|检查|查|看|评估?|加固).{0,4}(?:安全|漏洞|加固)"
      r"|硬编码.{0,4}(密码|密钥|凭据|token)|密钥(泄露|硬编码)",
@@ -424,7 +475,8 @@ MEMBERS: List[Member] = [
     ("memory-consolidate", "长期记忆梳理、合并去重、冲突裁决与项目事实归档",
      "memory", "match",
      r"consolidate|梳理记忆|整理记忆|记忆合并|去重记忆|记忆归档"
-     r"|(整理|梳理|清理).{0,10}记忆|(合并|去重).{0,10}(重复|记忆)|重复.{0,4}记忆",
+     r"|(整理|梳理|清理).{0,10}记忆|(合并|去重).{0,10}(重复|记忆)|重复.{0,4}记忆"
+     r"|记忆[^，。；！？、\s]{0,6}(?:整理|梳理|清理|去重|合并|归档)",
      "handoff"),
 
     # 8. 人格与表达层
@@ -482,7 +534,9 @@ MEMBERS: List[Member] = [
     ("verification-before-completion", "交付前证据纪律：先跑真实验证并读输出，再声称完成",
      "verify", "match",
      r"verification.?before.?completion|交付前.{0,6}(验证|测|检查)|完成前.{0,6}验证"
-     r"|声称(完成|修好|通过)前|先跑(一遍|测试)再(说|交付)|验收(?!测试|用例)",
+     r"|声称(完成|修好|通过)前|先跑(一遍|测试)再(说|交付)|验收(?!测试|用例)"
+     r"|(?:当前|本次|这次|此次|这份|刚才)(?:变更|改动|提交|补丁)(?:做|进行|执行)(?:一次)?(?:最终|最后一次)(?:验证|检查|核验)"
+     r"|(?:核验|检查|验证)(?:本次|当前|这些|这次)?(?:变更|改动|补丁|提交)后再(?:交付|发布)",
      "verify"),
 
     ("requesting-code-review", "发起一次能真发现问题的评审：给可核验上下文而非摘要",
@@ -583,6 +637,19 @@ MEMBERS: List[Member] = [
 ]
 
 
+def _valid_name(name: str) -> bool:
+    """成员名必须是单个有效目录名，与成员契约的路径约束一致。"""
+    return (isinstance(name, str) and bool(name) and name not in (".", "..")
+            and not re.search(r"[\s\x00/\\:]", name))
+
+
+def _ordered_roots(private: Path, internal: Path) -> Iterator[Path]:
+    """独立调用目录接口时也先查固定根，仅在未命中时遍历宿主目录。"""
+    fixed = candidate_roots(private, internal)
+    yield from fixed
+    yield from discover_skill_roots(fixed)
+
+
 def resolve_member_path(name: str, roots: Optional[List[Path]] = None,
                         private_tools: Optional[Path] = None,
                         internal_tools: Optional[Path] = None) -> Tuple[Optional[Path], str]:
@@ -592,18 +659,27 @@ def resolve_member_path(name: str, roots: Optional[List[Path]] = None,
     模块里的根）；默认值在调用期才解析——退回导入期常量会让「替换根之后来源
     分类」翻成 external_hub。
     """
+    if not _valid_name(name):
+        return None, "missing"
     private_root = private_evolution_tools() if private_tools is None else private_tools
     internal_root = INTERNAL_TOOLS if internal_tools is None else internal_tools
-    for root in all_skill_roots() if roots is None else roots:
+    search = _ordered_roots(private_root, internal_root) if roots is None else roots
+    for root in search:
         target = root / name / "SKILL.md"
-        if target.exists():
-            if root == internal_root:
-                origin = "internal_tools"
-            elif root == private_root:
-                origin = "private_evolution"
-            else:
-                origin = "external_hub"
-            return target, origin
+        if root == private_root and not private_entry_allowed(target):
+            continue
+        try:
+            if not target.is_file():
+                continue
+        except OSError:
+            continue
+        if root == internal_root:
+            origin = "internal_tools"
+        elif root == private_root:
+            origin = "private_evolution"
+        else:
+            origin = "external_hub"
+        return target, origin
     return None, "missing"
 
 
@@ -622,17 +698,29 @@ def _desc_keywords(skill_md: Path, limit: int = 12) -> List[str]:
     terraform / dbt）有词界、区分度高，才适合自动派生。中文触发词必须显式
     登记在 registry 的 keywords 字段（`tool_onboarder.py --add` 之后手填）。
     """
-    try:
-        text = skill_md.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+    if limit <= 0:
         return []
-    _fm = re.search(r"^---\s*\n(.*?)\n---", text, re.S)
-    body = _fm.group(1) if _fm else text
+    try:
+        with skill_md.open("r", encoding="utf-8-sig", errors="replace") as stream:
+            first = stream.readline()
+            if first.rstrip() == "---":
+                # 已有元数据的文档只读到结束标记，正文可能包含大段代码或示例。
+                lines = []
+                for line in stream:
+                    if line.startswith("---"):
+                        break
+                    lines.append(line)
+                body = "".join(lines)
+            else:
+                # 兼容没有 frontmatter 的旧技能。
+                body = first + stream.read()
+    except (OSError, ValueError):
+        return []
     _dm = re.search(r"^description\s*:\s*(.+?)(?=^[A-Za-z_-]+\s*:|\Z)", body, re.S | re.M)
     desc = _dm.group(1) if _dm else body
     out: List[str] = []
-    for _tok in re.findall(r"[A-Za-z][A-Za-z0-9_.+-]{3,}", desc):
-        _t = _tok.lower().strip(".")
+    for _tok in re.finditer(r"[A-Za-z][A-Za-z0-9_.+-]{3,}", desc):
+        _t = _tok.group().lower().strip(".")
         if not _t or _t in _DESC_STOPWORDS or _t in out:
             continue
         out.append(_t)
@@ -641,32 +729,63 @@ def _desc_keywords(skill_md: Path, limit: int = 12) -> List[str]:
     return out
 
 
+def private_registry_tools(private_tools: Path) -> dict:
+    """缺表时仍可使用已安装的技能。遇到坏表要让路由调用方决定是否回退。"""
+    path = private_tools / "registry.json"
+    if not private_entry_allowed(path):
+        raise OSError("无法确认私有台账路径")
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            raise OSError("私有台账必须是普通文件")
+        data = runtime_io.strict_tool_registry(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    return data.get("tools", {})
+
+
 def get_custom_private_members(
     private_tools: Optional[Path] = None,
     resolve: Callable[[str], Tuple[Optional[Path], str]] = resolve_member_path,
+    *,
+    registry_tools: Optional[dict] = None,
 ) -> List[Member]:
     """
     动态扫描 .evolution/custom_skills/ 注册台账，加载用户个人自安装与私有技能
     """
     if private_tools is None:
         private_tools = private_evolution_tools()
-    custom_reg = private_tools / "registry.json"
-    if not custom_reg.exists():
-        return []
     try:
-        data = json.loads(custom_reg.read_text(encoding="utf-8"))
+        tools = private_registry_tools(private_tools) if registry_tools is None else registry_tools
         res = []
-        for name, info in data.get("tools", {}).items():
-            label = info.get("description", f"私有自定义技能 {name}")[:50]
-            cat = info.get("category", "implement")
+        names = {m[0].casefold() for m in MEMBERS}
+        ignored = 0
+        for name, info in tools.items():
+            # 一个错误条目不应吞掉整份目录。内置成员保持最高优先级。
+            if (not _valid_name(name) or not isinstance(info, dict)
+                    or name.casefold() in names):
+                ignored += 1
+                continue
+            names.add(name.casefold())
+            label = info.get("description")
+            label = label[:50] if isinstance(label, str) and label.strip() else f"私有自定义技能 {name}"
+            cat = info.get("category")
+            if not isinstance(cat, str) or not cat.strip():
+                cat = "implement"
             # 触发词 = 目录名 + registry 显式登记的 keywords + SKILL.md 里的技术词。
             # 只按 `re.escape(name)` 匹配等于「只能用英文目录名点单」：用户装完社区技能后
             # 再用自然语言提出同一需求，路由器照样命不中、继续落回 find-skills
             # （agy 第 35 轮第 8 项 —— 目标后半句「能不能自己找并真的用上」的断点）。
             _pats = [re.escape(name)]
             _seen = {name.lower()}
-            for _k in (info.get("keywords") or []):
-                _ks = str(_k).strip()
+            keywords = info.get("keywords") or []
+            if isinstance(keywords, str):
+                keywords = [keywords]
+            if not isinstance(keywords, list):
+                keywords = []
+            for _k in keywords:
+                if not isinstance(_k, str):
+                    continue
+                _ks = _k.strip()
                 if _ks and _ks.lower() not in _seen:
                     _seen.add(_ks.lower())
                     _pats.append(re.escape(_ks))
@@ -679,11 +798,16 @@ def get_custom_private_members(
                     _pats.append(rf"(?<![A-Za-z0-9]){re.escape(_t)}(?![A-Za-z0-9])")
             kw = "|".join(_pats)
             res.append((name, f"【私有技能】{label}", cat, "match", kw, cat))
+        if ignored:
+            note_optional_failure(f"私有技能目录跳过 {ignored} 个格式无效或重名条目")
         return res
     except Exception as _e:
         # 静默返回空列表会让路由看不到任何私有技能，而使用者只会发现「私有技能没被匹配」——
         # 必须留痕，否则又是一个「没报错 = 正常」的假象。
-        log_db_error("auto_router:custom_members", _e)
+        if config_manager.is_read_only():
+            note_optional_failure("私有技能目录读取", _e)
+        else:
+            log_db_error("auto_router:custom_members", _e)
         return []
 
 

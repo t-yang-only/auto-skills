@@ -7,11 +7,16 @@ config_manager.py — auto-skills 统一配置读写与状态管理模块 (v3.0)
 """
 
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 import os
+import re
 import stat
 import sys
-from pathlib import Path
-from typing import Any, Dict, Optional
+import threading
+from pathlib import Path, PureWindowsPath
+from typing import Any, Callable, Dict, Optional
 
 try:
     import yaml
@@ -19,6 +24,14 @@ except ImportError:
     yaml = None
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if __package__:
+    from . import runtime_io
+else:
+    if str(SCRIPT_DIR) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SCRIPT_DIR for entry in sys.path):
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import runtime_io
+
 SKILL_ROOT = SCRIPT_DIR.parent
 CONFIG_DIR = SKILL_ROOT / "config"
 CONFIG_FILE = CONFIG_DIR / "config.yaml"
@@ -33,6 +46,19 @@ _BASELINE_ROOT_RESOLVED = None
 _BASELINE_ROOT_EXISTED = False
 
 
+_STATE_LOCK = threading.RLock()
+
+
+def _serialized(fn):
+    """缓存、路径绑定、读错误是同一份进程状态，重入时沿用当前线程的锁。"""
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with _STATE_LOCK:
+            return fn(*args, **kwargs)
+    return locked
+
+
+@_serialized
 def bind_skill_root(p, rebind_paths: bool = False) -> None:
     """显式重绑技能根（测试与嵌入方用），同时刷新基线。
 
@@ -68,6 +94,7 @@ def bind_skill_root(p, rebind_paths: bool = False) -> None:
         _errs = globals().get(_name)
         if isinstance(_errs, dict):
             _errs.pop("override", None)
+            _errs.pop("base", None)
     if rebind_paths:
         CONFIG_DIR = SKILL_ROOT / "config"
         CONFIG_FILE = CONFIG_DIR / "config.yaml"
@@ -143,12 +170,16 @@ def _is_link_like(p: Path) -> bool:
     判定不了时 fail-closed（宁可拒绝写入，也不穿链写层外）。
     """
     try:
-        if p.is_symlink():
-            return True
-        st = os.lstat(str(p))
+        return _stat_is_link(os.lstat(str(p)))
     except FileNotFoundError:
         return False
     except OSError:
+        return True
+
+
+def _stat_is_link(st) -> bool:
+    """同一检查点只采样一次 lstat，按 POSIX 类型和 Windows 标签共同分类。"""
+    if stat.S_ISLNK(getattr(st, "st_mode", 0) or 0):
         return True
     attrs = getattr(st, "st_file_attributes", 0) or 0
     if not (attrs & _FILE_ATTRIBUTE_REPARSE_POINT):
@@ -170,9 +201,7 @@ def _is_hardlinked(p: Path) -> bool:
         st = os.lstat(str(p))
     except OSError:
         return False
-    if _is_link_like(p):
-        return False
-    return int(getattr(st, "st_nlink", 1) or 1) > 1
+    return not _stat_is_link(st) and int(getattr(st, "st_nlink", 1) or 1) > 1
 
 
 def _dir_sig(p: Path):
@@ -260,8 +289,7 @@ def _unresolvable_prefix(p: Path) -> bool:
 
     Python 3.13 起 `resolve(strict=False)` 对自环不再抛异常、`os.lstat` 又抛
     `FileNotFoundError` 被 `_is_link_like` 吞成 False —— 两条路同时漏（agy 第 94 轮
-    缺陷 2）。这里直接看「lexists 为真、是链接，但 stat 打不开」这一形状，
-    与版本无关。
+    缺陷 2）。逐层检查 lstat 可见的目录入口，链接却无法 stat 到落点时拒绝。
     """
     cur = Path(p)
     # 不用固定步数上限（agy 第 95 轮新缺陷 2）：深路径被截到 64 层后，第 65 层
@@ -269,10 +297,13 @@ def _unresolvable_prefix(p: Path) -> bool:
     # `Path.parent` 严格缩短分段，靠 `parent == cur` 必然终止。
     while True:
         try:
-            lex = os.path.lexists(str(cur))
+            linked = _stat_is_link(os.lstat(str(cur)))
+        except FileNotFoundError:
+            # 普通的尚未创建路径可以放行，但仍须继续检查它的全部祖先。
+            linked = False
         except OSError:
             return True
-        if lex and _is_link_like(cur):
+        if linked:
             try:
                 os.stat(str(cur))
             except OSError:
@@ -297,6 +328,31 @@ def _is_skill_root_err(msg) -> bool:
     （`while parsing …` / `expected …` 等），因此按前缀判定是精确的。
     """
     return str(msg or "").startswith("技能根")
+
+
+def error_hint(message: Any) -> str:
+    """只展示可操作的类型和位置。PyYAML 的错误原文可能含私有配置行。"""
+    text = str(message)
+    if re.fullmatch(r"YAML 重复键（第 [0-9]+ 行，第 [0-9]+ 列）", text):
+        return text
+    if text in (
+        "技能根不可信（运行期漂移或本身是链接/重解析点）",
+        "技能根在运行期已解析到别处（祖先被换链）",
+        "技能根在运行期已解析到别处或本身是链接",
+        "技能根或其 .dist 是链接/重解析点（可能指向别的副本）",
+        "覆盖层顶层不是映射（mapping）",
+        "基础层顶层不是映射（mapping）",
+    ):
+        return text
+    if text.startswith("覆盖层不可用："):
+        return "覆盖层不可用：请检查配置文件及所在目录的链接状态"
+    coords = re.findall(r"line ([0-9]+), column ([0-9]+)", text)
+    if coords:
+        line, col = coords[-1]
+        return f"YAML 格式错误（第 {line} 行，第 {col} 列）"
+    if isinstance(message, BaseException):
+        return type(message).__name__
+    return "请检查 YAML 格式及文件读写权限"
 
 
 def _file_sig(p: Path):
@@ -387,6 +443,7 @@ def _config_sig():
             _skill_root_drifted(), _BASELINE_ROOT_RESOLVED)
 
 
+@_serialized
 def invalidate_config_cache() -> None:
     """写配置后必须调它。save_config 已内置调用，正常无需手工调。"""
     _CACHE["key"] = None
@@ -468,10 +525,65 @@ def _reject_untrusted_root() -> bool:
         # 命中漂移前那份缓存直接返回，永远走不到「读成功就清错误」的分支，
         # 同进程内 set_value / run_auto_setup 被永久拒绝。
         invalidate_config_cache()
-        print(f"[WARN] 技能根 {SKILL_ROOT} 在运行期已解析到别处或本身是链接/重解析点，"
-              "拒绝读写基础层（只使用内置默认配置）。", file=sys.stderr)
+        _read_notice(f"[WARN] 技能根 {SKILL_ROOT} 在运行期已解析到别处或本身是链接/重解析点，"
+              "拒绝读写基础层（只使用内置默认配置）。")
         return True
     return False
+
+
+def _config_write_lock(path: Path):
+    """路径守卫通过后才准创建锁目录。快照首次使用时需先建合法 junction 的落点。"""
+    if path == EVOLUTION_OVERRIDE and _is_link_like(path.parent):
+        path.parent.resolve(strict=False).mkdir(parents=True, exist_ok=True)
+    return runtime_io.file_lock(path)
+
+
+def _read_config_text(path: Path, *, errors: str = "strict") -> str:
+    """Windows 替换窗口可能短暂拒绝读。永久拒绝仍须上报，不能把它视作空文档。"""
+    import time
+
+    for delay in (0.002, 0.004, 0.008) if os.name == "nt" else ():
+        try:
+            return path.read_text(encoding="utf-8", errors=errors)
+        except PermissionError:
+            time.sleep(delay)
+    return path.read_text(encoding="utf-8", errors=errors)
+
+
+def _atomic_config_write(path: Path, text: str) -> None:
+    """持锁者在同目录写完后原子替换，失败时原文件与缓存都保持不变。"""
+    import tempfile
+    import time
+
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and (not stat.S_ISREG(mode) or not mode & 0o222):
+        raise PermissionError("配置文件不是可写的普通文件")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as f:
+            tmp = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None and os.name != "nt":
+            tmp.chmod(stat.S_IMODE(mode) & 0o777)
+        # Windows 上另一进程短暂打开文件读取时可能拒绝 replace。
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                tmp = None
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 5:
+                    raise
+                time.sleep(0.005 * (2 ** attempt))
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _prepare_base() -> tuple:
@@ -481,7 +593,7 @@ def _prepare_base() -> tuple:
     except OSError as e:
         # 目录建不出来（被文件占位/只读）不能抛出去：load_config 的契约是返回配置，
         # 调用方 save_config 更要求 `-> bool` 不崩（agy 第 84 轮 N3）。
-        print(f"[WARN] 无法创建配置目录 {CONFIG_DIR}: {e}（将只用内置默认配置）",
+        print(f"[WARN] 无法创建配置目录 {CONFIG_DIR}: {error_hint(e)}（将只用内置默认配置）",
               file=sys.stderr)
     base_dir_sig = _dir_sig(CONFIG_DIR)
     if not CONFIG_FILE.exists():
@@ -501,17 +613,31 @@ def _prepare_base() -> tuple:
             # （agy 第 88 轮 R88-5）。
             print(f"[WARN] 配置范本 {EXAMPLE_CONFIG} 是链接/硬链接，拒绝用它初始化"
                   f"（将使用内置默认配置）。", file=sys.stderr)
-        elif EXAMPLE_CONFIG.exists():
-            try:
-                CONFIG_FILE.write_text(EXAMPLE_CONFIG.read_text(encoding="utf-8"), encoding="utf-8")
-            except Exception as e:
-                # 首次初始化失败必须报出来：不然后续所有读取都走默认值，
-                # 使用者会以为「配置好了」而实际什么都没落盘。
-                print(f"[WARN] 初始化 {CONFIG_FILE} 失败: {e}（将使用内置默认配置）",
-                      file=sys.stderr)
         else:
-            save_config(get_default_config(), target="base")  # 首次初始化才写基础层
+            try:
+                with _config_write_lock(CONFIG_FILE):
+                    # 等待期间另一进程可能已完成初始化。悬空链接也不得覆盖。
+                    if not os.path.lexists(CONFIG_FILE):
+                        if EXAMPLE_CONFIG.exists():
+                            example = _read_config_text(EXAMPLE_CONFIG)
+                            _config_mapping(example, "基础层")
+                            _atomic_config_write(CONFIG_FILE, example)
+                        else:
+                            save_config(get_default_config(), target="base")
+            except Exception as e:
+                print(f"[WARN] 初始化 {CONFIG_FILE} 失败: {error_hint(e)}（将使用内置默认配置）",
+                      file=sys.stderr)
     return base_dir_sig
+
+
+def _config_mapping(text: str, layer: str) -> Dict[str, Any]:
+    """读文件和保存前复核均允许空文档，拒绝重复键和非映射顶层。"""
+    data = runtime_io.strict_yaml_load(text, yaml)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"{layer}顶层不是映射（mapping）")
+    return data
 
 
 def _load_base() -> Dict[str, Any]:
@@ -519,21 +645,22 @@ def _load_base() -> Dict[str, Any]:
     base = get_default_config()
     if not yaml:
         # 缺 pyyaml 时必须显式报出来，不能静默降级。
-        # 实测后果：load_config 会跳过基础层与覆盖层的读取，返回**默认空配置**
-        # —— database.enabled / type / host 全变成 None，而 is_db_enabled()
-        # 会因此把落库判定为「已禁用」。使用者看到的是「功能没生效」，
+        # 实测后果：load_config 会跳过基础层与覆盖层的读取，返回**默认配置**——
+        # 其中没有 database 段，`get_value("database")` 回落 {}；db_sync.is_db_enabled()
+        # 按「空配置 = 停用」处理（fail-closed，2026-12-17 修；此前它把缺键当成
+        # 「默认开启」，真去连库并刷错误日志）。使用者看到的是「落库没生效」，
         # 而不是「少了依赖」，排查方向会被完全带偏。
         # 必须走 stderr：`auto_router route` 的 stdout 就是 JSON 计划本身，
         # 往 stdout 打一行警告会让调用方 json.loads 直接失败（codex 独立复核 P2）。
-        print("[WARN] 缺少 pyyaml 依赖：配置文件无法解析，"
-              "数据库与私有覆盖层的设置都不会生效。", file=sys.stderr)
+        _read_notice("[WARN] 缺少 pyyaml 依赖：配置文件无法解析，"
+              "数据库与私有覆盖层的设置都不会生效。")
         # 必须带上「哪个解释器」：本机常有多个 python 各自带运行时（DSH、WorkBuddy、
         # Hermes、独立安装的 3.11/3.13 都会跑技能脚本），只写 `pip install` 会让人把
         # 包装进另一个解释器，然后再报一次同一句话（2026-11-12 实测：4 个解释器缺
         # pyyaml，而 PATH 上那个恰好有，排查方向被带偏）。
-        print(f"       当前解释器：{sys.executable}", file=sys.stderr)
-        print(f"       请安装：\"{sys.executable}\" -m pip install -r "
-              f"\"{SKILL_ROOT / 'requirements.txt'}\"", file=sys.stderr)
+        _read_notice(f"       当前解释器：{sys.executable}")
+        _read_notice(f"       请安装：\"{sys.executable}\" -m pip install -r "
+              f"\"{SKILL_ROOT / 'requirements.txt'}\"")
         # 技能根守卫已在上面放行（走不到这里就 return 了），说明之前因「技能根不可信」
         # 记下的错误已不成立；而缺 pyyaml 时下面「读成功/文件不在就清错误」到不了，
         # 必须在这里清掉，否则修好漂移后同进程仍被判覆盖层不可解析、永久拒写
@@ -541,22 +668,30 @@ def _load_base() -> Dict[str, Any]:
         if _is_skill_root_err(_LOAD_ERRORS.get("override")):
             _clear_override_error()
         return base
-    if CONFIG_FILE.exists() and (_is_link_like(CONFIG_DIR) or _is_link_like(CONFIG_FILE)
-                                 or _is_hardlinked(CONFIG_FILE)):
+    _LOAD_ERRORS.pop("base", None)
+    _LOAD_ERROR_SIG.pop("base", None)
+    if _is_link_like(CONFIG_DIR) or _is_link_like(CONFIG_FILE) or _is_hardlinked(CONFIG_FILE):
         # 读与写同口径，且**不按落点判断**（agy 第 87 轮缺陷 2/3）：硬链接没有
         # resolve 目标，`config -> .evolution` 这种树内跳转也照样能把私有覆盖层
         # 当基础层读进来。基础层只能是普通目录里的普通文件。
-        print(f"[WARN] 基础层 {CONFIG_FILE} 或其所在目录是链接/硬链接，"
-              "拒绝读取（只使用内置默认配置）。", file=sys.stderr)
+        _LOAD_ERRORS["base"] = "基础层路径不可用"
+        _read_notice(f"[WARN] 基础层 {CONFIG_FILE} 或其所在目录是链接/硬链接，"
+              "拒绝读取（只使用内置默认配置）。")
     elif CONFIG_FILE.exists():
         try:
-            content = CONFIG_FILE.read_text(encoding="utf-8")
-            data = yaml.safe_load(content)
-            if isinstance(data, dict):
-                base = deep_merge(base, data)
+            base = deep_merge(base, _config_mapping(_read_config_text(CONFIG_FILE), "基础层"))
         except Exception as e:
-            print(f"[WARN] 解析 config.yaml 失败: {e}，将采用默认空配置。",
-                  file=sys.stderr)
+            _LOAD_ERRORS["base"] = error_hint(e)
+            _read_notice(f"[WARN] 解析 config.yaml 失败: {error_hint(e)}，将采用内置默认配置。")
+    elif os.path.lexists(EXAMPLE_CONFIG):
+        # 只读预检也要识别不能用于首次初始化的范本，但不启用其中的配置。
+        try:
+            if _is_link_like(EXAMPLE_CONFIG) or _is_hardlinked(EXAMPLE_CONFIG):
+                raise OSError("配置范本不是独立的普通文件")
+            _config_mapping(_read_config_text(EXAMPLE_CONFIG), "基础层")
+        except Exception as e:
+            _LOAD_ERRORS["base"] = error_hint(e)
+            _read_notice(f"[WARN] 配置范本不可用: {error_hint(e)}，请修复 config.example.yaml。")
 
     return base
 
@@ -572,12 +707,7 @@ def _override_path_problem() -> str:
 
 def _read_override_mapping() -> Dict[str, Any]:
     """读合并和写前校验共享相同的空文档与类型规则，不触碰缓存。"""
-    data = yaml.safe_load(EVOLUTION_OVERRIDE.read_text(encoding="utf-8"))
-    if data is None:
-        return {}
-    if not isinstance(data, dict):
-        raise ValueError("覆盖层顶层不是映射（mapping）")
-    return data
+    return _config_mapping(_read_config_text(EVOLUTION_OVERRIDE), "覆盖层")
 
 
 def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
@@ -598,19 +728,18 @@ def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
         # 保留它只为让 `_LOAD_ERRORS` 与 `_LOAD_ERROR_SIG` 成对出现（读代码时
         # 不必担心某一侧漏记），以及将来若把拒绝顺序改成"先比对签名"时仍然自洽。
         _LOAD_ERROR_SIG["override"] = ov_sig
-        print(f"[WARN] 覆盖层 {EVOLUTION_OVERRIDE} 不可用：{problem}（可能指向层外）:"
-              " 拒绝读取与写入。", file=sys.stderr)
+        _read_notice(f"[WARN] 覆盖层 {EVOLUTION_OVERRIDE} 不可用：{problem}（可能指向层外）:"
+              " 拒绝读取与写入。")
         if _is_skill_root_err(problem):
             # 技能根漂移时「删链接/换普通文件」照做也解不开（agy 第 98 轮 Low #1）：
             # 病根在 SKILL_ROOT，提示必须指向恢复真源，与 save_config / set_value /
             # run_auto_setup 同口径。
-            print("       技能根被换链/搬走后，请在原路径恢复真源，或重启进程后再跑。",
-                  file=sys.stderr)
+            _read_notice("       技能根被换链/搬走后，请在原路径恢复真源，或重启进程后再跑。")
         else:
             # 硬链接同样要给出处置（旧文案只讲链接）：它没有链接形态，
             # 却能改到层外的同一 inode，必须「先复制出内容再删」。
-            print("       请先换成本层内的普通文件（文件链接 del，目录链接 rmdir，"
-                  "硬链接先复制出内容再删）后重跑。", file=sys.stderr)
+            _read_notice("       请先换成本层内的普通文件（文件链接 del，目录链接 rmdir，"
+                  "硬链接先复制出内容再删）后重跑。")
     elif EVOLUTION_OVERRIDE.exists():
         try:
             base = deep_merge(base, _read_override_mapping())
@@ -621,9 +750,8 @@ def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
             # 覆盖层解析失败**必须报出来**：它承载着真实数据库地址、凭据路径与
             # 各项开关，静默跳过会让程序用基础层的占位符继续跑，表现为
             # 「配置改了但没生效」——和缺 pyyaml 那类静默降级同一性质。
-            print(f"[WARN] 解析私有覆盖层 {EVOLUTION_OVERRIDE} 失败: {e}",
-                  file=sys.stderr)
-            print("       将只用基础层配置；改动不会生效。", file=sys.stderr)
+            _read_notice(f"[WARN] 解析私有覆盖层 {EVOLUTION_OVERRIDE} 失败: {error_hint(e)}")
+            _read_notice("       将只用基础层配置；改动不会生效。")
     else:
         # 文件不存在（首次运行/刚被用户移走）→ 不算"读坏了"，必须放开写入，
         # 否则删掉坏文件后仍会被锁死。
@@ -635,19 +763,65 @@ def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
     return base
 
 
+_READ_ONLY_CONFIG = ContextVar("auto_skills_read_only_config", default=False)
+_QUIET_CONFIG = ContextVar("auto_skills_quiet_config", default=False)
+
+
+def _read_notice(message: str) -> None:
+    if not _QUIET_CONFIG.get():
+        print(message, file=sys.stderr)
+
+
+@contextmanager
+def read_only_config(*, quiet: bool = False):
+    """只读现有配置。静默模式仅抑制本模块的读取提示，不重定向进程输出。"""
+    token = _READ_ONLY_CONFIG.set(True)
+    quiet_token = _QUIET_CONFIG.set(True) if quiet else None
+    try:
+        yield
+    finally:
+        if quiet_token is not None:
+            _QUIET_CONFIG.reset(quiet_token)
+        _READ_ONLY_CONFIG.reset(token)
+
+
+def is_read_only() -> bool:
+    return _READ_ONLY_CONFIG.get()
+
+
+def _cache_key(sig: tuple, sample_sig=None) -> tuple:
+    # 后台查询发现的异常不能吞掉后续前台调用本应看到的首次诊断。
+    if _QUIET_CONFIG.get() and (not yaml or _LOAD_ERRORS):
+        return ("quiet-error", bool(yaml), sig, sample_sig)
+    # 预览可以重用尚未初始化的配置，常规调用必须重新走首次初始化。
+    # 范本只在没有基础层时影响预检；修复范本后下次调用要能看到。
+    if sig[0] is None:
+        return ("startup", is_read_only(), bool(yaml), sig, sample_sig)
+    if is_read_only() and not yaml:
+        return ("preview", False, sig)
+    return sig
+
+
+@_serialized
 def load_config() -> Dict[str, Any]:
     """返回默认值、基础层和私有覆盖层合并后的独立副本。"""
     sig = _config_sig()
-    if _CACHE["cfg"] is not None and _CACHE["key"] == sig:
+    sample_sig = _file_sig(EXAMPLE_CONFIG) if yaml and sig[0] is None else None
+    if (yaml or is_read_only()) and _CACHE["cfg"] is not None and _CACHE["key"] == _cache_key(sig, sample_sig):
         return copy.deepcopy(_CACHE["cfg"])
     if _reject_untrusted_root():
         return get_default_config()
 
-    base_dir_sig = _prepare_base()
+    base_dir_sig = _dir_sig(CONFIG_DIR) if is_read_only() or not yaml else _prepare_base()
     # 文件签名必须在初始化后、解析前采样，解析期间变化留待下次重读。
     base_sig = _file_sig(CONFIG_FILE)
     base = _load_base()
+    if yaml and _LOAD_ERRORS.get("base"):
+        _LOAD_ERROR_SIG["base"] = base_sig
     if not yaml:
+        if is_read_only():
+            _CACHE["cfg"] = copy.deepcopy(base)
+            _CACHE["key"] = _cache_key(sig, sample_sig)
         return base
 
     # 覆盖层签名只采样一次并复用（agy 第 82 轮）：`_LOAD_ERROR_SIG` 与
@@ -664,11 +838,16 @@ def load_config() -> Dict[str, Any]:
     if _reject_untrusted_root():
         return get_default_config()
     base = _merge_override(base, ov_sig)
+    # 任一层损坏时，另一层可能恰好启用数据库，而损坏的那层原本关闭了它。
+    # 保留其余可读配置，单独关闭这条外部写入路径，待配置修复后再重新解析。
+    if _LOAD_ERRORS.get("base") or _LOAD_ERRORS.get("override"):
+        base["database"] = {"enabled": False}
     _CACHE["cfg"] = base
     # 顺序与 _config_sig 对齐，复用两次读取各自的原始签名。
-    _CACHE["key"] = (base_sig, ov_sig, base_dir_sig, ov_dir_sig,
-                     ov_target_sig, root_sig[0], root_sig[1],
-                     _skill_root_drifted(), _BASELINE_ROOT_RESOLVED)
+    sig = (base_sig, ov_sig, base_dir_sig, ov_dir_sig,
+           ov_target_sig, root_sig[0], root_sig[1],
+           _skill_root_drifted(), _BASELINE_ROOT_RESOLVED)
+    _CACHE["key"] = _cache_key(sig, sample_sig)
     return copy.deepcopy(base)
 
 
@@ -691,6 +870,7 @@ def _override_problem():
     return None
 
 
+@_serialized
 def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
     """保存配置。
 
@@ -707,6 +887,8 @@ def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
 
     这条约束是硬性的：新增任何写配置的路径都必须走本函数，不要直接 write CONFIG_FILE。
     """
+    if is_read_only():
+        return False
     if not yaml:
         return False
     if not isinstance(cfg, dict):
@@ -752,31 +934,8 @@ def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
             print("        技能根被换链/搬走后，请在原路径恢复真源，或重启进程后再跑。",
                   file=sys.stderr)
         else:
-            print(f"        请先换成本层内的普通文件（文件链接 del，目录链接 rmdir，"
-                  f"硬链接先复制出内容再删）后重跑。", file=sys.stderr)
-        return False
-    # 覆盖层写坏前必须确认「磁盘现值」可解析：这次 save 的数据来自
-    # "默认值 + 基础层"，写回去等于把用户真实配置整份覆盖。
-    # 旧实现只在 `_LOAD_ERRORS` 有记录时重判，两条路都漏（agy 第 83 轮实测）：
-    #   ① 冷写（进程没读过）根本没有错误记录；
-    #   ② 上次读成功、之后磁盘才坏，错误同样是空的。
-    # 判据改成「缓存键里的覆盖层签名 == 磁盘现值」：不相等说明手上这份内容不是
-    # 从磁盘现值读出来的，必须重读校验（坏文件在这一步记错误，交给下面拒绝）。
-    if target != "base":
-        _problem = _override_problem()
-        if _problem is None:
-            _LOAD_ERRORS.pop("override", None)
-            _LOAD_ERROR_SIG.pop("override", None)
-        else:
-            _LOAD_ERRORS["override"] = _problem
-            _LOAD_ERROR_SIG["override"] = _file_sig(EVOLUTION_OVERRIDE)
-    if target != "base" and _LOAD_ERRORS.get("override") and EVOLUTION_OVERRIDE.exists():
-        print(f"[ERROR] 拒绝写入覆盖层：{EVOLUTION_OVERRIDE} 当前无法解析"
-              f"（{_LOAD_ERRORS['override']}）。继续写会把现有内容整份覆盖成默认值。",
-              file=sys.stderr)
-        print(f"        修好它，或把它移走/改名后重跑（移走后会自动重建）："
-              f" move \"{EVOLUTION_OVERRIDE}\" \"{EVOLUTION_OVERRIDE}.broken\"",
-              file=sys.stderr)
+            print("        请先换成本层内的普通文件（文件链接 del，目录链接 rmdir，"
+                  "硬链接先复制出内容再删）后重跑。", file=sys.stderr)
         return False
     try:
         # 必须用 safe_dump：`yaml.dump` 会把 tuple/Path 写成 `!!python/tuple`
@@ -788,45 +947,102 @@ def save_config(cfg: Dict[str, Any], target: str = "override") -> bool:
         # 立刻 `ConstructorError: found unhashable key` —— 与 `!!python/tuple` 同类：
         # 一次写就把后续所有写永久锁死（agy 第 85 轮新缺陷 7）。落盘前做往返校验。
         try:
-            yaml.safe_load(text)
+            _config_mapping(text, _layer)
         except Exception as e:
-            print(f"[ERROR] 拒绝写入{_layer}：内容无法被 safe_load 读回（{e}）。"
+            print(f"[ERROR] 拒绝写入{_layer}：内容无法被 safe_load 读回（{error_hint(e)}）。"
                   "这类值（如 tuple 作字典键）写进去会让后续读取永久失败。",
                   file=sys.stderr)
             return False
-        if target == "base":
-            CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-            CONFIG_FILE.write_text(text, encoding="utf-8")
-        else:
-            _ov_parent = EVOLUTION_OVERRIDE.parent
-            if _is_link_like(_ov_parent):
-                # `build_dist()` 的快照里 `.evolution` 是指向 <root>/.evolution 的
-                # junction；冷安装时落点还不存在，对悬空 junction 调 mkdir 会抛
-                # FileExistsError(183)（agy 第 88 轮 R88-4）。它已通过
-                # `_override_dir_unsafe()` 校验，所以直接建落点。
-                try:
-                    _ov_parent.resolve(strict=False).mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    pass
-            _ov_parent.mkdir(parents=True, exist_ok=True)
-            EVOLUTION_OVERRIDE.write_text(text, encoding="utf-8")
-        # 写完必须让缓存过期：同进程内紧接着的读取否则会拿到旧值。
-        # （mtime 签名通常也能兜住，但同一秒内的连续写可能 mtime 不变。）
-        invalidate_config_cache()
-        # 写成功说明这一层现在是合法的：必须清掉读错误，否则「删掉/修好坏文件
-        # → 第一次写成功 → 第二次却被自己的旧错误拒绝」（agy 第 77 轮）。
-        if target != "base":
-            _LOAD_ERRORS.pop("override", None)
-            _LOAD_ERROR_SIG.pop("override", None)
+        with _config_write_lock(_target_path):
+            if target == "base" and os.path.lexists(_target_path):
+                _config_mapping(_read_config_text(_target_path), _layer)
+            if target != "base":
+                # 即使本进程从未加载过配置、或上次读取后被外部改坏，也不能用默认值覆盖。
+                problem = _override_problem()
+                if problem is not None:
+                    _LOAD_ERRORS["override"] = problem
+                    _LOAD_ERROR_SIG["override"] = _file_sig(EVOLUTION_OVERRIDE)
+                    print(f"[ERROR] 拒绝写入覆盖层：{EVOLUTION_OVERRIDE} 当前无法解析"
+                          f"（{error_hint(problem)}）。继续写会把现有内容整份覆盖成默认值。",
+                          file=sys.stderr)
+                    print("        修好它，或把它移走/改名后重跑（移走后会自动重建）。",
+                          file=sys.stderr)
+                    return False
+            _atomic_config_write(_target_path, text)
+            invalidate_config_cache()
+            if target != "base":
+                _clear_override_error()
+            else:
+                _LOAD_ERRORS.pop("base", None)
+                _LOAD_ERROR_SIG.pop("base", None)
         return True
     except Exception as e:
-        print(f"[ERROR] 保存配置失败 (target={target}): {e}", file=sys.stderr)
+        print(f"[ERROR] 保存配置失败 ({_layer}): {error_hint(e)}", file=sys.stderr)
         return False
 
 
-def is_configured() -> bool:
-    cfg = load_config()
-    return bool(cfg.get("is_configured", False))
+def _enabled(value: Any) -> bool:
+    """显式处理带引号的布尔字符串，避免把 "false" 当成真值。"""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return value is True or value == 1
+
+
+def is_configured(*, require_override: bool = False) -> bool:
+    """独立副本须由本机私有层确认，不能继承随源码发布的已配置标记。"""
+    if require_override:
+        with _STATE_LOCK:
+            if not yaml or _override_path_problem() or not EVOLUTION_OVERRIDE.is_file():
+                return False
+            try:
+                cfg = _read_override_mapping()
+            except Exception:
+                return False
+    else:
+        cfg = load_config()
+    return _enabled(cfg.get("is_configured", False))
+
+
+@_serialized
+def setup_status() -> tuple[bool, Optional[str]]:
+    """只读区分尚未配置与配置不可用。错误码不含用户输入、路径或配置原文。"""
+    if yaml is None:
+        return False, "MISSING_PYYAML"
+    try:
+        with read_only_config():
+            configured = is_configured()
+    except Exception as exc:
+        _read_notice(f"[WARN] 读取配置失败（{type(exc).__name__}）。")
+        return False, "CONFIG_UNAVAILABLE"
+    issue = _loaded_issue()
+    return (False, issue) if issue else (configured, None)
+
+
+def _loaded_issue() -> Optional[str]:
+    problem = _LOAD_ERRORS.get("override")
+    if problem:
+        if _is_skill_root_err(problem):
+            return "UNTRUSTED_ROOT"
+        if str(problem).startswith("覆盖层不可用："):
+            return "UNSAFE_OVERRIDE"
+        return "INVALID_OVERRIDE"
+    if _LOAD_ERRORS.get("base"):
+        return "INVALID_BASE"
+    return None
+
+
+@_serialized
+def read_value_status(key_path: str, default: Any = None) -> tuple[Any, Optional[str]]:
+    """同一次加锁内静默读取并检查两层配置，失败只返回默认值和稳定错误码。"""
+    if yaml is None:
+        return default, "MISSING_PYYAML"
+    with read_only_config(quiet=True):
+        try:
+            value = get_value(key_path, default)
+        except Exception:
+            return default, "CONFIG_UNAVAILABLE"
+        issue = _loaded_issue()
+        return (default, issue) if issue else (value, None)
 
 
 def get_value(key_path: str, default: Any = None) -> Any:
@@ -850,9 +1066,116 @@ def configured_path(key: str, root: Path, fallback: Path) -> Path:
             path = Path(str(value))
             return path if path.is_absolute() else root / path
     except Exception as exc:
-        print(f"[WARN] 无法读取路径配置 {key}（{type(exc).__name__}），使用默认路径。",
-              file=sys.stderr)
+        _read_notice(f"[WARN] 无法读取路径配置 {key}（{type(exc).__name__}），使用默认路径。")
     return fallback
+
+
+def deployment_source_issue() -> Optional[str]:
+    """与向导共用部署身份判定。检查本身不引导、不连接客户端、不改写配置。"""
+    try:
+        if __package__:
+            from . import wizard_setup
+        else:
+            import wizard_setup
+        issue = wizard_setup.deployment_source_issue()
+        if issue in (None, "DEPLOYED_COPY", "INVALID_SNAPSHOT"):
+            return issue
+    except (Exception, SystemExit):
+        pass
+    return "SOURCE_UNAVAILABLE"
+
+
+def copy_path_safe(path: Path, *, directory: bool = False) -> bool:
+    """独立副本只能读写自己的普通文件，任何一层都不跟随目录链接。"""
+    try:
+        parts = path.relative_to(SKILL_ROOT).parts
+        if not parts or ".." in parts:
+            return False
+        current = SKILL_ROOT
+        for index, part in enumerate(parts):
+            current /= part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return True
+            if _stat_is_link(info):
+                return False
+            if not directory and index == len(parts) - 1:
+                return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            if not stat.S_ISDIR(info.st_mode):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def copy_database_safe(cfg: Any) -> bool:
+    """独立副本允许关闭数据库或写本机 SQLite。旧配置的外部位置不能先探测再拒绝。"""
+    if not isinstance(cfg, dict):
+        return False
+    try:
+        if not cfg or not _enabled(cfg.get("enabled", True)):
+            return True
+        if str(cfg.get("type", "")).strip().lower() != "sqlite":
+            return False
+        raw = str(cfg.get("sqlite_path") or "").strip() or ".evolution/auto_skills.db"
+        path, win = Path(raw), PureWindowsPath(raw)
+        # 复制到其他平台后，盘符相对、根相对及 UNC 路径仍然不能当作普通文件名。
+        if (win.drive and not re.fullmatch("[A-Za-z]:", win.drive)
+                or raw.startswith(("//", "\\", "/\\"))
+                or (not path.is_absolute() and win.anchor)
+                or ".." in win.parts
+                or any(":" in p for p in (win.parts[1:] if win.anchor else win.parts))):
+            return False
+        if not path.is_absolute():
+            path = SKILL_ROOT / path
+        if not copy_path_safe(path):
+            return False
+        # 通过范围与逐段检查之后，复用实际数据库层对 WAL、SHM、journal 的校验。
+        if __package__:
+            from . import db_sync
+        else:
+            import db_sync
+        return db_sync.SKILL_ROOT == SKILL_ROOT and copy_path_safe(db_sync._sqlite_path(cfg))
+    except (Exception, SystemExit):
+        return False
+
+
+@read_only_config(quiet=True)
+def copy_storage_issue(private_tools: Optional[Path] = None) -> Optional[str]:
+    """只有当前独立副本本机确认的配置和存储才可用于任务记录。"""
+    try:
+        if os.path.normcase(SKILL_ROOT.name) != "auto-skills" or not is_configured(require_override=True):
+            return "DEPLOYED_COPY"
+        if setup_status()[1] is not None:
+            return "UNSAFE_COPY_STORAGE"
+        vault = SKILL_ROOT / ".evolution"
+        for folder in ("stats", "registry", "journal"):
+            if not copy_path_safe(vault / folder, directory=True):
+                return "UNSAFE_COPY_STORAGE"
+        if private_tools is None:
+            private_tools = configured_path("evolution_vault.custom_skills_dir", SKILL_ROOT,
+                                            vault / "custom_skills")
+        if not copy_path_safe(private_tools / "registry.json"):
+            return "UNSAFE_COPY_STORAGE"
+        # 检查副本的持久配置，不把临时环境中的隔离库当作用户已经确认的落点。
+        if not copy_database_safe(get_value("database", {})):
+            return "UNSAFE_COPY_STORAGE"
+        return None
+    except (Exception, SystemExit):
+        return "UNSAFE_COPY_STORAGE"
+
+
+def deployment_write_scope() -> tuple[bool, Optional[str]]:
+    """返回 (仅限本地, 禁写原因)。来源异常时继续主任务，禁止记录与外发旁路。
+
+    正常源码（包括尚未初始化时）和合法共享快照返回 (False, None)。
+    已确认的独立副本返回 (True, None)，其他副本返回 (True, 原因码)。
+    """
+    issue = deployment_source_issue()
+    if issue is None:
+        return False, None
+    return True, copy_storage_issue() if issue == "DEPLOYED_COPY" else issue
 
 
 def registry_enabled_override(path: Path) -> Optional[bool]:
@@ -860,40 +1183,46 @@ def registry_enabled_override(path: Path) -> Optional[bool]:
     if not path.exists():
         return None
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_config_text(path, errors="replace")
     except Exception as exc:
-        print(f"[WARN] 无法读取登记开关（{type(exc).__name__}），使用默认值。", file=sys.stderr)
+        _read_notice(f"[WARN] 无法读取登记开关（{type(exc).__name__}），使用默认值。")
         return None
     if yaml:
         try:
-            data = yaml.safe_load(text) or {}
+            data = _config_mapping(text, "覆盖层")
         except Exception as exc:
-            print(f"[WARN] 登记配置解析失败（{type(exc).__name__}），改用行扫描。", file=sys.stderr)
+            _read_notice(f"[WARN] 登记配置解析失败（{error_hint(exc)}），本次关闭登记。")
+            return False
         else:
             node = data.get("registry") if isinstance(data, dict) else None
             if isinstance(node, dict) and "enabled" in node:
-                return bool(node.get("enabled"))
+                return _enabled(node.get("enabled"))
             return None
     else:
-        print("[WARN] 缺少 pyyaml，登记开关改用行扫描。", file=sys.stderr)
-    # 行扫描兜底：只认「registry: 段落下缩进的 enabled:」
-    in_reg = False
+        _read_notice("[WARN] 缺少 pyyaml，登记开关改用行扫描。")
+    # 缺依赖时仍识别简单的 registry.enabled；重复声明不得打开登记。
+    in_reg = seen_reg = False
+    value = None
     for raw in text.splitlines():
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         if not raw.startswith((" ", "\t")):
-            in_reg = raw.split(":")[0].strip() == "registry"
+            in_reg = raw.partition(":")[0].strip() == "registry"
+            if in_reg:
+                if seen_reg:
+                    return False
+                seen_reg = True
             continue
         if in_reg:
             k, _, v = raw.strip().partition(":")
             if k.strip() == "enabled":
-                return v.strip().lower() in ("true", "1", "yes", "on")
-    return None
+                if value is not None:
+                    return False
+                value = _enabled(v.partition("#")[0].strip().strip("'\""))
+    return value
 
 
-def set_value(key_path: str, value: Any) -> bool:
-    """例如 set_value('nm_skills.always_enable_project_ledger', True)"""
-    cfg = load_config()
+def _reject_bad_snapshot() -> bool:
     # 覆盖层读失败时 cfg 只是「默认值 + 基础层」，拿它写回等于把用户真实键整份
     # 抹掉；而用户可能在这次读**之后**才把文件修好，签名一变守卫就会放行，
     # 于是一份缺陷快照覆盖掉刚修好的文件（agy 第 83 轮 Probe B）。
@@ -914,17 +1243,80 @@ def set_value(key_path: str, value: Any) -> bool:
                   "硬链接先复制出内容再删）后重跑。", file=sys.stderr)
         else:
             print(f"[ERROR] 拒绝写入：覆盖层 {EVOLUTION_OVERRIDE} 当前无法解析"
-                  f"（{_ov_msg}）。改配置会把它整份覆盖掉。", file=sys.stderr)
+                  f"（{error_hint(_ov_msg)}）。改配置会把它整份覆盖掉。", file=sys.stderr)
             print("        修好它、或移走后重跑（移走后会自动重建）。", file=sys.stderr)
+        return True
+    if _LOAD_ERRORS.get("base"):
+        print("[ERROR] 拒绝写入：基础层不可用，请检查 config/config.yaml 的路径和 YAML 格式。",
+              file=sys.stderr)
+        return True
+    return False
+
+
+def set_value(key_path: str, value: Any) -> bool:
+    """替换单个配置键，保留并发写入的其他键。"""
+    return update_value(key_path, lambda _: value)
+
+
+def update_value(key_path: str, modifier: Callable[[Any], Any]) -> bool:
+    """在独占锁内读取并更新一个键。modifier 接收旧值（键缺失时为 None）。
+
+    回调只计算新值，不要在回调中再次写配置。回调失败不保存，也不会被自动重试。
+    """
+    if not isinstance(key_path, str) or not callable(modifier):
         return False
-    parts = key_path.split(".")
-    curr = cfg
-    for p in parts[:-1]:
-        if p not in curr or not isinstance(curr[p], dict):
-            curr[p] = {}
-        curr = curr[p]
-    curr[parts[-1]] = value
-    return save_config(cfg)
+    return _update_batch({key_path: modifier})
+
+
+def update_values(changes: Dict[str, Any]) -> bool:
+    """一次提交多项点号路径设置，保留其他写者在此期间更新的键。"""
+    if not isinstance(changes, dict):
+        return False
+    return _update_batch({key: (lambda _, value=value: value) for key, value in changes.items()})
+
+
+@_serialized
+def _update_batch(updates: Dict[str, Callable[[Any], Any]]) -> bool:
+    if is_read_only() or not yaml or not updates:
+        return False
+    paths = []
+    for key, modifier in updates.items():
+        if not isinstance(key, str):
+            return False
+        parts = key.split(".")
+        if (any(not p.strip() for p in parts)
+                or any(".".join(parts[:i]) in updates for i in range(1, len(parts)))):
+            print("[ERROR] 配置路径含空段或存在互相覆盖的父子键，请分别指定独立的键。", file=sys.stderr)
+            return False
+        paths.append((parts, modifier))
+    # 先走完整读取守卫，拒绝在不可信目录创建锁。首次读取出错也不能复用坏快照。
+    load_config()
+    if _reject_bad_snapshot():
+        return False
+    try:
+        with _config_write_lock(EVOLUTION_OVERRIDE):
+            # 等锁时其他写者可能已完成更新，必须重新检查磁盘签名。
+            cfg = load_config()
+            if _reject_bad_snapshot():
+                return False
+            for parts, modifier in paths:
+                curr = cfg
+                for key in parts[:-1]:
+                    if key not in curr or curr[key] is None:
+                        curr[key] = {}
+                    elif not isinstance(curr[key], dict):
+                        print("[ERROR] 拒绝写入：配置的上级键不是映射，请先检查原值。", file=sys.stderr)
+                        return False
+                    curr = curr[key]
+                try:
+                    curr[parts[-1]] = modifier(curr.get(parts[-1]))
+                except Exception as e:
+                    print(f"[ERROR] 处理配置更新失败：{type(e).__name__}。", file=sys.stderr)
+                    return False
+            return save_config(cfg)
+    except OSError as e:
+        print(f"[ERROR] 更新配置失败：{error_hint(e)}。", file=sys.stderr)
+        return False
 
 
 def mark_configured(status: bool = True) -> bool:

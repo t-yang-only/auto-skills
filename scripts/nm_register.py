@@ -1,48 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-nm_register.py — NM-Skills 多 Agent 原子任务认领、互斥排他锁与台账协调引擎 (v2.0)
-================================================================================
-核心问题解决：
-1. 【杜绝多 Agent 同时进行同一任务 (Atomic Task Claim & Mutual Exclusion)】：
-   - 引入原子任务认领机制 (`claim`)：任何 Agent 在动手前必须显式抢占任务锁；
-   - 排他租约锁 (Lease with TTL，默认 45 分钟)：若任务已被认领且未过期，其他 Agent 强行认领会被绝对拦截并报告持有者详情；
-   - 跨进程/跨会话原子文件锁 (Atomic Mutex)：利用底层排他锁，杜绝并发竞争 (Race Condition)；
-2. 【彻底根除同号序号冲突 (Race-Free Monotonic ID Reservation)】：
-   - 分配 Agent 编号时加锁保护，保证绝对严格递增，永不再出现 015x3、016x2 等同号冲突；
-3. 【工作区文件改动冲突防撞 (File Collision Guard)】：
-   - 登记即将修改的文件列表；若发现其他活跃 Agent 正在编辑相同文件，立即报警；
-4. 【任务生命周期看板与自动过期回收 (Task Kanban & Stale GC)】：
-   - 维护 `agent_word/任务认领表.md` (TODO / CLAIMED / IN_PROGRESS / DONE / BLOCKED)；
-   - 超时僵尸任务自动回收 (`gc`)，防止死锁。
+"""本地任务协同。使用同一个工程目录的执行者共用 agent_word/ 里的任务锁和台账。
 
-CLI 命令：
-    # 1. 原子认领任务 (未被抢占则获胜并加锁，已被抢占则返回拦截详情)
-    python scripts/nm_register.py claim --task-id "TASK-001" --task "重构API层" --client CODE
-
-    # 2. 检查当前看板与谁在做什么
+    python scripts/nm_register.py claim --task-id TASK-001 --task "整理 API" --files api.py --json
     python scripts/nm_register.py board
+    python scripts/nm_register.py renew --task-id TASK-001 --extend 30 --lease "<lease_id>"
+    python scripts/nm_register.py done --task-id TASK-001 --changes "已完成验证" --lease "<lease_id>"
 
-    # 3. 完成任务并释放锁，追加日志
-    python scripts/nm_register.py done --task-id "TASK-001" --changes "完成重构" --files "api.py" --lease "<认领输出里的 lease_id>"
+需要放弃未完成任务时，将最后一步替换为以下命令。
 
-    # 4. 释放/放弃任务认领 (遇错回滚)
-    python scripts/nm_register.py release --task-id "TASK-001" --reason "遇到阻断" --lease "<lease_id>"
+    python scripts/nm_register.py release --task-id TASK-001 --reason "等待确认" --lease "<lease_id>"
 
-    # 5. 清理过期超时僵尸锁
-    python scripts/nm_register.py gc
+每条命令都可用 --root 指向协作项目。旧锁没有 lease_id，可由原执行者按旧命令收尾。
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, nullcontext, redirect_stdout
+import hashlib
+from importlib import import_module
 import json
 import math
 import os
 import random
 import re
-import string
 import sys
+import stat
+import tempfile
 try:  # 内核伴生锁：Windows 用 msvcrt.locking，POSIX 用 fcntl.flock
     import msvcrt as _msvcrt
 except ImportError:  # pragma: no cover - 非 Windows
@@ -52,24 +37,18 @@ try:
 except ImportError:  # pragma: no cover - Windows
     _fcntl = None
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import log_db_error, note_optional_failure
-else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
-    import os as _os
-    import sys as _sys
-    _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
-        _sys.path.insert(0, _here)
-    from runtime_io import log_db_error, note_optional_failure
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    from .runtime_io import log_db_error, note_optional_failure, print_text, strict_json_load
+else:  # 按文件路径独立加载时才补 scripts/，不重复插入调用方已有的相对路径。
+    _here = os.path.dirname(os.path.abspath(__file__))
+    if _here not in sys.path and not any(os.path.normcase(os.path.abspath(p)) == os.path.normcase(_here)
+                                         for p in sys.path if isinstance(p, str)):
+        sys.path.insert(0, _here)
+    from runtime_io import log_db_error, note_optional_failure, print_text, strict_json_load
 
 AGENT_DIR_NAME = "agent_word"
 LOCKS_DIR_NAME = ".locks"
@@ -86,6 +65,7 @@ REGISTER_HEADER = (
 REGISTER_SEP = (
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"
 )
+_REGISTER_START = f"# 工作登记表\n\n{REGISTER_HEADER}\n{REGISTER_SEP}\n"
 
 BOARD_HEADER = (
     "| 任务ID | 任务名称 | 当前持有者 | 认领时间 | 租约截止 (TTL) | 状态 | 涉及文件 |"
@@ -105,9 +85,35 @@ def _n_items(v) -> int:
     return len([x for x in str(v).split(",") if x.strip()])
 
 
+def _sibling(name: str):
+    """脚本、转发入口、python -m 和包内调用在旁路登记时使用同一套模块。"""
+    return import_module("." + name, __package__) if __package__ else import_module(name)
+
+
 def _db_note(where: str, exc: BaseException) -> None:
     """落库失败留痕，替代原来的 `except Exception: pass`。"""
     log_db_error(f"nm_register:{where}", exc)
+
+
+def _registration_scope() -> Tuple[bool, bool]:
+    """台账独立于安装状态。锁外确认能否附加本机登记、调度自动同步。"""
+    try:
+        local_only, issue = _sibling("config_manager").deployment_write_scope()
+    except (Exception, SystemExit):
+        # 只复制了协同脚本，或升级时配套模块尚未就绪。
+        local_only, issue = True, "SOURCE_UNAVAILABLE"
+    if issue:
+        print("[i] 当前安装或本机存储尚未确认，仅处理项目台账，跳过数据库、统计、项目登记和同步。",
+              file=sys.stderr)
+        return False, False
+    return True, not local_only
+
+
+def _sync_registration(action: str):
+    try:
+        _sibling("skill_usage").maybe_auto_sync(f"nm_register:{action}")
+    except Exception as exc:
+        note_optional_failure("任务同步", exc)
 
 
 def _bump_skill_usage(action: str) -> None:
@@ -121,12 +127,12 @@ def _bump_skill_usage(action: str) -> None:
     永不外抛（台账是本业，统计是旁路）。
     """
     try:
-        import skill_usage
+        skill_usage = _sibling("skill_usage")
         skill_usage.record_invocation(
             ["nm-skills"], tier="COORDINATION", mode="nm",
             focus="nm-skills", source="nm_register:%s" % action)
-    except Exception:
-        pass
+    except Exception as exc:
+        note_optional_failure("协同使用统计", exc)
 
 
 def now_str() -> str:
@@ -145,62 +151,40 @@ def escape_cell(value) -> str:
         text = ""
     # `\r` 必须一起换掉：markdown 表格按行解析，单元格里留一个回车就把整行拆断，
     # 后面的列会掉到下一行（codex 第 11 轮）。
-    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+    text = re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", " ", text)
+    return text.replace("|", "\\|").strip()
 
 
 def _pid_alive(pid: int):
-    """进程是否还活着。返回 True / False / None（无法判定）。
+    """升级过程中旧 runtime_io 暂缺探针时，不能据此认定持有者已经退出。"""
+    probe = getattr(_sibling("runtime_io"), "process_alive", None)
+    return probe(pid) if probe is not None else None
 
-    为什么要这个：原来的僵锁回收只看「锁文件 mtime 超过 30 秒」就抢锁，
-    而锁文件在获取时写一次、之后 mtime 永不更新 —— 于是**任何合法持有超过
-    30 秒的操作都会被别人抢锁**，两个 Agent 同时认为自己持有，正是本项目
-    要杜绝的撞车（2026-10-02 已实证复现：A 持有 31 秒后 B 也能拿到锁）。
 
-    有了持有者 pid，「这个锁的主人还在不在」就成了可直接求证的事实，
-    不必再用时长去猜。
-
-    Windows 上绝不能用 os.kill(pid, 0) —— 那会**真的终止目标进程**。
-    必须走 OpenProcess + GetExitCodeProcess。
-    """
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return None
-    if pid <= 0:
-        return None
-
+def _lock_host() -> str:
     if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-            if not h:
-                err = ctypes.get_last_error()
-                # 87 = ERROR_INVALID_PARAMETER：该 pid 不存在 → 确实死了。
-                # 其它错误（如 5 拒绝访问）无法判定，返回 None 走保守路径。
-                return False if err == 87 else None
-            try:
-                code = wintypes.DWORD()
-                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return code.value == STILL_ACTIVE
-                return None
-            finally:
-                k32.CloseHandle(h)
-        except Exception:
-            return None
-
+        return os.environ.get("COMPUTERNAME", "").strip()
     try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True          # 存在但没权限发信号 → 活着
-    except Exception:
-        return None
+        return os.uname().nodename
+    except (AttributeError, OSError):
+        return ""
+
+
+def _holder_state(holder):
+    """PID 只在持有机上有意义。兼容早期只写 PID 或使用十进制字符串的锁。"""
+    pid = holder.get("pid")
+    if isinstance(pid, str) and len(pid) <= 10 and pid.isascii() and pid.isdigit():
+        pid = int(pid)
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return None, None, "锁缺少可用的进程号"
+    host = holder.get("host")
+    if ((isinstance(host, str) and host and host.casefold() != _lock_host().casefold())
+            or holder.get("system", os.name) != os.name):
+        return pid, None, "锁来自其他主机或系统，请到持有端核对进程"
+    alive = _pid_alive(pid)
+    if alive is None:
+        return pid, None, "无法确认进程状态，请核对持有进程和访问权限"
+    return pid, alive, "进程仍然存活" if alive else "进程已退出"
 
 
 def _unlink_quiet(path) -> None:
@@ -214,7 +198,7 @@ def _unlink_quiet(path) -> None:
 class FileMutex:
     """跨进程/跨客户端安全的原子排他文件锁（基于独占创建机制）。
 
-    锁文件内容是一段自描述的 JSON（pid / token / time / host），
+    锁文件内容是一段自描述的 JSON（pid / token / time / host / system），
     它让两件事从「猜」变成「可求证」：
       · 释放时能确认「这个锁还是我的」—— 原实现无条件 unlink，
         一旦锁被回收过，释放动作会删掉**别人**的锁，问题级联；
@@ -224,7 +208,7 @@ class FileMutex:
     走保守路径（保留原有的按年龄回收行为），不会因为升级而卡死。
     """
 
-    # 无主的锁（解析不了 / 无法判定持有者存活）至少闲置这么久才回收。
+    # 仅缺少有效 PID 的残缺锁按时长兜底。不能因权限不足或异机持有而抢锁。
     # 保留这个门槛是为了维持原行为：老格式锁与异常锁仍能被兜底收掉。
     MIN_STEAL_AGE = 30.0
     # 持有者仍活着但锁已经这么老：不再静默抢锁（那会破坏互斥），
@@ -236,6 +220,7 @@ class FileMutex:
         self.timeout = timeout
         self.poll_interval = poll_interval
         self.acquired = False
+        self.reclaimed = False
         self.token = f"{os.getpid()}-{time.time():.6f}-{random.randint(0, 1 << 30)}"
         self._observed_raw = None
         self._restore_error = None
@@ -244,14 +229,14 @@ class FileMutex:
     def _lock_payload(self) -> bytes:
         return json.dumps({
             "pid": os.getpid(), "token": self.token, "time": time.time(),
-            "host": os.environ.get("COMPUTERNAME", ""),
+            "host": _lock_host(), "system": os.name,
         }).encode("utf-8")
 
     @staticmethod
     def _parse_holder_raw(raw: bytes) -> Optional[Dict[str, Any]]:
         """从同一份原始字节解析持有者：判定与后续比较共用这一个快照。"""
         try:
-            text = raw.decode("utf-8")
+            text = raw.decode("utf-8-sig")
         except Exception:
             return None
         try:
@@ -262,8 +247,11 @@ class FileMutex:
             pass
         m = re.match(r"pid:(\d+);time:([\d.]+)", text.strip())
         if m:
-            return {"pid": int(m.group(1)), "time": float(m.group(2)),
-                    "legacy": True}
+            try:
+                return {"pid": int(m.group(1)), "time": float(m.group(2)),
+                        "legacy": True}
+            except (ValueError, OverflowError):
+                return None
         return None
 
     def _read_holder(self) -> Optional[Dict[str, Any]]:
@@ -285,12 +273,18 @@ class FileMutex:
     def _guard_path(self) -> Path:
         return self.lock_path.with_name(self.lock_path.name + ".reclaim.guard")
 
-    def _acquire_guard(self):
-        try:
-            self._guard_path().parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(self._guard_path()), os.O_CREAT | os.O_RDWR, 0o600)
-        except Exception:
-            return None
+    def _acquire_guard(self, *, read_only=False):
+        path = self._guard_path()
+        _file_entry(path)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        if read_only:
+            fd = os.open(str(path), os.O_RDONLY | nofollow)
+        else:
+            try:
+                self._guard_path().parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+            except Exception:
+                return None
         try:
             if _msvcrt is not None:
                 _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
@@ -298,6 +292,10 @@ class FileMutex:
                 _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
             else:  # 两个原语都没有：退回无守卫（与旧行为一致，不更差）
                 os.close(fd)
+                return None
+            current = _file_entry(path)
+            if current is None or not os.path.samestat(current, os.fstat(fd)):
+                self._release_guard(fd)
                 return None
             return fd
         except OSError:
@@ -327,47 +325,47 @@ class FileMutex:
                 pass
 
     def __enter__(self):
-        # 单调时钟：墙钟回拨会让「超时」永远不到（codex 第 6 轮 MED）。
-        start = time.monotonic()
+        # 等待者分散重试，短临界区无需每次空等 100 ms，长等待仍有明确上限。
+        self.reclaimed = False
+        deadline = time.monotonic() + self.timeout
+        delay = min(0.005, self.poll_interval)
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         while True:
             guard = self._acquire_guard()
-            if guard is None:
-                if time.monotonic() - start > self.timeout:
-                    raise TimeoutError(self._timeout_detail())
-                time.sleep(self.poll_interval)
-                continue
-            try:
+            if guard is not None:
                 try:
-                    fd = os.open(str(self.lock_path),
-                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                     try:
-                        os.write(fd, self._lock_payload())
-                    finally:
-                        os.close(fd)
-                    self.acquired = True
-                    return self
-                except FileExistsError:
-                    # 回收是「原子替换成自己的锁」，成功即已持有，不再回到
-                    # 主循环（旧实现 continue 会立刻再撞上自己刚写的锁）。
-                    if self._try_reclaim_locked():
+                        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    except FileExistsError:
+                        if self._try_reclaim_locked():
+                            self.reclaimed = True
+                            return self
+                    else:
+                        try:
+                            with os.fdopen(fd, "wb") as stream:
+                                stream.write(self._lock_payload())
+                        except BaseException:
+                            _unlink_quiet(self.lock_path)
+                            raise
+                        self.acquired = True
                         return self
-            finally:
-                self._release_guard(guard)
-            if time.monotonic() - start > self.timeout:
+                finally:
+                    self._release_guard(guard)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(self._timeout_detail())
-            time.sleep(self.poll_interval)
+            time.sleep(min(remaining, random.uniform(delay * 0.5, delay)))
+            delay = min(delay * 2, self.poll_interval)
 
-    def _timeout_detail(self) -> str:
-        holder = self._read_holder() or {}
+    def _timeout_detail(self, state=None) -> str:
+        who, _, detail = state or _holder_state(self._read_holder() or {})
         age = self._lock_age()
-        who = holder.get("pid", "?")
         return (
             f"获取排他协调锁超时: {self.lock_path}\n"
-            f"    当前持有者 pid={who}，锁已存在 "
-            f"{'%.0f' % age if age is not None else '?'} 秒。\n"
-            f"    💡 若确认该持有者已异常退出，可删除上面这个锁文件后重试；"
-            f"若它仍在正常运行，请等待其完成（不要手工抢锁，那会造成两个 Agent 同时改同一份文件）。"
+            f"    当前持有者 pid={who or '?'}，锁已存在 "
+            f"{'%.0f' % age if age is not None else '?'} 秒。{detail}。\n"
+            "    若持有者仍在运行，请等待操作结束。确认所有持有者均已退出后，"
+            "可备份并移出上述排他锁再重试。不要删除任务租约和中断恢复记录。"
         )
 
     def _try_reclaim_locked(self) -> bool:
@@ -375,36 +373,32 @@ class FileMutex:
 
         三条判定，按可信度从高到低：
           · 持有者确定已死   → 立即回收（崩溃后能快速自愈）
-          · 持有者确定活着   → **绝不抢**；若锁已极老则报错让人处置
-          · 无法判定         → 沿用按年龄回收（兜底老格式与异常锁）
+          · 持有者存活或进程状态未知 → 等待或提示人工核对
+          · 无有效进程号 → 沿用按年龄回收（兜底老格式与异常锁）
         """
+        _file_entry(self.lock_path, owner=True)
         try:
             # 只读一次：holder、年龄与后续「是不是同一份」都以这一个快照为准。
             raw = self.lock_path.read_bytes()
         except Exception:
             return False
         holder = self._parse_holder_raw(raw)
+        if not self._reclaimable(holder):
+            return False
+        return self._reclaim_replace(raw, holder.get("token") if holder else None)
+
+    def _reclaimable(self, holder) -> bool:
+        """读者与写者使用同一判据，真正恢复前仍须重新获取内核守卫。"""
         age = self._lock_age()
 
-        if holder and holder.get("pid") is not None:
-            alive = _pid_alive(holder["pid"])
-            if alive is False:
-                return self._reclaim_replace(raw, holder.get("token"))
-
-            if alive is True:
-                if age is not None and age > self.HARD_LIMIT:
-                    raise TimeoutError(
-                        f"⚠️ 锁 {self.lock_path} 已被持有 {age:.0f} 秒，"
-                        f"但持有者 pid={holder['pid']} 仍然存活。\n"
-                        f"    拒绝自动抢锁：那会让两个 Agent 同时认为自己持有，"
-                        f"造成同一份文件被并发修改。\n"
-                        f"    💡 请先确认该进程是否卡死；确认后可删除该锁文件，"
-                        f"或结束该进程（它退出后锁会被自动回收）。"
-                    )
-                return False     # 活着 → 不抢，继续 poll
-
-        if age is not None and age > self.MIN_STEAL_AGE:
-            return self._reclaim_replace(raw, holder.get("token") if holder else None)
+        state = _holder_state(holder or {})
+        pid, alive, _ = state
+        if pid is None:
+            return age is not None and age > self.MIN_STEAL_AGE
+        if alive is False:
+            return True
+        if age is not None and age > self.HARD_LIMIT:
+            raise TimeoutError(self._timeout_detail(state))
         return False
 
     @staticmethod
@@ -455,7 +449,7 @@ class FileMutex:
         """
         got = None
         try:
-            data = json.loads(observed_raw.decode("utf-8"))
+            data = json.loads(observed_raw.decode("utf-8-sig"))
             if isinstance(data, dict):
                 got = data.get("token")
         except Exception:
@@ -470,8 +464,10 @@ class FileMutex:
         tag = "%d-%d" % (os.getpid(), random.randint(0, 1 << 30))
         tmp_new = self.lock_path.with_name(self.lock_path.name + ".new-" + tag)
         tmp_old = self.lock_path.with_name(self.lock_path.name + ".old-" + tag)
+        if os.path.lexists(tmp_old):
+            return False
         try:
-            with open(str(tmp_new), "wb") as fh:
+            with open(str(tmp_new), "xb") as fh:
                 fh.write(self._lock_payload())
         except Exception:
             return False
@@ -486,23 +482,14 @@ class FileMutex:
         except Exception:
             same = False
         if not same:
-            # tmp_old 里已是第三方的新锁：独占放回去（不覆盖任何东西）。
-            self._restore_exclusive(tmp_old, self.lock_path)
-            _unlink_quiet(tmp_new)
-            return False
-        try:
-            os.link(str(tmp_new), str(self.lock_path))
-        except FileExistsError:
-            # 第三方在窗口里抢到了锁：让位，绝不覆盖（也不删他的锁）。
-            _unlink_quiet(tmp_new)
-            _unlink_quiet(tmp_old)
-            return False
-        except Exception:
-            # 链接失败会把锁路径留成空的：先把刚移走的旧锁放回去（不覆盖；
-            # 放不回也只留在 tmp_old 上，内容不丢），再放弃本次回收。
-            # 链接本身可能就是失败原因：改用「独占创建」把旧锁放回去，
-            # 目标已存在（第三方抢入）就放弃，绝不覆盖。
+            # 刚移走的是另一持有者的新锁。仅在原路径为空时放回。
             if self._restore_exclusive(tmp_old, self.lock_path):
+                _unlink_quiet(tmp_old)
+            _unlink_quiet(tmp_new)
+            return False
+        # 两条路径都只在不存在时创建。硬链接不可用的磁盘同样可以回收旧锁。
+        if not self._restore_exclusive(tmp_new, self.lock_path):
+            if self._restore_exclusive(tmp_old, self.lock_path) or os.path.lexists(self.lock_path):
                 _unlink_quiet(tmp_old)
             _unlink_quiet(tmp_new)
             return False
@@ -522,7 +509,12 @@ class FileMutex:
         # （codex 第 5 轮 MED 实测回拨 30 秒 → 实际等了 2.31s 以上仍在等）。
         _deadline = time.monotonic() + 2.0
         while True:
-            guard = self._acquire_guard()
+            try:
+                guard = self._acquire_guard()
+            except OSError:
+                # 等待期间目录或守卫被换掉，不能通过替代入口释放原来的锁。
+                print(f"[!] 排他锁守卫已变化，请核对 {self.lock_path}。", file=sys.stderr)
+                return
             if guard is not None:
                 break
             if time.monotonic() >= _deadline:
@@ -541,10 +533,12 @@ class FileMutex:
         try:
             self._exit_locked()
         finally:
+            self.acquired = False
             self._release_guard(guard)
 
     def _exit_locked(self):
         try:
+            _file_entry(self.lock_path, owner=True)
             holder = self._read_holder()
             if holder is not None and holder.get("token") == self.token:
                 self.lock_path.unlink()
@@ -575,25 +569,80 @@ class FileMutex:
                   file=sys.stderr)
 
 
+def _entry(path):
+    """只有明确不存在才是空。权限不足、失效链接和无效占位不能被当成无任务。"""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _directory_entry(path):
+    info = _entry(path)
+    if info is not None and (not stat.S_ISDIR(info.st_mode)
+                             or getattr(info, "st_file_attributes", 0) & 0x400):
+        raise NotADirectoryError(f"协同路径不是普通目录 {path}")
+    return info
+
+
+def _file_entry(path, *, owner=False):
+    """协调状态必须是独立普通文件，拒绝通过软链接、硬链接或命名管道读写。"""
+    info = _entry(path)
+    if info is None:
+        return None
+    if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+        if info.st_nlink == 1:
+            return info
+        if owner and info.st_nlink == 2:
+            # 回收时可能在 link(tmp_new, lock) 后、清理本工具同目录临时名之前退出。
+            # 仅接受完全相同的物理文件及回收器固定格式的第二个名字。
+            pair = re.compile(re.escape(path.name) + r"\.(?:new|old)-\d+-\d+")
+            with os.scandir(path.parent) as entries:
+                for entry in entries:
+                    if (pair.fullmatch(entry.name)
+                            and os.path.samestat(info, Path(entry.path).lstat())):
+                        return info
+    raise OSError(f"协同文件不是独立普通文件 {path}")
+
+
+def _workspace_version(root, agent_dir, locks_dir):
+    if not stat.S_ISDIR(root.stat().st_mode):
+        raise NotADirectoryError(str(root))
+    version = []
+    for path in (agent_dir, locks_dir):
+        info = _directory_entry(path)
+        if info is None:
+            return None
+        version.append((info.st_dev, info.st_ino))
+    return tuple(version)
+
+
 def get_agent_paths(root: Path) -> Tuple[Path, Path]:
+    """只在工程内的普通目录创建台账。先确认父目录，再创建下一层。"""
     agent_dir = root / AGENT_DIR_NAME
     locks_dir = agent_dir / LOCKS_DIR_NAME
     agent_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        locks_dir.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        # 锁路径被普通文件/坏链接占着：这里**不能**抛。探测阶段一抛，check-file
-        # 就变成 traceback（exit 1，恰好是「确定冲突」那个码）；留给严格读取器
-        # 按「无法确认」处理，才能给出约定的 exit 4。
-        pass
+    _directory_entry(agent_dir)
+    locks_dir.mkdir(exist_ok=True)
+    if _workspace_version(root, agent_dir, locks_dir) is None:
+        raise OSError("创建期间协同目录发生变化")
     return agent_dir, locks_dir
 
 
 def init_workspace_files(agent_dir: Path):
     """初始化 agent_word 目录下的规范文件"""
-    readme = agent_dir / "README.md"
-    if not readme.exists():
-        readme.write_text("""# Agent Word 台账与多 Agent 协同中枢
+    _directory_entry(agent_dir)
+    for name in ("README.md", "任务认领表.md", "API变更.md", "文件清单.md", *_LEDGER_FILES):
+        _file_entry(agent_dir / name)
+
+    def seed(name, content):
+        path = agent_dir / name
+        if _file_entry(path) is None:
+            # 即便别的程序在检查后新建了同名文件，也不能跟随或覆盖它。
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(content)
+
+    seed("README.md", """# Agent Word 台账与多 Agent 协同中枢
 
 本目录由 NM-Skills 自动维护，内置排他任务认领 (Claim)、文件防冲突锁 (File Lock) 与无冲突单调序号分配器。
 
@@ -604,73 +653,457 @@ def init_workspace_files(agent_dir: Path):
 - `技能建议.md`：本项目已验证的优质 Skill / MCP / 工具沉淀；
 - `API变更.md`：接口协议变更审计；
 - `文件清单.md`：文件创建与修改追溯清单。
-""", encoding="utf-8")
-
-    reg_file = agent_dir / "工作登记表.md"
-    if not reg_file.exists():
-        reg_file.write_text(f"# 工作登记表\n\n{REGISTER_HEADER}\n{REGISTER_SEP}\n", encoding="utf-8")
-
-    board_file = agent_dir / "任务认领表.md"
-    if not board_file.exists():
-        board_file.write_text(f"# 任务认领与互斥看板\n\n{BOARD_HEADER}\n{BOARD_SEP}\n", encoding="utf-8")
-
-    for f in ["工作日志.md", "API变更.md", "文件清单.md"]:
-        p = agent_dir / f
-        if not p.exists():
-            p.write_text(f"# {p.stem}\n\n", encoding="utf-8")
-
-    rec_file = agent_dir / "技能建议.md"
-    if not rec_file.exists():
-        rec_file.write_text("# 技能建议\n\n## 推荐 Skill\n\n## 推荐 MCP\n\n## 推荐工具\n\n", encoding="utf-8")
+""")
+    seed("工作登记表.md", _REGISTER_START)
+    seed("任务认领表.md", f"# 任务认领与互斥看板\n\n{BOARD_HEADER}\n{BOARD_SEP}\n")
+    for title in ("工作日志", "API变更", "文件清单"):
+        seed(title + ".md", f"# {title}\n\n")
+    seed("技能建议.md", "# 技能建议\n\n## 推荐 Skill\n\n## 推荐 MCP\n\n## 推荐工具\n\n")
 
 
 def read_file(path: Path) -> str:
+    """仅缺失可视为空白，读取失败不得覆盖已有台账。"""
+    _file_entry(path)
     try:
-        return path.read_text(encoding="utf-8")
-    except Exception:
+        return path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return ""
 
 
+_UNSPECIFIED = object()
+
+
+def _expect_digest(path: Path, expected) -> None:
+    if _digest(_bytes_or_none(path)) != expected:
+        raise OSError(f"写入期间文件已被其他程序修改，保留原文 {path}")
+
+
+def _replace_bytes(path: Path, payload: bytes, *, expected=_UNSPECIFIED) -> None:
+    """在同一目录内先写后替换，读者只看见完整旧版或完整新版。"""
+    _file_entry(path)
+    fd, tmp = tempfile.mkstemp(prefix=".nm-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if expected is _UNSPECIFIED:
+            _file_entry(path)
+        else:
+            _expect_digest(path, expected)
+        os.replace(tmp, path)
+    finally:
+        _unlink_quiet(tmp)
+
+
 def write_file(path: Path, content: str):
-    path.write_text(content, encoding="utf-8")
+    _replace_bytes(path, content.encode("utf-8"))
 
 
-# ==============================================================================
-# 编号防撞单调分配器
-# ==============================================================================
+_PENDING = ".nm-pending.json"
+_LEDGER_FILES = {"工作登记表.md", "工作日志.md", "技能建议.md"}
+
+
+def _bytes_or_none(path: Path) -> Optional[bytes]:
+    _file_entry(path)
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _digest(payload: Optional[bytes]) -> Optional[str]:
+    return hashlib.sha256(payload).hexdigest() if payload is not None else None
+
+
+def _read_for_edit(path: Path, originals) -> str:
+    """计算新文本和核对版本必须基于同一次读取。保留缺失与空文件的区别。"""
+    raw = _bytes_or_none(path)
+    originals[path] = raw
+    return (raw or b"").decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _encode_edit(text: str, original: Optional[bytes]) -> bytes:
+    """沿用旧台账或任务锁的 UTF-8 BOM 和行尾。混合行尾按原行号保留。"""
+    payload = text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
+    if not original:
+        return payload
+    if original.startswith(b"\xef\xbb\xbf"):
+        payload = b"\xef\xbb\xbf" + payload
+    if b"\r" not in original:
+        return payload
+    remaining = original.replace(b"\r\n", b"")
+    if b"\n" not in remaining and b"\r" not in remaining:
+        return payload.replace(b"\n", b"\r\n")
+    if b"\n" not in original:
+        return payload.replace(b"\n", b"\r")
+    endings = (m.group() for m in re.finditer(rb"\r\n|\r|\n", original))
+    return re.sub(rb"\n", lambda _: next(endings, b"\n"), payload)
+
+
+def _recover_pending(locks_dir: Path) -> bool:
+    """持锁恢复多文件变更，任务锁最后写入。进程已退出时也可判断操作是否提交。"""
+    marker = locks_dir / _PENDING
+    raw = _bytes_or_none(marker)
+    if raw is None:
+        return False
+    try:
+        data = strict_json_load(raw)
+        target = data["target"]
+        items = data["items"]
+        if (data.get("version") != 1 or not isinstance(target, str)
+                or not target.startswith("task_") or not target.endswith(".json")
+                or not _task_id_ok(target[5:-5]) or not isinstance(items, dict)
+                or not items or not set(items).issubset(_LEDGER_FILES)):
+            raise ValueError
+        # 只在看到完整的新版本或旧版本时动作。中断后若有人手工改过文件，保留现场。
+        lock_digest = _digest(_bytes_or_none(locks_dir / target))
+        if lock_digest not in (data["previous"], data["next"]):
+            raise OSError(f"恢复期间任务锁已被改动，请核对 {marker}")
+        restore = {}
+        for name, item in items.items():
+            path = locks_dir.parent / name
+            previous = item["before"]
+            before = previous.encode("utf-8") if previous is not None else None
+            if _digest(before) != item["previous"]:
+                raise ValueError
+            current = _bytes_or_none(path)
+            if current == before:
+                continue
+            if _digest(current) != item["next"]:
+                raise OSError(f"发现外部编辑，保留 {path} 和 {marker}，请人工核对。")
+            restore[path] = before
+        committed = lock_digest == data["next"] and len(restore) == len(items)
+        if not committed and lock_digest != data["previous"]:
+            raise OSError(f"任务锁和台账状态不一致，请核对 {marker}")
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
+        raise OSError(f"待恢复记录无法读取，请核对 {marker}") from exc
+    if not committed:
+        for path, content in restore.items():
+            expected = items[path.name]["next"]
+            if content is None:
+                _expect_digest(path, expected)
+                path.unlink()
+            else:
+                _replace_bytes(path, content, expected=expected)
+    _expect_digest(marker, _digest(raw))
+    marker.unlink()
+    return True
+
+
+@contextmanager
+def _coordination(locks_dir: Path):
+    agent_dir = locks_dir.parent
+    version = _workspace_version(agent_dir.parent, agent_dir, locks_dir)
+    if version is None:
+        raise OSError("协同目录已不存在")
+    with FileMutex(locks_dir / "task_coordination.lock") as mutex:
+        if version != _workspace_version(agent_dir.parent, agent_dir, locks_dir):
+            raise OSError("等待期间协同目录发生变化")
+        # 进程可能在删除事务标记之后、刷新看板之前退出。此时锁和登记已提交。
+        if _recover_pending(locks_dir) or mutex.reclaimed:
+            _refresh_after_commit(agent_dir, locks_dir)
+        yield
+
+
+def _read_workspace(root, read, *, wait=True):
+    """普通查询不创建工作区、协调锁或守卫。写入中断时保留原有恢复协议。
+
+    写者在持有内核守卫时创建/移除协调锁。读者只读打开已有守卫，确认没有写者
+    后在守卫内取快照。旧工作区没有守卫时，读取后再确认期间没有首个写者进入。
+    wait=False 仅用于续期后补充可选的登记信息，无现成守卫、忙碌或待恢复时立即跳过。
+    """
+    agent_dir = root / AGENT_DIR_NAME
+    locks_dir = agent_dir / LOCKS_DIR_NAME
+    mutex = FileMutex(locks_dir / "task_coordination.lock")
+    guard_path = mutex._guard_path()
+    pending = locks_dir / _PENDING
+    deadline = time.monotonic() + mutex.timeout
+    delay = 0.002
+
+    def state():
+        owner = _file_entry(mutex.lock_path, owner=True)
+        if owner is not None:
+            return "recover" if mutex._reclaimable(mutex._read_holder()) else "wait"
+        marker = _file_entry(pending)
+        return "recover" if marker is not None else "ready"
+
+    while time.monotonic() < deadline:
+        version = _workspace_version(root, agent_dir, locks_dir)
+        guard_info = _entry(guard_path)
+        if guard_info is None:
+            if not wait:
+                return None
+            status = state()
+            if status == "ready":
+                result = read(agent_dir, locks_dir if version is not None else None)
+                if (version == _workspace_version(root, agent_dir, locks_dir)
+                        and state() == "ready" and _entry(guard_path) is None):
+                    return result
+                continue
+        else:
+            if not stat.S_ISREG(guard_info.st_mode) or guard_info.st_nlink != 1:
+                raise OSError("协调守卫不是独立普通文件")
+            try:
+                guard = mutex._acquire_guard(read_only=True)
+            except FileNotFoundError:
+                if not wait:
+                    return None
+                continue
+            status = "wait"
+            if guard is not None:
+                try:
+                    if (not os.path.samestat(os.fstat(guard), guard_path.lstat())
+                            or version != _workspace_version(root, agent_dir, locks_dir)):
+                        raise OSError("读取期间协同目录或守卫发生变化")
+                    status = state()
+                    if status == "ready":
+                        return read(agent_dir, locks_dir)
+                finally:
+                    mutex._release_guard(guard)
+
+        if not wait:
+            return None
+        if status == "recover":
+            # 仅在有遗留协调锁或未完成的事务时进入原恢复协议。
+            with _coordination(locks_dir):
+                return read(agent_dir, locks_dir)
+        # 等活跃写者先完成。等待期间不持守卫，否则会阻止写者释放协调锁。
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
+    raise TimeoutError(mutex._timeout_detail())
+
+
+def _read_tasks(root):
+    def snapshot(_agent_dir, locks_dir):
+        return read_task_claims_strict(locks_dir) if locks_dir is not None else ({}, [])
+    return _read_workspace(root, snapshot)
+
+
+def _apply_changes(changes: Dict[Path, Optional[str]], *, expected_lock, originals) -> None:
+    """单文件原子替换，多文件先保存撤销材料，最后发布任务锁。
+
+    临时记录只存台账旧内容及校验值。租约正文只保留在任务锁内。协调锁覆盖整轮，
+    中途退出由下一位持有者恢复；普通写入异常当场恢复，避免重试产生重复记录。
+    """
+    target = next(reversed(changes))
+    locks_dir = target.parent
+    marker = locks_dir / _PENDING
+    items, edits = {}, {}
+    # 编辑器不遵循协调锁。发现外部保存时，在创建事务记录前停止，原租约可重试。
+    for path, previous in originals.items():
+        if path.name not in _LEDGER_FILES or path.parent != locks_dir.parent:
+            raise ValueError("台账读取目标未知")
+        if _bytes_or_none(path) != previous:
+            raise OSError(f"台账已被其他程序改动，原文和任务锁均已保留。请核对后重试 {path}")
+    for path, text in changes.items():
+        if path == target:
+            continue
+        if path not in originals or text is None:
+            raise ValueError("台账写入目标未知")
+        previous = originals[path]
+        payload = _encode_edit(text, previous)
+        if previous != payload:
+            items[path.name] = {"before": previous.decode("utf-8") if previous is not None else None,
+                                "previous": _digest(previous), "next": _digest(payload)}
+            edits[path] = payload
+    old_lock = _bytes_or_none(target)
+    if _digest(old_lock) != expected_lock:
+        raise OSError(f"核验后任务锁已变化，未更新台账 {target}")
+    new_lock = _encode_edit(changes[target], old_lock) if changes[target] is not None else None
+    if old_lock != new_lock:
+        edits[target] = new_lock
+    if not edits:
+        return
+    if _bytes_or_none(marker) is not None:
+        raise OSError(f"尚有未恢复的变更，请核对 {marker}")
+    if len(edits) > 1:
+        record = {"version": 1, "target": target.name, "items": items,
+                  "previous": _digest(old_lock), "next": _digest(new_lock)}
+        encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        _replace_bytes(marker, encoded, expected=None)
+    try:
+        for path, payload in edits.items():
+            expected = _digest(old_lock) if path == target else items[path.name]["previous"]
+            if path == target:
+                # 编辑器等其他写者可能不遵循协调锁，提交任务前再核对已写的台账。
+                for ledger, original in originals.items():
+                    _expect_digest(ledger, _digest(edits.get(ledger, original)))
+            if payload is None:
+                _expect_digest(path, expected)
+                path.unlink()
+            else:
+                _replace_bytes(path, payload, expected=expected)
+    except BaseException:
+        if len(edits) > 1:
+            _recover_pending(locks_dir)
+        raise
+    if len(edits) > 1:
+        try:
+            _expect_digest(marker, _digest(encoded))
+            marker.unlink()
+        except OSError:
+            print("[!] 任务变更已提交，待恢复标记将在下一次协同时核对。", file=sys.stderr)
+
+
+def _refresh_after_commit(agent_dir: Path, locks_dir: Path, *, snapshot=None) -> None:
+    """看板是从任务锁派生的视图，重建失败不改变已经写入的结果。"""
+    try:
+        refresh_board_markdown(agent_dir, locks_dir, snapshot=snapshot)
+    except Exception as exc:
+        print(f"[!] 任务变更已写入，看板刷新失败，稍后可运行 board --refresh ({type(exc).__name__})",
+              file=sys.stderr)
+
+
+def _next_agent_id(client: str, text: str, holders=()) -> str:
+    # 只读首列，兼容历史后缀。三位是最小显示宽度，1000 后仍须按整数递增。
+    label = re.escape(client)
+    pattern = re.compile(r"^\|[ \t]*NM-" + label + r"-(\d{3,})(?:-[a-z0-9]+)?[ \t]*\|",
+                         re.IGNORECASE | re.MULTILINE)
+    largest = max((int(m.group(1)) for m in pattern.finditer(text)), default=0)
+    for holder in holders:
+        m = pattern.match("| %s |" % holder)
+        if m:
+            largest = max(largest, int(m.group(1)))
+    return f"NM-{client}-{largest + 1:03d}"
+
 
 def allocate_id_atomic(client: str, agent_dir: Path, locks_dir: Path) -> str:
-    """
-    在全局互斥锁保护下读取并分配唯一的 Agent 编号，彻底杜绝同号冲突！
-    """
-    lock = FileMutex(locks_dir / "id_allocator.lock")
-    with lock:
-        reg_file = agent_dir / "工作登记表.md"
-        text = read_file(reg_file)
-
-        # 扫描该客户端所有已分配的三位序号
-        pattern = re.compile(r"\|\s*NM-" + re.escape(client) + r"-(\d{3})(?:-([a-z0-9]+))?\s*\|", re.I)
-        matched_seqs = []
-        for m in pattern.finditer(text):
-            try:
-                matched_seqs.append(int(m.group(1)))
-            except Exception:
-                pass
-
-        next_seq = max(matched_seqs) + 1 if matched_seqs else 1
-        candidate = f"NM-{client}-{next_seq:03d}"
-
-        # 极端防重检查：若依然有字面冲突，追加微秒短后缀
-        if f"| {candidate} |" in text:
-            suffix = "".join(random.choices(string.ascii_lowercase + string.digits, k=3))
-            candidate = f"{candidate}-{suffix}"
-
-        return candidate
+    """兼容旧调用者；认领必须把取号和写入台账放在同一把任务协调锁内。"""
+    with FileMutex(locks_dir / "id_allocator.lock"):
+        return _next_agent_id(client, read_file(agent_dir / "工作登记表.md"))
 
 
-# ==============================================================================
-# 任务原子认领与排他锁 (Task Claim & Mutex)
-# ==============================================================================
+def _format_row(cells) -> str:
+    return "| " + " | ".join(escape_cell(c) for c in cells) + " |"
+
+
+def _register_columns(line: str) -> List[str]:
+    if not line.startswith("|") or not line.rstrip().endswith("|"):
+        return []
+    return [p.strip() for p in re.split(r"(?<!\\)\|", line)[1:-1]]
+
+
+def _update_row(lines, holder: str, tid: str, updates: Dict[int, str]) -> Optional[List[str]]:
+    """只改最后一条精确匹配的进行中记录，返回该行，供旧任务补查开始时间。"""
+    if not holder:
+        return None
+    expected = [escape_cell(holder), escape_cell(tid)]
+    for index in range(len(lines) - 1, -1, -1):
+        parts = _register_columns(lines[index])
+        if len(parts) != 13 or parts[:2] != expected or parts[12] != "进行中":
+            continue
+        for column, value in updates.items():
+            parts[column] = escape_cell(value)
+        lines[index] = "| " + " | ".join(parts) + " |"
+        return parts
+    return None
+
+
+def _task_start_time(*values) -> Optional[str]:
+    """旧脚本在写锁与登记时分别取时，优先沿用锁的原始秒数，无法核实时留空。"""
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            started = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        return started.strftime("%Y-%m-%d %H:%M:%S")
+    return None
+
+
+def _previous_holder_ids(lines, tid: str, started: str, holder: str, current=None, *,
+                         require_row=False) -> Optional[List[str]]:
+    """只给数据库消歧同秒交接。迟到的认领不能覆盖本任务更新一轮的持有者。"""
+    if not isinstance(started, str) or not started:
+        return None if require_row else []
+    previous = {}
+    active = current.get("holder_id") if current else None
+    active_start = _task_start_time(current.get("claimed_at")) if current else None
+    task = escape_cell(tid)
+    for line in lines:
+        if started not in line:
+            continue
+        cells = _register_columns(line)
+        if len(cells) != 13 or cells[1] != task or cells[10] != started:
+            continue
+        candidate = cells[0]
+        if require_row and candidate == holder:
+            # 续期已提交后可能又有接管，只能看本轮登记之前的持有者。
+            return list(previous)
+        if candidate and candidate != holder and not (candidate == active and active_start):
+            previous[candidate] = None
+    if require_row:
+        return None
+    # 旧脚本写锁和登记时可能跨秒，也可能只写完了任务锁。
+    if isinstance(active, str) and active and active != holder and active_start == started:
+        previous[active] = None
+    return list(previous)
+
+
+def _ledger_lines(text: str) -> List[str]:
+    # _read_for_edit 已归一化行尾。splitlines() 还会改写历史备注中的 Unicode 分隔符。
+    return text.removesuffix("\n").split("\n") if text else []
+
+
+def _register_text(lines) -> str:
+    return "\n".join(lines) + "\n"
+
+
+def _task_id_ok(tid: str) -> bool:
+    """任务编号会成为单个文件名；沿用中文、#、空格等现有可用编号。"""
+    return bool(tid) and not re.search(r'[\x00-\x1f<>:"/\\|?*]', tid)
+
+
+def _minutes(value) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if 1 <= value <= 7 * 24 * 60 and int(value) == value:
+        return int(value)
+    return None
+
+
+def _format_expiry(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _files(value) -> List[str]:
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("files 字段异常")
+    return list(dict.fromkeys(item.strip() for item in value if item.strip()))
+
+
+def _owned_task(path: Path, tid: str, lease: str, action: str) -> Tuple[Dict[str, Any], bytes]:
+    """旧版任务没有 lease_id。只有真正缺少此字段才走兼容逻辑。"""
+    _file_entry(path)
+    raw = path.read_bytes()
+    try:
+        data = strict_json_load(raw.decode("utf-8-sig"))
+    except RecursionError as error:
+        raise ValueError("任务锁嵌套层级异常") from error
+    if not isinstance(data, dict) or data.get("task_id") != tid:
+        raise ValueError("任务锁的内容或任务编号不匹配")
+    if "lease_id" in data:
+        current = data["lease_id"]
+        if not isinstance(current, str) or not current.strip():
+            raise ValueError("任务锁的租约标识无效")
+        if not lease:
+            raise ValueError(f"必须用 --lease 传入认领结果里的 lease_id 才能{action}")
+        if lease != current:
+            raise ValueError("租约已更换，请重新认领")
+    elif lease:
+        raise ValueError("旧任务没有租约标识，请确认当前持有者")
+    if action != "释放":
+        expiry = data.get("expires_at_ts")
+        if not _valid_ts(expiry):
+            raise ValueError("任务锁的 expires_at_ts 非法")
+        if time.time() >= expiry:
+            raise ValueError("租约已过期，请重新认领")
+    return data, raw
+
 
 def normalize_task_id(task_id: Optional[str], task_name: str) -> str:
     if task_id and task_id.strip():
@@ -682,7 +1115,6 @@ def normalize_task_id(task_id: Optional[str], task_name: str) -> str:
 
 
 def hashlib_short(text: str) -> str:
-    import hashlib
     return hashlib.md5(text.encode("utf-8")).hexdigest()[:6]
 
 
@@ -696,9 +1128,11 @@ def get_task_claims(locks_dir: Path) -> Dict[str, Dict[str, Any]]:
     claims = {}
     for lock_file in locks_dir.glob("task_*.json"):
         try:
-            data = json.loads(lock_file.read_text(encoding="utf-8"))
+            _file_entry(lock_file)
+            data = strict_json_load(lock_file.read_text(encoding="utf-8-sig"))
             tid = data.get("task_id")
             if tid:
+                data["expires_at"] = _display_expiry(data.get("expires_at_ts"))
                 claims[tid] = data
         except Exception:
             pass
@@ -725,6 +1159,17 @@ def _valid_ts(exp) -> bool:
     return 0 <= _f <= 32503680000.0
 
 
+def _display_expiry(ts) -> str:
+    """按读取方的本地时区解释原始秒数。旧脚本续期后的文本可能提前近一分钟。"""
+    if not _valid_ts(ts):
+        return "无法确认"
+    try:
+        return _format_expiry(ts)
+    except (OSError, OverflowError, ValueError):
+        # 少数平台不能转换整个有效范围。时间戳仍然有效，不能据此误报过期。
+        return f"时间戳 {ts}（无法转换本地时间）"
+
+
 def read_task_claims_strict(locks_dir: Path):
     """严格读取任务锁：返回 (claims, problems)。
 
@@ -744,7 +1189,9 @@ def read_task_claims_strict(locks_dir: Path):
         problems.append("锁路径不是目录: %s" % locks_dir)
         return claims, problems
     try:
-        lock_files = sorted(locks_dir.glob("task_*.json"))
+        # Path.glob 在较新的 Python 上会吞掉目录枚举错误。未知状态不能当成空目录。
+        with os.scandir(locks_dir) as entries:
+            lock_files = sorted(locks_dir / e.name for e in entries if Path(e.name).match("task_*.json"))
     except OSError as e:
         problems.append("锁目录枚举失败: %s" % e)
         return claims, problems
@@ -752,15 +1199,16 @@ def read_task_claims_strict(locks_dir: Path):
     for lock_file in lock_files:
         name = lock_file.name
         try:
-            raw = lock_file.read_text(encoding="utf-8")
+            _file_entry(lock_file)
+            raw = lock_file.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as e:
             # 编码损坏（含 Windows 上 UTF-16LE 重定向写出的 \xff\xfe）既不是「没有
             # 这个锁」，也不是「确定冲突」：它属于无法确认，必须进 problems 走 exit 4。
             problems.append("锁不可读/解码失败 %s: %s" % (name, e))
             continue
         try:
-            data = json.loads(raw)
-        except (ValueError, TypeError) as e:
+            data = strict_json_load(raw)
+        except (ValueError, TypeError, RecursionError) as e:
             problems.append("锁 JSON 损坏 %s: %s" % (name, e))
             continue
         if not isinstance(data, dict):
@@ -797,7 +1245,12 @@ def read_task_claims_strict(locks_dir: Path):
         elif not isinstance(files, list) or not all(isinstance(x, str) for x in files):
             problems.append("锁 files 字段非法 %s: %s" % (name, type(files).__name__))
             continue
-        data["files"] = files
+        if "lease_id" in data and (not isinstance(data["lease_id"], str) or not data["lease_id"].strip()):
+            problems.append("锁 lease_id 无效 %s" % name)
+            continue
+        data["files"] = _files(files)
+        # 只修正内存中的展示值，不修改旧锁及其事务校验值。
+        data["expires_at"] = _display_expiry(exp)
         # 同一 task_id 可能留下多个锁文件（历史重复 / 不同持有者）：按「文件」各存一条，
         # 否则后读的会覆盖先读的，把已经确定的冲突悄悄抹掉。
         data["_lock_file"] = name
@@ -830,6 +1283,118 @@ def _norm_paths(items, root: Path):
     return out
 
 
+def _claim_locked(agent_dir: Path, locks_dir: Path, tid: str, task_name: str,
+                  client: str, file_list: List[str], ttl: int, force: bool, lease: str):
+    """持锁状态只做项目内的读、判、写。所有外部登记和同步在返回后执行。"""
+    def deny(status, message, *, occupied=None, **details):
+        if occupied is not None:
+            details.update(expires_at=occupied["expires_at"], expires_at_ts=occupied["expires_at_ts"])
+            message += f" 截止 {occupied['expires_at']}。"
+        return {"success": False, "task_id": tid, "status": status, "message": message, **details}, None
+
+    init_workspace_files(agent_dir)
+    target = locks_dir / f"task_{tid}.json"
+    expected_lock = _digest(_bytes_or_none(target))
+    claims, problems = read_task_claims_strict(locks_dir)
+    if problems:
+        return deny("FILE_CONFLICT_UNCONFIRMED",
+                    "⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，不能认领：%s" %
+                    (len(problems), "; ".join(problems[:3])))
+
+    now_ts = time.time()
+    current = next((c for c in claims.values()
+                    if os.path.normcase(c["_lock_file"]) == os.path.normcase(target.name)), None)
+    if current and current["task_id"] != tid:
+        return deny("FILE_CONFLICT_UNCONFIRMED", "任务锁的文件名与任务编号不一致，无法确认占用状态。")
+    active = current is not None and now_ts < current["expires_at_ts"]
+    same_client = current is not None and current.get("client") == client
+    continuing = active and not force
+    if continuing:
+        if not same_client:
+            minutes = math.ceil((current["expires_at_ts"] - now_ts) / 60)
+            holder = current.get("holder_id") or "未知Agent"
+            return deny("BLOCKED_BY_OTHER_AGENT",
+                        f"❌ 【认领被拒绝】任务 [{tid}] 正由 【{holder}】 执行，"
+                        f"租约剩余约 {minutes} 分钟。",
+                        occupied=current, holder=holder, remaining_minutes=minutes)
+        # client 是标签，同一工作区中多个 Codex 默认都叫 CODE。
+        if current.get("lease_id") and lease != current["lease_id"]:
+            return deny("LEASE_REQUIRED",
+                        f"❌ 【认领被拒绝】任务 [{tid}] 已有活跃锁。续约请带 --lease <lease_id>。",
+                        occupied=current)
+        if lease and "lease_id" not in current:
+            return deny("LEASE_REQUIRED", "旧锁没有租约标识，请先确认任务归属。", occupied=current)
+    elif lease and not force:
+        # 将续领与重新认领区分开：过期、已释放或已完成的调用者不能重放旧请求。
+        return deny("LEASE_EXPIRED", f"❌ 【认领被拒绝】任务 [{tid}] 的租约已失效，请重新认领。")
+
+    if not file_list and current and (same_client or force):
+        file_list = current["files"]
+    mine = _norm_paths(file_list, agent_dir.parent)
+    for other in claims.values():
+        if other is current or now_ts >= other["expires_at_ts"]:
+            continue
+        if other["task_id"] == tid:
+            return deny("FILE_CONFLICT_UNCONFIRMED", f"任务 [{tid}] 存在其他有效记录，请核对看板。")
+        if not mine:
+            continue
+        # 强制接管仅适用于同一任务，其他持有者的文件占用仍然有效。
+        overlap = sorted(mine & _norm_paths(other["files"], agent_dir.parent))
+        if overlap:
+            return deny("FILE_CONFLICT",
+                        f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {overlap} "
+                        f"正由任务 [{other['task_id']}] ({other.get('holder_id')}) 编辑中！请稍后再试。",
+                        occupied=other, conflict_files=overlap)
+
+    expiry = now_ts + 60 * ttl
+    if continuing:
+        expiry = max(expiry, current["expires_at_ts"])
+    if not _valid_ts(expiry):
+        return deny("INVALID_TTL", "租约截止时间超出范围。")
+    reg = agent_dir / "工作登记表.md"
+    originals = {}
+    register = _read_for_edit(reg, originals) or _REGISTER_START
+    lines = _ledger_lines(register)
+    started = now_str()
+    holder = None
+    lease_id = None
+    if continuing:
+        holder = current.get("holder_id")
+        started = current.get("claimed_at") or started
+        lease_id = current.get("lease_id")
+    elif current:
+        # 过期重领和强制接管都开始新的工作轮次，旧行只结案，不改写历史。
+        _update_row(lines, current.get("holder_id"), tid,
+                    {11: started, 12: "已接管" if active else "已过期"})
+    if not holder:
+        holder = _next_agent_id(client, register, (c.get("holder_id") for c in claims.values()))
+    predecessors = _previous_holder_ids(lines, tid, started, holder, current)
+    lease_id = lease_id or os.urandom(16).hex()
+    info = {
+        "task_id": tid, "task_name": task_name, "holder_id": holder, "client": client,
+        "claimed_at": started, "expires_at": _format_expiry(expiry), "expires_at_ts": expiry,
+        "lease_id": lease_id, "status": "IN_PROGRESS", "files": file_list,
+    }
+    files_label = ",".join(file_list) or "无"
+    if not continuing or not _update_row(lines, holder, tid, {3: task_name, 6: files_label}):
+        lines.append(_format_row([holder, tid, client, task_name, "待实施", "无", files_label,
+                                  "nm-skills", "无", "nm_register", started, "", "进行中"]))
+    _apply_changes({reg: _register_text(lines), target: json.dumps(info, ensure_ascii=False, indent=2)},
+                   expected_lock=expected_lock, originals=originals)
+    # 严格读取与更新均在同一临界区，直接复用已核验的快照，避免为刷新看板再扫一轮。
+    claims[f"{tid}#{target.name}"] = dict(info, _lock_file=target.name)
+    _refresh_after_commit(agent_dir, locks_dir, snapshot=claims)
+    action = "续领" if continuing else ("接管" if active else "认领")
+    message = (f"🎉 【认领成功】任务 [{tid}] 由 【{holder}】 {action}，截止 {info['expires_at']}。"
+               f" lease={lease_id}（续领、续期、完成或释放时用 --lease 传回）")
+    # 同秒顺序只用于数据库登记，不写到任务锁、看板、项目登记或用户可见的认领结果。
+    db_info = {k: v for k, v in info.items() if k != "lease_id"}
+    db_info["previous_holder_ids"] = predecessors
+    return {"success": True, "agent_id": holder, "task_id": tid, "lease_id": lease_id,
+            "status": "IN_PROGRESS", "expires_at": info["expires_at"],
+            "expires_at_ts": info["expires_at_ts"], "message": message}, db_info
+
+
 def claim_task_atomic(
     root: Path,
     task_name: str,
@@ -838,399 +1403,154 @@ def claim_task_atomic(
     files: str = "",
     ttl_minutes: int = DEFAULT_LEASE_MINUTES,
     force: bool = False,
-    lease: str = ""
+    lease: str = "",
+    *,
+    quiet: bool = False,
 ) -> Dict[str, Any]:
-    """
-    原子认领任务。若该任务已被其他活跃 Agent 抢占且未超时，直接拒绝！
-
-    租约：claim 会打印 `lease=<id>`。同一任务续约、完成、释放、续期都要把该值
-    用 `--lease` 传回；不带或与锁内不符会被拒绝（client 只是标签，不能证明持有权）。
-    """
-    agent_dir, locks_dir = get_agent_paths(root)
-    init_workspace_files(agent_dir)
-
+    """原子认领任务。旧锁可由原客户端续领并获得租约，之后所有操作都要出示该租约。"""
     tid = normalize_task_id(task_id, task_name)
-    coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
+    ttl = _minutes(ttl_minutes)
+    info = None
+    if not _task_id_ok(tid) or not client.strip() or re.search(r"[\x00-\x1f|]", client):
+        result = {"success": False, "task_id": tid, "status": "INVALID_ID",
+                  "message": "任务编号或客户端标签无效，任务编号必须是可用的单个文件名。"}
+    elif ttl is None:
+        result = {"success": False, "task_id": tid, "status": "INVALID_TTL",
+                  "message": "ttl_minutes 必须是 1..10080 的整数。"}
+    else:
+        try:
+            agent_dir, locks_dir = get_agent_paths(root)
+            with _coordination(locks_dir):
+                result, info = _claim_locked(agent_dir, locks_dir, tid, task_name, client,
+                                             _files(files), ttl, force, (lease or "").strip())
+        except TimeoutError:
+            raise
+        except (OSError, ValueError, OverflowError) as exc:
+            result = {"success": False, "task_id": tid, "status": "IO_ERROR",
+                      "message": f"[!] 任务 [{tid}] 无法认领，请检查任务锁和台账。{exc}"}
 
-    # 项目登记（stage=claim）：**三种结局都记**（成功 / 被他人占用 / 文件冲突）。
-    # 只记成功会让接手方以为「没人碰过这个任务」，而实际上上一轮可能正是被别人占着
-    # 才没做——那恰恰是最该被看见的信息。登记失败绝不影响认领结果。
-    #
-    # 项目事实在**进锁之前**解析好：detect_project 会起一次 git 子进程（Windows 上
-    # 30~80ms）。留在锁内会让「被拒的那 N-1 个」在临界区里排队，正好撞上本文件
-    # 下面「落库移出临界区」那段注释记过的 10 秒锁预算教训。
+    # 登记、数据库与同步都可能慢。包括拒绝/冲突在内的所有路径均在锁外执行。
+    if info is not None and not quiet:
+        print_text(result["message"])
+    register, sync = _registration_scope()
+    if not register:
+        return result
+    if info is not None:
+        files = ",".join(info["files"])
+        try:
+            db_sync = _sibling("db_sync")
+            db_sync.record_task_claim_db(info, project_root=str(root))
+            db_sync.record_tool_trace_db(
+                "nm-skills", "nm_register", action="claim", stage="coordination",
+                input_params={"task_id": tid, "ttl_minutes": ttl},
+                output_summary=f"{info['holder_id']} 独占锁定 {tid}（租约 {ttl} 分钟）",
+                project_root=str(root), client=os.environ.get("NM_CLIENT_ID", client))
+        except Exception as exc:
+            _db_note("claim_trace", exc)
+        _bump_skill_usage("claim")
     try:
-        import project_registry as _pr
-        _reg_info = _pr.detect_project(str(root))
-    except Exception:
-        _pr = None
-        _reg_info = None
-
-    def _reg(res: Dict[str, Any]) -> Dict[str, Any]:
-        try:
-            if _pr is not None:
-                _pr.hook_claim(root, res, task_name, client, files=files,
-                               ttl_minutes=ttl_minutes, task_id=tid, project=_reg_info)
-        except Exception:
-            pass
-        # 上传挂在「登记之后」，而且**三种结局都挂**：被他人占用（BLOCKED_BY_OTHER_AGENT）
-        # 与文件冲突（FILE_CONFLICT）同样写了一条 claim 事件，只在成功分支上传，这两类
-        # 事件就会滞留到下一轮（实测：并发验收里 1 条 FILE_CONFLICT 认领事件一直留在本机，
-        # 工作区因此非空）。放在这里而不是各个调用点，是为了让所有出口共用同一个收尾——
-        # 每新增一个 return 分支都不会再漏。
-        try:
-            import skill_usage as _su
-            _su.maybe_auto_sync("nm_register:claim")
-        except Exception:
-            pass
-        return res
-
-    with coordination_lock:
-        task_lock_file = locks_dir / f"task_{tid}.json"
-        now_ts = time.time()
-
-        # 检查是否已存在认领
-        if task_lock_file.exists():
-            try:
-                curr = json.loads(task_lock_file.read_text(encoding="utf-8"))
-                _cur_exp_raw = curr.get("expires_at_ts")
-                expires_at = _cur_exp_raw if _valid_ts(_cur_exp_raw) else 0
-                holder = curr.get("holder_id", "未知Agent")
-                holder_task = curr.get("task_name", "")
-
-                # 如果未过期且非强制接管
-                # 同一 client 重入不算冲突：它是在续约自己那把锁。只有「别人持有
-                # 且未过期」才拒绝，否则重复认领同一任务会把自己永久挡在门外。
-                if (now_ts < expires_at and not force
-                        and str(curr.get("client") or "") != str(client)):
-                    rem_min = int((expires_at - now_ts) / 60)
-                    msg = (
-                        f"❌ 【认领被拒绝】任务 [{tid}] 当前正被 【{holder}】 进行中！\n"
-                        f"   任务描述: {holder_task}\n"
-                        f"   认领时间: {curr.get('claimed_at')}\n"
-                        f"   租约有效: 剩余约 {rem_min} 分钟 (截止 {curr.get('expires_at')})\n"
-                        f"   💡 防撞策略: 严禁多个 Agent 同时进行同一任务！请选择其他任务，或待其完成后再协作。"
-                    )
-                    return _reg({
-                        "success": False,
-                        "task_id": tid,
-                        "status": "BLOCKED_BY_OTHER_AGENT",
-                        "holder": holder,
-                        "remaining_minutes": rem_min,
-                        "message": msg
-                    })
-                else:
-                    if _valid_ts(curr.get("expires_at_ts")) and now_ts >= expires_at:
-                        print(f"[*] 任务 [{tid}] 原持有者【{holder}】的租约已超时，执行自动回收并重新认领...")
-            except Exception:
-                pass
-
-        # 检查涉及的文件是否有其他 Agent 正在修改
-        file_list = [f.strip() for f in files.split(",") if f.strip()]
-        # 续约（同一 client 重入）要继承上一轮的文件占用：只有在**确定最终清单之后**
-        # 做冲突检查，才能挡住「不带 --files 重新认领」绕过他人占用的情形
-        # （评审实测：旧租约过期、他人先占 ./X.py 后，原 client 不带 --files 仍能
-        # 重新占住 x.py，两把锁同时生效）。
-        _prev = None
-        try:
-            if task_lock_file.exists():
-                _x = json.loads(task_lock_file.read_text(encoding="utf-8"))
-                if str(_x.get("client") or "") == str(client):
-                    _prev = _x
-        except Exception:
-            _prev = None
-        if _prev is not None and not file_list and isinstance(_prev.get("files"), list):
-            file_list = [x for x in _prev["files"] if isinstance(x, str)]
-        # 同一 client 只是一句自报的标签（CLI 默认都是 CODE）：两个独立调用先后认领
-        # 同一活任务时，不能凭「client 相同」就当成续约。活跃锁必须出示当前租约，
-        # 否则拒绝；显式 --force 接管一律换新租约（codex 第 10 轮 BLOCKER）。
-        _lease_in = (lease or "").strip()
-        if _prev is not None and not force:
-            _prev_ts = _prev.get("expires_at_ts")
-            _prev_exp = float(_prev_ts) if _valid_ts(_prev_ts) else 0.0
-            _prev_lk = str(_prev.get("lease_id") or "")
-            if now_ts < _prev_exp and _prev_lk and _lease_in != _prev_lk:
-                return _reg({
-                    "success": False,
-                    "task_id": tid,
-                    "status": "LEASE_REQUIRED",
-                    "message": ("❌ 【认领被拒绝】任务 [%s] 已有活跃锁。续约请带 --lease "
-                                "（认领时打印的 lease_id）；确要接管请用 --force。" % tid),
-                })
-        # 无论本次是否声明了文件，都先严格读一遍锁目录：自己这个 task 的旧锁若是
-        # 「无法确认」状态（NaN/坏 JSON/坏编码），直接覆盖等于替别人释放占用。
-        all_claims, claim_problems = read_task_claims_strict(locks_dir)
-        if claim_problems:
-            return _reg({
-                "success": False,
-                "task_id": tid,
-                "status": "FILE_CONFLICT_UNCONFIRMED",
-                "message": ("⚠️ 【无法确认文件占用状态】锁目录里有 %d 个无法确认的锁，"
-                            "不能认领：%s" % (len(claim_problems),
-                                             "; ".join(claim_problems[:3]))),
-            })
-        # 目标锁本身也要判：循环里跳过它是为了「不和自己冲突」，但一把属于别人、
-        # 尚未过期的活租约若被放过，下面就会直接覆盖掉别人的占用。
-        _want_lock = ("task_%s.json" % tid).lower()
-        _cur_target = None
-        for _lk, _lc in all_claims.items():
-            if str(_lc.get("_lock_file") or "").lower() == _want_lock:
-                _cur_target = _lc
-                break
-        if (_cur_target and not force
-                and now_ts < _cur_target.get("expires_at_ts", 0)
-                and str(_cur_target.get("client") or "") != str(client)):
-            return _reg({
-                "success": False,
-                "task_id": tid,
-                "status": "BLOCKED_BY_OTHER_AGENT",
-                "message": ("❌ 【认领被拒绝】任务 [%s] 当前正被 【%s】 持有（租约未过期）。"
-                            % (tid, _cur_target.get("holder_id") or "未知Agent")),
-            })
-        if file_list:
-            _target_lock = "task_%s.json" % tid
-            for other_key, other_c in all_claims.items():
-                # 只跳过「本次将要写的这一把」，同一 task_id 的其它锁仍要逐把判定：
-                # 按 task_id 整批跳过会漏掉历史遗留的有效锁。
-                if str(other_c.get("_lock_file") or "").lower() == _target_lock.lower():
-                    continue
-                if now_ts < other_c.get("expires_at_ts", 0):
-                    other_files = other_c.get("files", [])
-                    _mine = _norm_paths(file_list, root)
-                    conflict_files = _mine & _norm_paths(other_files, root)
-                    # --force 只接管本任务自己的锁，不得穿透其它 Agent 未过期的文件占用
-                    if conflict_files:
-                        msg = (
-                            f"⚠️ 【文件冲突拦截】任务 [{tid}] 涉及的文件 {list(conflict_files)} "
-                            f"正由任务 [{other_c.get('task_id') or other_key}] ({other_c.get('holder_id')}) 编辑中！请稍后再试。"
-                        )
-                        return _reg({
-                            "success": False,
-                            "task_id": tid,
-                            "status": "FILE_CONFLICT",
-                            "conflict_files": list(conflict_files),
-                            "message": msg
-                        })
-
-        # 成功获得认领权：分配严格单调 Agent ID
-        _ttl_min = -1
-        if not isinstance(ttl_minutes, bool) and isinstance(ttl_minutes, (int, float)):
-            try:
-                _f = float(ttl_minutes)
-                if math.isfinite(_f) and _f.is_integer():
-                    _ttl_min = int(_f)
-            except (OverflowError, ValueError):
-                _ttl_min = -1
-        if not (1 <= _ttl_min <= 7 * 24 * 60):
-            return _reg({
-                "success": False,
-                "task_id": tid,
-                "status": "INVALID_TTL",
-                "message": "❌ ttl_minutes 必须是 1..10080 的整数，收到 %r" % (ttl_minutes,),
-            })
-        agent_id = allocate_id_atomic(client, agent_dir, locks_dir)
-        expire_ts = now_ts + (_ttl_min * 60)
-
-        # 同一 client 重入是「续约」，不是新建占用：沿用原持有者编号（否则台账里
-        # 同一个人变成两个 Agent），保留没被重新声明的文件清单（否则一次不带
-        # --files 的续约会静默放开原本占着的文件），到期时间只能前进不能后退
-        # （否则用更短的 ttl 续约反而缩短了自己的租约）。
-        if _prev is not None:
-            agent_id = _prev.get("holder_id") or agent_id
-            try:
-                expire_ts = max(expire_ts, float(_prev.get("expires_at_ts") or 0))
-            except (TypeError, ValueError):
-                pass
-            if not file_list and isinstance(_prev.get("files"), list):
-                file_list = [x for x in _prev["files"] if isinstance(x, str)]
-
-        if not _valid_ts(expire_ts):
-            return _reg({
-                "success": False,
-                "task_id": tid,
-                "status": "INVALID_TTL",
-                "message": "❌ 计算出的到期时间超出可表示范围：%r" % (expire_ts,),
-            })
-        try:
-            expire_time = datetime.fromtimestamp(expire_ts)
-        except (OverflowError, OSError, ValueError) as _te:
-            return _reg({
-                "success": False,
-                "task_id": tid,
-                "status": "INVALID_TTL",
-                "message": "❌ 到期时间无法转换：%r (%s)" % (expire_ts, _te),
-            })
-
-        # 租约标识：接管后旧持有者手里的 lease 就再也匹配不上，release/done 会拒绝它。
-        # 只有「未过期的有效续约」才沿用旧租约；过期重领等于一次新认领，必须换新 ID——
-        # 否则旧执行者仍能拿原租约释放新一轮（codex 第 9 轮）。
-        _prev_lease = ((_prev or {}).get("lease_id") if isinstance(_prev, dict) else "") or ""
-        _prev_exp_ts = (_prev or {}).get("expires_at_ts")
-        _prev_active = bool(_prev) and _valid_ts(_prev_exp_ts) and float(_prev_exp_ts) > now_ts
-        _lease_id = (_prev_lease
-                     if (not force and _prev_lease and _prev_active
-                         and _lease_in == _prev_lease)
-                     else os.urandom(8).hex())
-        claim_info = {
-            "task_id": tid,
-            "task_name": task_name,
-            "holder_id": agent_id,
-            "client": client,
-            "claimed_at": now_str(),
-            "expires_at": expire_time.strftime("%Y-%m-%d %H:%M:%S"),
-            "expires_at_ts": expire_ts,
-            "lease_id": _lease_id,
-            "status": "IN_PROGRESS",
-            "files": file_list
-        }
-
-        # 写入任务锁
-        task_lock_file.write_text(json.dumps(claim_info, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        # 提示放在写盘成功之后：写失败时什么都没发生，先说「已接管」等于撒谎。
-        # 且只认「未过期的他人活锁」——过期锁走上面的自动回收，不是接管。
-        _now_after_write = time.time()
-        if (force and _cur_target
-                and _now_after_write < _cur_target.get("expires_at_ts", 0)
-                and str(_cur_target.get("client") or "") != str(client)):
-            try:
-                print("[!] 正在强制接管任务 [%s]（原持有者为 %s）..."
-                      % (tid, _cur_target.get("holder_id") or "未知Agent"))
-            except Exception:
-                pass
-
-        # 登记到 工作登记表.md (状态为 进行中)
-        reg_file = agent_dir / "工作登记表.md"
-        reg_text = read_file(reg_file)
-        start_t = now_str()
-        cells = [
-            agent_id, tid, client, task_name, "待实施", "无", files or "无",
-            "nm-skills", "无", "nm_register", start_t, "", "进行中"
-        ]
-        new_row = "| " + " | ".join(escape_cell(c) for c in cells) + " |"
-        write_file(reg_file, reg_text.rstrip() + "\n" + new_row + "\n")
-
-        # 刷新 任务认领表.md
-        refresh_board_markdown(agent_dir, locks_dir)
-
-    # ─── 从这里往下已经在锁外 ───
-    #
-    # 落库刻意移出临界区。锁的职责是保护 agent_word/ 本地文件的读-改-写，
-    # 那是毫秒级的本地操作；而下面是跨境 MySQL 写入，单条实测 1.3~3 秒。
-    # 把它放在锁内，N 个进程就得串行等 N×2.6 秒 —— 实测 8 个进程并发
-    # claim（各自不同任务）时有 2 个直接超时失败，因为后期进程要等 ~18 秒
-    # 而锁等待上限只有 10 秒。DB 写入本身是单行 autocommit、没有任何
-    # 需要靠这把锁维持的跨进程不变量，放在锁外是安全的。
-    try:
-        import db_sync
-        db_sync.record_task_claim_db(claim_info, project_root=str(root))
-        db_sync.record_tool_trace_db(
-            "nm-skills", "nm_register", action="claim", stage="coordination",
-            input_params={"task_id": tid, "ttl_minutes": ttl_minutes},
-            output_summary=f"{agent_id} 独占锁定 {tid}（租约 {ttl_minutes} 分钟）",
-            project_root=str(root), client=os.environ.get("NM_CLIENT_ID", "CODE"))
-    except Exception as _e:
-        _db_note("claim_trace", _e)
-    _bump_skill_usage("claim")
-
-    msg = (f"🎉 【认领成功】任务 [{tid}] 已成功由 【{agent_id}】 独占锁定，租约有效期 {ttl_minutes} 分钟。"
-           f" lease={_lease_id}（完成/释放时用 --lease {_lease_id} 传入）")
-    print(msg)
-    # 必须先登记、后上传：本次 claim 的登记事件是在 _reg() 里面（hook_claim）
-    # 才写盘的，而 maybe_auto_sync 派生的是「几秒后才 git add -A」的子进程 ——
-    # 顺序写反时子进程先扫到账本行、扫不到登记事件，这条 claim 就滞留到下一轮。
-    # 实测：某次 claim 的账本行先进了提交，而同一轮的
-    # registry/projects/cd/*/events-*.jsonl 一直是 M，就是这里顺序错的直接后果。
-    result = _reg({
-        "success": True,
-        "agent_id": agent_id,
-        "task_id": tid,
-        "lease_id": claim_info.get("lease_id"),
-        "status": "IN_PROGRESS",
-        "expires_at": claim_info["expires_at"],
-        "message": msg
-    })
+        project_registry = _sibling("project_registry")
+        # 租约标识只返回认领者，旁路登记不需要它或含它的可读提示。
+        audit = {k: v for k, v in result.items() if k not in ("message", "lease_id")}
+        project_registry.hook_claim(root, audit, task_name, client, files=files,
+                                    ttl_minutes=ttl or 0, task_id=tid)
+    except Exception as exc:
+        note_optional_failure("任务认领登记", exc)
+    if sync:
+        _sync_registration("claim")
     return result
 
 
+def _record_lease_change(root: Path, current: Dict[str, Any], action: str, *, lines=None) -> None:
+    """仅在本地提交、退出协调锁且确认本机登记可用后调用。旧锁信息不全就跳过。"""
+    fields = ("task_id", "task_name", "holder_id", "client", "claimed_at", "expires_at")
+    if (not all(isinstance(current.get(key), str) and current[key].strip() for key in fields)
+            or not _task_start_time(current["claimed_at"]) or not _valid_ts(current.get("expires_at_ts"))):
+        return
+    try:
+        files = _files(current.get("files"))
+    except ValueError:
+        return
+    # 白名单避免把 lease_id、锁文件名或第三方附加字段带入数据库和离线队列。
+    info = {key: current[key] for key in fields}
+    info.update(expires_at_ts=current["expires_at_ts"], files=files)
+
+    def predecessors(rows):
+        return _previous_holder_ids(rows, info["task_id"], info["claimed_at"],
+                                    info["holder_id"], require_row=True)
+
+    def read(agent_dir, _locks):
+        path = agent_dir / "工作登记表.md"
+        _file_entry(path)
+        with path.open("r", encoding="utf-8-sig") as stream:
+            return predecessors(stream)
+
+    try:
+        db = _sibling("db_sync")
+        if not db.is_stream_enabled("task_claim"):
+            return
+        try:
+            # 释放复用锁内读过的登记行。续期只在数据库实际启用时尝试一次流式读取。
+            prior = predecessors(lines) if lines is not None else _read_workspace(root, read, wait=False)
+        except (OSError, ValueError):
+            prior = None
+        if prior is not None:
+            info["previous_holder_ids"] = prior
+        db.record_task_claim_db(info, project_root=str(root), action=action)
+    except (Exception, SystemExit) as exc:
+        note_optional_failure("任务租约登记", exc)
+
+
 def release_task_atomic(root: Path, task_id: str, reason: str = "主动放弃",
-               lease: str = "") -> bool:
-    """
-    放弃或释放任务锁
-    """
-    agent_dir, locks_dir = get_agent_paths(root)
+                        lease: str = "") -> bool:
+    """释放本人持有的锁。若已无锁，幂等成功但登记为 no_active_lock。"""
     tid = task_id.strip().upper()
-    coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
-
-    # 项目登记（stage=release）：放弃/释放也是阶段事实——「这个任务被人碰过又放回去」
-    # 与「从来没人碰过」在接手时是完全不同的判断。
-    def _reg_release(hit: bool) -> bool:
-        """hit=True 表示确实释放了锁；False 表示本来就没有活跃锁。
-
-        两个结局都要记，但不能混为一谈：原先把「无锁可放」也当成「主动放弃」，
-        等于给一个从未存在过的任务编了一条放弃记录（真实数据里 T-SMOKE 的
-        release×3 就是这么来的）。
-
-        返回值恒为 True：`release_task_atomic` 原本就约定「无活跃锁」也算成功
-        （幂等释放），登记结果不该改变这个对外契约。
-        """
-        try:
-            import project_registry
-            project_registry.hook_release(root, tid, reason if hit else "无活跃锁",
-                                          result="released" if hit else "no_active_lock")
-        except Exception:
-            pass
-        # release 也写了一条登记事件，同样要触发上传：只在 claim/done 上传时，
-        # 「释放」这条事实会一直留本机（实测并发验收里 9 条 release 事件全部滞留）。
-        try:
-            import skill_usage as _su
-            _su.maybe_auto_sync("nm_register:release")
-        except Exception:
-            pass
-        return True
-
-    with coordination_lock:
-        lock_file = locks_dir / f"task_{tid}.json"
-        if lock_file.exists():
+    if not _task_id_ok(tid):
+        print_text("[!] 任务编号无效，拒绝释放。")
+        return False
+    try:
+        agent_dir, locks_dir = get_agent_paths(root)
+        with _coordination(locks_dir):
+            target = locks_dir / f"task_{tid}.json"
             try:
-                curr = json.loads(lock_file.read_text(encoding="utf-8"))
-                if not isinstance(curr, dict):
-                    print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝释放" % tid)
-                    return False
-                holder = curr.get("holder_id", "")
-                _lk = str(curr.get("lease_id") or "")
-                if _lk:
-                    if not lease:
-                        print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能释放" % tid)
-                        return False
-                    if lease != _lk:
-                        print("[!] 任务 [%s] 的租约已更换，拒绝释放；请重新认领" % tid)
-                        return False
-                lock_file.unlink()
-                print(f"[OK] 任务 [{tid}] 的排他锁已释放 (原持有者: {holder}, 原因: {reason})")
+                current, old_lock = _owned_task(target, tid, lease, "释放")
+            except FileNotFoundError:
+                current = None
+            if current is not None:
+                reg = agent_dir / "工作登记表.md"
+                originals = {}
+                lines = _ledger_lines(_read_for_edit(reg, originals))
+                changed = _update_row(lines, current.get("holder_id"), tid,
+                                      {11: now_str(), 12: "已释放(%s)" % reason[:40]})
+                changes = {reg: _register_text(lines)} if changed else {}
+                changes[target] = None
+                _apply_changes(changes, expected_lock=_digest(old_lock), originals=originals)
+                _refresh_after_commit(agent_dir, locks_dir)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        print_text(f"[!] 任务 [{tid}] 释放失败：{exc}")
+        return False
 
-                # 更新登记表状态为已释放/取消
-                reg_file = agent_dir / "工作登记表.md"
-                reg_text = read_file(reg_file)
-                lines = reg_text.splitlines()
-                for i, l in enumerate(lines):
-                    if f"| {holder} |" in l or f"| {tid} |" in l:
-                        if "进行中" in l:
-                            lines[i] = l.replace("进行中", f"已释放({escape_cell(reason)[:10]})")
-                write_file(reg_file, "\n".join(lines) + "\n")
-
-                try:
-                    refresh_board_markdown(agent_dir, locks_dir)
-                except Exception as _be:
-                    # 锁已经删掉了：看板刷新失败只影响展示，不能把释放改判成失败。
-                    print("[!] 看板刷新失败（锁已释放）：%s" % _be, file=sys.stderr)
-                return _reg_release(True)
-            except Exception as e:
-                print(f"[ERROR] 释放任务锁失败: {e}")
-                return False
-        else:
-            print(f"[!] 任务 [{tid}] 当前并无活跃锁")
-            return _reg_release(False)
+    hit = current is not None
+    if hit:
+        print_text(f"[OK] 任务 [{tid}] 的排他锁已释放 (原持有者: {current.get('holder_id')}, 原因: {reason})")
+    else:
+        print_text(f"[!] 任务 [{tid}] 当前并无活跃锁")
+    register, sync = _registration_scope()
+    if not register:
+        return True
+    if hit:
+        _record_lease_change(root, current, "release", lines=lines)
+    try:
+        project_registry = _sibling("project_registry")
+        project_registry.hook_release(root, tid, reason if hit else "无活跃锁",
+                                      result="released" if hit else "no_active_lock")
+    except Exception as exc:
+        note_optional_failure("释放登记", exc)
+    if sync:
+        _sync_registration("release")
+    return True
 
 
 def complete_task_atomic(
@@ -1247,117 +1567,77 @@ def complete_task_atomic(
     """
     完成任务：更新工作登记表为已完成、追加详细工作日志、更新推荐列表，并安全解除任务锁！
     """
-    agent_dir, locks_dir = get_agent_paths(root)
     tid = task_id.strip().upper()
-    coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
-
-    with coordination_lock:
-        lock_file = locks_dir / f"task_{tid}.json"
-        if not lock_file.exists():
-            print("[!] 任务 [%s] 没有活跃锁：done 只用于结束自己认领的任务" % tid)
-            return False
-        try:
-            _pre_done = json.loads(lock_file.read_text(encoding="utf-8"))
-        except Exception as _e:
-            print("[!] 任务 [%s] 的锁无法解析，拒绝落账：%s" % (tid, _e))
-            return False
-        _done_exp = _pre_done.get("expires_at_ts") if isinstance(_pre_done, dict) else None
-        if not _valid_ts(_done_exp):
-            print("[!] 任务 [%s] 的锁 expires_at_ts 非法，拒绝落账：%r" % (tid, _done_exp))
-            return False
-        if time.time() >= float(_done_exp):
-            print("[!] 任务 [%s] 的租约已过期，拒绝落账；请重新认领" % tid)
-            return False
-        if lease and not lock_file.exists():
-            # 带着租约来「完成」却没有锁：锁可能已被接管或被释放。此时落账等于
-            # 把别人的任务标成自己完成（codex/agy 第 9 轮）。
-            print("[!] 任务 [%s] 没有活跃锁，但传入了 lease；拒绝落账（锁可能已被接管）" % tid)
-            return False
-        holder_id = ""
-        task_name = ""
-        client = "CODE"
-        if lock_file.exists():
-            try:
-                curr = json.loads(lock_file.read_text(encoding="utf-8"))
-                holder_id = curr.get("holder_id", "")
-                task_name = curr.get("task_name", "")
-                client = curr.get("client", "CODE")
-                _lk = str(curr.get("lease_id") or "")
-                if _lk:
-                    if not lease:
-                        print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入认领结果里的 lease_id 才能完成" % tid)
-                        return False
-                    if lease != _lk:
-                        print("[!] 任务 [%s] 的租约已更换，拒绝完成；请重新认领" % tid)
-                        return False
-                lock_file.unlink()  # 任务完成，解除互斥排他锁
-            except Exception as _e:
-                # 解锁失败不能默默吞掉：锁文件没删成功，这个任务在别人看来还是「进行中」。
-                _db_note("unlock", _e)
-
-        if not holder_id:
-            holder_id = f"NM-{client}-DONE"
-
-        done_t = now_str()
-
-        # 1. 更新 工作登记表.md
-        reg_file = agent_dir / "工作登记表.md"
-        reg_text = read_file(reg_file)
-        lines = reg_text.splitlines()
-        found = False
-        for i, l in enumerate(lines):
-            if f"| {holder_id} |" in l or f"| {tid} |" in l:
-                # 补全完成时间和状态
-                parts = [p.strip() for p in l.split("|")[1:-1]]
-                if len(parts) >= 12:
-                    parts[4] = escape_cell(changes)  # 修改内容
-                    parts[5] = escape_cell(api or "无")   # API变更
-                    parts[6] = escape_cell(files or "无") # 文件
-                    parts[7] = escape_cell(skills or "nm-skills")
-                    parts[8] = escape_cell(mcps or "无")
-                    parts[9] = escape_cell(tools or "无")
-                    parts[11] = done_t               # 完成时间
-                    parts[12] = "已完成"             # 状态
-                    lines[i] = "| " + " | ".join(parts) + " |"
-                    found = True
-                    break
-
-        if not found:
-            # 独立补一行
-            cells = [
-                holder_id, tid, client, task_name or tid, changes, api or "无", files or "无",
-                skills, mcps or "无", tools or "无", done_t, done_t, "已完成"
-            ]
-            lines.append("| " + " | ".join(escape_cell(c) for c in cells) + " |")
-
-        write_file(reg_file, "\n".join(lines) + "\n")
-
-        # 2. 追加 工作日志.md
-        log_file = agent_dir / "工作日志.md"
-        log_text = read_file(log_file)
-        block = (
-            f"\n## [{done_t}] {holder_id} (任务: {tid})\n\n"
-            f"- 客户端：{escape_cell(client)}\n"
-            f"- 任务目标：{escape_cell(task_name or tid)}\n"
-            f"- 修改内容：{escape_cell(changes)}\n"
-            f"- API 变更：{escape_cell(api or '无')}\n"
-            f"- 获取/新增文件：{escape_cell(files or '无')}\n"
-            f"- 使用 Skill：{escape_cell(skills or '无')}\n"
-            f"- 使用 MCP：{escape_cell(mcps or '无')}\n"
-            f"- 调用工具：{escape_cell(tools or '无')}\n"
-            f"- 结果状态：已完成 (排他任务锁已正常释放)\n"
-        )
-        write_file(log_file, log_text.rstrip() + "\n" + block)
-
-        # 3. 技能建议
-        update_skills_recommendation(agent_dir, skills, mcps, tools)
-
-        # 4. 刷新看板
-        refresh_board_markdown(agent_dir, locks_dir)
-
-    # ─── 从这里往下已经在锁外（理由同 claim_task_atomic 里的说明）───
+    if not _task_id_ok(tid):
+        print_text("[!] 任务编号无效，拒绝落账。")
+        return False
     try:
-        import db_sync
+        agent_dir, locks_dir = get_agent_paths(root)
+        with _coordination(locks_dir):
+            target = locks_dir / f"task_{tid}.json"
+            try:
+                current, old_lock = _owned_task(target, tid, lease, "完成")
+            except FileNotFoundError:
+                print_text(f"[!] 任务 [{tid}] 没有活跃锁，无法完成。")
+                return False
+            client = current.get("client") or "CODE"
+            holder_id = current.get("holder_id") or f"NM-{client}-DONE"
+            task_name = current.get("task_name") or tid
+            if not files.strip():
+                files = ",".join(_files(current.get("files", [])))
+            done_t = now_str()
+            reg_file = agent_dir / "工作登记表.md"
+            originals = {}
+            lines = _ledger_lines(_read_for_edit(reg_file, originals) or _REGISTER_START)
+            columns = {4: changes, 5: api or "无", 6: files or "无", 7: skills or "nm-skills",
+                       8: mcps or "无", 9: tools or "无", 11: done_t, 12: "已完成"}
+            matched = _update_row(lines, holder_id, tid, columns)
+            start_time = _task_start_time(current.get("claimed_at"),
+                                          matched[10] if matched and current.get("holder_id") else None)
+            if not matched:
+                # 老项目可能只有任务锁，保留已知的原认领时间并补全记录。
+                cells = [holder_id, tid, client, task_name, changes, api or "无", files or "无",
+                         skills or "nm-skills", mcps or "无", tools or "无",
+                         start_time or "", done_t, "已完成"]
+                lines.append(_format_row(cells))
+
+            log_file = agent_dir / "工作日志.md"
+            log_text = _read_for_edit(log_file, originals) or "# 工作日志\n\n"
+            gap = "" if log_text.endswith("\n\n") else ("\n" if log_text.endswith("\n") else "\n\n")
+            block = (
+                f"## [{done_t}] {holder_id} (任务: {tid})\n\n"
+                f"- 客户端：{escape_cell(client)}\n"
+                f"- 任务目标：{escape_cell(task_name)}\n"
+                f"- 修改内容：{escape_cell(changes)}\n"
+                f"- API 变更：{escape_cell(api or '无')}\n"
+                f"- 获取/新增文件：{escape_cell(files or '无')}\n"
+                f"- 使用 Skill：{escape_cell(skills or 'nm-skills')}\n"
+                f"- 使用 MCP：{escape_cell(mcps or '无')}\n"
+                f"- 调用工具：{escape_cell(tools or '无')}\n"
+                f"- 结果状态：已完成 (排他任务锁已正常释放)\n"
+            )
+            rec_file = agent_dir / "技能建议.md"
+            suggestions = _recommendations(_read_for_edit(rec_file, originals), skills, mcps, tools)
+            _apply_changes({
+                reg_file: _register_text(lines),
+                log_file: log_text + gap + block,
+                rec_file: suggestions,
+                target: None,
+            }, expected_lock=_digest(old_lock), originals=originals)
+            _refresh_after_commit(agent_dir, locks_dir)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        print_text(f"[!] 任务 [{tid}] 完成失败：{exc}")
+        return False
+
+    # 锁外登记完成事实，旁路失败不改变本地台账结果。
+    print_text(f"[OK] 任务 [{tid}] 已圆满完成！工作台账已更新，排他锁已安全释放。")
+    register, sync = _registration_scope()
+    if not register:
+        return True
+    try:
+        db_sync = _sibling("db_sync")
         done_info = {
             "task_id": tid,
             "holder_id": holder_id,
@@ -1369,6 +1649,7 @@ def complete_task_atomic(
             "skills": skills,
             "mcps": mcps,
             "tools": tools,
+            "start_time": start_time,
             "done_time": done_t,
             "journal": block
         }
@@ -1377,7 +1658,7 @@ def complete_task_atomic(
             "nm-skills", "nm_register", action="done", stage="coordination",
             input_params={"task_id": tid, "changes": _n_items(changes), "files": _n_items(files)},
             output_summary=f"任务 {tid} 完成；改动 {_n_items(changes)} 项、涉及 {_n_items(files)} 个文件",
-            project_root=str(root), client=os.environ.get("NM_CLIENT_ID", "CODE"))
+            project_root=str(root), client=os.environ.get("NM_CLIENT_ID", client))
     except Exception as _e:
         _db_note("done_trace", _e)
     _bump_skill_usage("done")
@@ -1385,25 +1666,27 @@ def complete_task_atomic(
     # 项目登记（stage=done）：完成事实必须落到登记库——下一个 Agent 只看 nm-skills
     # 台账的话，能知道「这事做完了」，但看不出「这个项目整体走到哪一步」。
     try:
-        import project_registry
+        project_registry = _sibling("project_registry")
         project_registry.hook_done(root, tid, changes, files=files,
                                    skills=skills, tools=tools)
-    except Exception:
-        pass
+    except Exception as exc:
+        note_optional_failure("完成登记", exc)
 
-    try:
-        import skill_usage as _su2
-        _su2.maybe_auto_sync("nm_register:done")
-    except Exception:
-        pass
-
-    print(f"[OK] 任务 [{tid}] 已圆满完成！工作台账已更新，排他锁已安全释放。")
+    if sync:
+        _sync_registration("done")
     return True
 
 
 def update_skills_recommendation(agent_dir: Path, skills: str, mcps: str, tools: str):
-    rec_file = agent_dir / "技能建议.md"
-    text = read_file(rec_file)
+    path = agent_dir / "技能建议.md"
+    originals = {}
+    text = _read_for_edit(path, originals)
+    content = _recommendations(text, skills, mcps, tools)
+    if text != content:
+        _replace_bytes(path, _encode_edit(content, originals[path]), expected=_digest(originals[path]))
+
+
+def _recommendations(text: str, skills: str, mcps: str, tools: str) -> str:
     if not text.strip():
         text = "# 技能建议\n\n## 推荐 Skill\n\n## 推荐 MCP\n\n## 推荐工具\n\n"
 
@@ -1415,7 +1698,8 @@ def update_skills_recommendation(agent_dir: Path, skills: str, mcps: str, tools:
     new_mcps = parse_items(mcps)
     new_tools = parse_items(tools)
 
-    lines = text.splitlines()
+    lines = _ledger_lines(text)
+    old_size = len(lines)
     # 简单追加去重
     def append_under(header, items):
         nonlocal lines
@@ -1431,81 +1715,47 @@ def update_skills_recommendation(agent_dir: Path, skills: str, mcps: str, tools:
     append_under("## 推荐 Skill", new_skills)
     append_under("## 推荐 MCP", new_mcps)
     append_under("## 推荐工具", new_tools)
-    write_file(rec_file, "\n".join(lines) + "\n")
+    return "\n".join(lines) + "\n" if len(lines) != old_size else text
 
 
 def renew_task_atomic(root: Path, task_id: str, extend_minutes: int = 30,
                       lease: str = "") -> bool:
-    """
-    为正在执行的任务续期（延长租约有效截止时间）
-    """
-    agent_dir, locks_dir = get_agent_paths(root)
+    """按当前有效期精确延长，文本截止时间和时间戳使用同一个值。"""
     tid = task_id.strip().upper()
-    coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
-
-    with coordination_lock:
-        lock_file = locks_dir / f"task_{tid}.json"
-        if not lock_file.exists():
-            print(f"[ERROR] 无法续期：未找到任务 [{tid}] 的活跃锁！")
-            return False
-
-        try:
-            curr = json.loads(lock_file.read_text(encoding="utf-8"))
-            if not isinstance(curr, dict):
-                print("[!] 任务 [%s] 的锁不是 JSON 对象，拒绝续期" % tid)
-                return False
-            _lk = str(curr.get("lease_id") or "")
-            if _lk:
-                if not lease:
-                    print("[!] 任务 [%s] 的锁带租约标识，必须用 --lease 传入才能续期" % tid)
-                    return False
-                if lease != _lk:
-                    print("[!] 任务 [%s] 的租约已更换，拒绝续期；请重新认领" % tid)
-                    return False
-            now_ts = time.time()
-            _cur_exp = curr.get("expires_at_ts") if isinstance(curr, dict) else None
-            if not _valid_ts(_cur_exp):
-                print("[!] 任务 [%s] 的锁 expires_at_ts 非法，拒绝续期：%r" % (tid, _cur_exp))
-                return False
-            if now_ts >= float(_cur_exp):
-                print("[!] 任务 [%s] 的租约已过期，不能续期；请重新认领" % tid)
-                return False
-            _ext = -1
-            if not isinstance(extend_minutes, bool) and isinstance(extend_minutes, (int, float)):
-                try:
-                    _ef = float(extend_minutes)
-                    if math.isfinite(_ef) and _ef.is_integer():
-                        _ext = int(_ef)
-                except (OverflowError, ValueError):
-                    _ext = -1
-            if not (1 <= _ext <= 7 * 24 * 60):
-                print("[!] extend_minutes 必须是 1..10080 的整数，收到 %r" % (extend_minutes,))
-                return False
-            old_exp = _cur_exp
-            base_ts = max(now_ts, old_exp)
-            new_ts = base_ts + (_ext * 60)
-            if not _valid_ts(new_ts):
-                print("[!] 续期后的到期时间超出可表示范围，拒绝写盘：%r" % (new_ts,))
-                return False
+    extension = _minutes(extend_minutes)
+    if not _task_id_ok(tid):
+        print_text("[!] 任务编号无效，拒绝续期。")
+        return False
+    if extension is None:
+        print_text("[!] extend_minutes 必须是 1..10080 的整数。")
+        return False
+    try:
+        agent_dir, locks_dir = get_agent_paths(root)
+        with _coordination(locks_dir):
+            target = locks_dir / f"task_{tid}.json"
             try:
-                new_exp_str = (datetime.now() + timedelta(minutes=int((new_ts - now_ts) / 60))).strftime("%Y-%m-%d %H:%M:%S")
-            except (OverflowError, OSError, ValueError) as _te:
-                print("[!] 续期时间无法转换，拒绝写盘：%s" % _te)
+                current, old_lock = _owned_task(target, tid, lease, "续期")
+            except FileNotFoundError:
+                print_text(f"[!] 无法续期：未找到任务 [{tid}] 的活跃锁。")
                 return False
-
-            curr["expires_at_ts"] = new_ts
-            curr["expires_at"] = new_exp_str
-            lock_file.write_text(json.dumps(curr, ensure_ascii=False, indent=2), encoding="utf-8")
-
-            try:
-                refresh_board_markdown(agent_dir, locks_dir)
-            except Exception as _be:
-                print("[!] 看板刷新失败（续期已写入）：%s" % _be, file=sys.stderr)
-            print(f"[OK] 任务 [{tid}] 租约已成功续期 {extend_minutes} 分钟！新截止时间: {new_exp_str}")
-            return True
-        except Exception as e:
-            print(f"[ERROR] 任务续期失败: {e}")
-            return False
+            expiry = current["expires_at_ts"] + extension * 60
+            if not _valid_ts(expiry):
+                raise ValueError("续期后的到期时间超出范围")
+            current["expires_at_ts"] = expiry
+            current["expires_at"] = _format_expiry(expiry)
+            payload = _encode_edit(json.dumps(current, ensure_ascii=False, indent=2), old_lock)
+            _replace_bytes(target, payload, expected=_digest(old_lock))
+            _refresh_after_commit(agent_dir, locks_dir)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, OverflowError) as exc:
+        print_text(f"[!] 任务 [{tid}] 续期失败：{exc}")
+        return False
+    print_text(f"[OK] 任务 [{tid}] 租约已成功续期 {extension} 分钟！新截止时间: {current['expires_at']}")
+    register, _ = _registration_scope()
+    if register:
+        _record_lease_change(root, current, "renew")
+    return True
 
 
 def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) -> Dict[str, Any]:
@@ -1519,36 +1769,42 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
     为什么会打印「可安全编辑」却其实不安全：get_task_claims 把坏锁吞成「没有这个锁」，
     于是剩余锁里没冲突就被判成无冲突。损坏的锁里可能正持有你要改的文件。
     """
-    _, locks_dir = get_agent_paths(root)
-    file_list = [f.strip() for f in files.split(",") if f.strip()]
+    file_list = _files(files)
     if not file_list:
         # 没有要检查的文件：这是「无需检查」，不是「确认安全」，但仍可如实返回。
         out_empty = {"has_conflict": False, "conflicts": []}
         if strict:
-            out_empty["confirmed"] = True
-            out_empty["problems"] = []
+            out_empty["confirmed"] = False
+            out_empty["problems"] = ["未提供需要核对的文件"]
         return out_empty
 
     if strict:
-        claims, problems = read_task_claims_strict(locks_dir)
+        try:
+            claims, problems = _read_tasks(root)
+        except (OSError, ValueError) as exc:
+            claims, problems = {}, [f"协同状态无法读取：{exc}"]
     else:
-        claims, problems = get_task_claims(locks_dir), []
+        claims, problems = get_task_claims(root / AGENT_DIR_NAME / LOCKS_DIR_NAME), []
 
     now_ts = time.time()
+    mine = _norm_paths(file_list, root)
     conflicts = []
 
     for _key, c in claims.items():
         _exp = c.get("expires_at_ts")
         if _valid_ts(_exp) and now_ts < float(_exp):
-            target_files = c.get("files", [])
-            overlap = _norm_paths(file_list, root) & _norm_paths(target_files, root)
+            try:
+                target_files = _files(c.get("files", []))
+            except ValueError:
+                continue  # 宽容模式下仅展示残存的可读锁
+            overlap = mine & _norm_paths(target_files, root)
             if overlap:
                 conflicts.append({
                     "task_id": c.get("task_id") or _key,
                     "holder": c.get("holder_id"),
                     "task_name": c.get("task_name"),
-                    "overlapping_files": list(overlap),
-                    "expires_at": c.get("expires_at")
+                    "overlapping_files": sorted(overlap),
+                    "expires_at": c["expires_at"], "expires_at_ts": _exp,
                 })
 
     result = {
@@ -1562,27 +1818,26 @@ def check_file_conflicts_atomic(root: Path, files: str, strict: bool = False) ->
 
 
 def cmd_whoami(root: Path):
-    agent_dir, locks_dir = get_agent_paths(root)
-    claims = get_task_claims(locks_dir)
-    now_ts = time.time()
+    agent_dir = root / AGENT_DIR_NAME
 
     active_locks = []
     # 宽容读取会吞掉 JSON 解析错误与字段异常：再用严格读取清点「无法确认」，
     # 否则 whoami 会把「有坏锁」说成「所有文件均可安全认领」。
     try:
-        _strict_claims, _probs = read_task_claims_strict(locks_dir)
-    except Exception:
-        _strict_claims, _probs = None, ["锁目录无法严格读取"]
+        _strict_claims, _probs = _read_tasks(root)
+    except (OSError, ValueError) as exc:
+        _strict_claims, _probs = {}, [f"协同状态无法读取：{exc}"]
+    now_ts = time.time()
     _unconfirmed = len(_probs)
     # 展示用严格读取的结果：宽容读取会按 task_id 覆盖同名的活跃锁，也会漏掉
     # 两次扫描之间新写入的锁；严格读取按锁文件区分，两者都能看见。
-    for tid, c in (_strict_claims if _strict_claims is not None else claims).items():
+    for c in _strict_claims.values():
         _exp = c.get("expires_at_ts")
         if _valid_ts(_exp) and now_ts < float(_exp):
             active_locks.append(c)
 
     print("\n" + "=" * 70)
-    print("🐂 NM-Skills 多 Agent 协同身份与活跃锁感知 (v2.5 Flagship)")
+    print("NM-Skills 当前工程与活跃任务")
     print("=" * 70)
     print(f"- 当前工程目录 : {root}")
     print(f"- 协同台账目录 : {agent_dir}")
@@ -1590,7 +1845,7 @@ def cmd_whoami(root: Path):
     if active_locks:
         print("\n[当前进行中独占任务清单]:")
         for lk in active_locks:
-            rem = int((lk.get("expires_at_ts", now_ts) - now_ts) / 60)
+            rem = math.ceil((lk["expires_at_ts"] - now_ts) / 60)
             print(f"  • 任务ID: [{lk.get('task_id')}] (持有者: {lk.get('holder_id')})")
             print(f"    描述: {lk.get('task_name')}")
             print(f"    文件: {lk.get('files', [])}")
@@ -1598,10 +1853,9 @@ def cmd_whoami(root: Path):
         if _unconfirmed:
             print("- 锁状态       : ⚠️ 另有 %d 个锁无法确认（占用状态未知）" % _unconfirmed)
     elif _unconfirmed:
-        print("- 锁状态       : ⚠️ 有 %d 个锁无法确认，"
-              "不能声称「所有文件均可安全认领」" % _unconfirmed)
+        print("- 锁状态       : ⚠️ 有 %d 个锁无法确认，请核对后再开始编辑。" % _unconfirmed)
     else:
-        print("- 锁状态       : ⚪ 暂无正在独占执行的任务，所有文件均可安全认领！")
+        print("- 锁状态       : ⚪ 暂无正在独占执行的任务，编辑前请先认领。")
     if _probs:
         print("[无法确认的锁]:")
         for _p in _probs:
@@ -1610,15 +1864,14 @@ def cmd_whoami(root: Path):
 
 
 def cmd_log(root: Path, limit: int = 15):
-    agent_dir, _ = get_agent_paths(root)
-    log_file = agent_dir / "工作日志.md"
-    reg_file = agent_dir / "工作登记表.md"
+    if limit <= 0:
+        raise ValueError("--limit 必须是正整数")
+    content = _read_workspace(root, lambda agent, _locks: read_file(agent / "工作登记表.md"))
 
     print("\n" + "=" * 70)
     print("📜 NM-Skills 最近工程工作登记与日志")
     print("=" * 70)
-    if reg_file.exists():
-        content = reg_file.read_text(encoding="utf-8", errors="ignore")
+    if content:
         lines = [l for l in content.splitlines() if l.strip()]
         tail_lines = lines[-limit:] if len(lines) > limit else lines
         print("\n".join(tail_lines))
@@ -1627,17 +1880,12 @@ def cmd_log(root: Path, limit: int = 15):
     print("=" * 70 + "\n")
 
 
-def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
-    """根据 live locks 刷新 任务认领表.md"""
-    board_file = agent_dir / "任务认领表.md"
-    # 用严格读取：`task_*.json` 内容不是对象时，`get_task_claims` 会把它整条丢掉，
-    # 于是看板渲染出「当前无进行中任务」，而磁盘上明明有锁挡着认领
-    # （codex 第 8 轮 HIGH 实测）。这里同时拿到问题清单，下面单独提示。
-    claims, _board_problems = read_task_claims_strict(locks_dir)
+def _render_board(claims, _board_problems):
+    """始终根据当前锁生成视图，过期任务与无法确认的锁分别显示。"""
     now_ts = time.time()
 
     rows = []
-    for tid, c in claims.items():
+    for tid, c in sorted(claims.items(), key=lambda item: os.path.normcase(item[1]["_lock_file"])):
         _exp = c.get("expires_at_ts")
         if _valid_ts(_exp):
             is_active = now_ts < float(_exp)
@@ -1663,7 +1911,7 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
             c.get("task_name", ""),
             c.get("holder_id", ""),
             c.get("claimed_at", ""),
-            c.get("expires_at", ""),
+            _display_expiry(_exp),
             status,
             files_str
         ]
@@ -1688,53 +1936,75 @@ def refresh_board_markdown(agent_dir: Path, locks_dir: Path):
     else:
         content += "| - | 当前无进行中任务 (所有任务锁已释放) | - | - | - | ⚪ 空闲 | - |\n"
 
-    write_file(board_file, content)
+    return content
+
+
+def refresh_board_markdown(agent_dir: Path, locks_dir: Path, *, snapshot=None):
+    """仅在内容变化时更新看板，保持旧版调用方传入缓存快照的约定。"""
+    claims, problems = read_task_claims_strict(locks_dir) if snapshot is None else (snapshot, [])
+    content = _render_board(claims, problems)
+    board_file = agent_dir / "任务认领表.md"
+    originals = {}
+    if _read_for_edit(board_file, originals) != content:
+        original = originals[board_file]
+        _replace_bytes(board_file, _encode_edit(content, original), expected=_digest(original))
+    return content
 
 
 def clean_stale_locks(root: Path) -> int:
     """清理超时超期的僵尸锁"""
-    _, locks_dir = get_agent_paths(root)
-    coordination_lock = FileMutex(locks_dir / "task_coordination.lock")
+    agent_dir, locks_dir = get_agent_paths(root)
     cleaned = 0
-    now_ts = time.time()
 
-    with coordination_lock:
-        for f in locks_dir.glob("task_*.json"):
+    with _coordination(locks_dir):
+        now_ts = time.time()
+        reg = agent_dir / "工作登记表.md"
+        with os.scandir(locks_dir) as entries:
+            targets = sorted(locks_dir / e.name for e in entries if Path(e.name).match("task_*.json"))
+        for f in targets:
             try:
-                data = json.loads(f.read_text(encoding="utf-8"))
+                _file_entry(f)
+                raw = f.read_bytes()
+                expected_lock = _digest(raw)
+                data = strict_json_load(raw.decode("utf-8-sig"))
                 if not isinstance(data, dict):
                     print("[!] 清理僵尸锁跳过（内容不是对象）：%s" % f, file=sys.stderr)
+                    continue
+                tid = data.get("task_id")
+                if (not isinstance(tid, str) or not _task_id_ok(tid)
+                        or os.path.normcase(f.name) != os.path.normcase(f"task_{tid}.json")):
+                    print(f"[!] 任务编号与文件名不符，保留原文件：{f}", file=sys.stderr)
                     continue
                 _raw_exp = data.get("expires_at_ts")
                 if _valid_ts(_raw_exp):
                     expires_at = float(_raw_exp)
+                elif "expires_at_ts" not in data and "lease_id" not in data:
+                    # 仅没有租约标识和时间戳的旧锁沿用按年龄兜底的约定。
+                    expires_at = f.stat().st_mtime + DEFAULT_LEASE_MINUTES * 60
                 else:
-                    # 字段缺失或不可解析时，**绝不能**当成「早已过期」。
-                    # 实测踩过：一个刚创建、只是缺该字段的锁被 gc 立刻删掉，
-                    # 还打印「已清理过期僵尸任务锁」—— 而它根本不是僵尸。
-                    # 这等于静默拆掉一个活跃任务的互斥保护，随后别的 Agent
-                    # 就能认领同一任务，正是本项目要杜绝的撞车。
-                    # 退回「按文件年龄 + 默认租约」判定：真的老的锁仍能回收，
-                    # 刚建的一定不会误删。
-                    try:
-                        expires_at = f.stat().st_mtime + DEFAULT_LEASE_MINUTES * 60
-                    except OSError:
-                        # 连 mtime 都取不到：不动它，留给人工（宁可留着阻塞，
-                        # 也不误删导致互斥失效）。
-                        continue
+                    # 损坏的有效期不能按默认 45 分钟回收，原本可能是数小时的长任务。
+                    print(f"[!] 无法判断租约期限，保留任务锁：{f}", file=sys.stderr)
+                    continue
 
                 if now_ts >= expires_at:
-                    tid = data.get("task_id")
                     holder = data.get("holder_id")
-                    f.unlink()
+                    originals = {}
+                    candidate = _ledger_lines(_read_for_edit(reg, originals))
+                    changed = _update_row(candidate, holder, tid,
+                                          {11: _format_expiry(expires_at), 12: "已过期"})
+                    changes = {reg: _register_text(candidate)} if changed else {}
+                    changes[f] = None
+                    _apply_changes(changes, expected_lock=expected_lock, originals=originals)
                     cleaned += 1
-                    print(f"[*] 已清理过期僵尸任务锁: [{tid}] (持有者: {holder})")
+                    print_text(f"[*] 已清理过期僵尸任务锁: [{tid}] (持有者: {holder})")
             except Exception as e:
                 # 不能静默（2026-10-01 修）：某个锁文件解析/删除失败就一声不吭，
                 # 那个锁会留在原地继续阻塞后续 Agent 的认领，而 cleaned 计数
                 # 让人以为"已经清理过了"。至少要让排障的人看到是哪个文件。
                 print("[!] 清理僵尸锁失败（该锁仍会阻塞后续认领）：%s  (%s: %s)"
                       % (f, type(e).__name__, e), file=sys.stderr)
+        if cleaned:
+            _refresh_after_commit(agent_dir, locks_dir)
     return cleaned
 
 
@@ -1742,12 +2012,12 @@ def clean_stale_locks(root: Path) -> int:
 # CLI 入口
 # ==============================================================================
 
-def main():
+def _dispatch():
     root_parser = argparse.ArgumentParser(add_help=False)
-    root_parser.add_argument("--root", default=None, help="工程根目录，默认当前目录")
+    root_parser.add_argument("--root", default=argparse.SUPPRESS, help="工程根目录，默认当前目录")
 
     parser = argparse.ArgumentParser(
-        description="NM-Skills 多 Agent 原子任务认领与互斥台账中枢 (v2.0)",
+        description="NM-Skills 多 Agent 任务认领、租约与台账",
         parents=[root_parser]
     )
 
@@ -1761,7 +2031,8 @@ def main():
     p_claim.add_argument("--files", default="", help="预估修改的文件列表 (逗号分隔)")
     p_claim.add_argument("--ttl", type=int, default=DEFAULT_LEASE_MINUTES,
                          help=f"租约有效时长分钟 (默认 {DEFAULT_LEASE_MINUTES})")
-    p_claim.add_argument("--force", action="store_true", help="强制抢占接管任务")
+    p_claim.add_argument("--force", action="store_true", help="确认原持有者已停止后接管，换发租约")
+    p_claim.add_argument("--json", action="store_true", help="只输出一份 JSON，成功时包含 lease_id")
     p_claim.add_argument("--lease", default="", help="续约已持有任务时必填（上次认领打印的 lease_id）")
 
     # 2. done 任务完成
@@ -1782,7 +2053,9 @@ def main():
     p_release.add_argument("--lease", default="", help="认领结果里的 lease_id（锁带租约时必填）")
 
     # 4. board 查看看板
-    subparsers.add_parser("board", parents=[root_parser], help="查看实时任务认领看板")
+    p_board = subparsers.add_parser("board", parents=[root_parser], help="查看实时任务认领看板")
+    p_board.add_argument("--refresh", action="store_true",
+                         help="同时更新已有工作区的任务认领表，内容相同则不写入")
 
     # 5. gc 清理僵尸锁
     subparsers.add_parser("gc", parents=[root_parser], help="清理超时过期僵尸任务锁")
@@ -1805,22 +2078,48 @@ def main():
     p_log.add_argument("--limit", type=int, default=15, help="显示行数 (默认 15)")
 
     args = parser.parse_args()
-    root = Path(args.root).resolve() if args.root else Path.cwd()
+    # CLI 只在已有工程中初始化台账。显式空路径也不能回退到当前目录。
+    # Python 调用者仍可通过 get_agent_paths() 准备尚未创建的项目。
+    raw_root = getattr(args, "root", None)
+    try:
+        if raw_root is not None and not raw_root.strip():
+            raise ValueError("empty root")
+        root = Path(raw_root).resolve(strict=True) if raw_root is not None else Path.cwd()
+        if not root.is_dir():
+            raise NotADirectoryError
+    except (OSError, RuntimeError, ValueError):
+        message = "请确认 --root 指向已存在、可访问的项目目录。新项目请先创建根目录。"
+        if args.action == "claim" and args.json:
+            print(json.dumps({"success": False, "status": "IO_ERROR", "message": message,
+                              "task_id": normalize_task_id(args.task_id, args.task)}, ensure_ascii=False))
+        else:
+            print(f"[!] {message}", file=sys.stderr)
+        sys.exit(4)
 
     if args.action == "claim":
-        res = claim_task_atomic(
-            root=root,
-            task_name=args.task,
-            client=args.client,
-            task_id=args.task_id,
-            files=args.files,
-            ttl_minutes=args.ttl,
-            force=args.force,
-            lease=getattr(args, "lease", ""),
-        )
-        if not res.get("success"):
+        # 可选模块即使打印提示，也不能把机器可读输出打断。
+        try:
+            with redirect_stdout(sys.stderr) if args.json else nullcontext():
+                res = claim_task_atomic(
+                    root=root, task_name=args.task, client=args.client, task_id=args.task_id,
+                    files=args.files, ttl_minutes=args.ttl, force=args.force,
+                    lease=args.lease, quiet=args.json,
+                )
+        except TimeoutError as exc:
+            if not args.json:
+                raise
+            res = {"success": False, "status": "COORDINATION_TIMEOUT",
+                   "task_id": normalize_task_id(args.task_id, args.task), "message": str(exc)}
+        if args.json:
+            payload = dict(res)
+            if res.get("success"):
+                payload.pop("message", None)
+            print(json.dumps(payload, ensure_ascii=False))
+        elif not res.get("success"):
             print(res.get("message"))
-            sys.exit(1)
+        if not res.get("success"):
+            uncertain = ("IO_ERROR", "FILE_CONFLICT_UNCONFIRMED", "COORDINATION_TIMEOUT")
+            sys.exit(4 if res.get("status") in uncertain else 1)
         sys.exit(0)
 
     elif args.action == "done":
@@ -1843,10 +2142,14 @@ def main():
         sys.exit(0 if ok else 1)
 
     elif args.action == "board":
-        agent_dir, locks_dir = get_agent_paths(root)
-        init_workspace_files(agent_dir)
-        refresh_board_markdown(agent_dir, locks_dir)
-        print(read_file(agent_dir / "任务认领表.md"))
+        agent_dir = root / AGENT_DIR_NAME
+        locks_dir = agent_dir / LOCKS_DIR_NAME
+        if args.refresh and _workspace_version(root, agent_dir, locks_dir) is not None:
+            with _coordination(locks_dir):
+                board = refresh_board_markdown(agent_dir, locks_dir)
+        else:
+            board = _render_board(*_read_tasks(root))
+        print(board)
         sys.exit(0)
 
     elif args.action == "gc":
@@ -1863,6 +2166,8 @@ def main():
         # 放行判定必须走严格口径：不能因为某个锁坏了就当成「没有这个锁」。
         # 退出码三态：0 = 确认无冲突；1 = 确定冲突；4 = 无法确认（复用既有的
         # 协同异常类别，与排他锁等待超时同一档——两者都意味着「没进成临界区」）。
+        if not _files(args.files):
+            p_check.error("--files 请至少提供一个文件名")
         res = check_file_conflicts_atomic(root=root, files=args.files, strict=True)
         if res.get("has_conflict"):
             print(f"⚠️ 检测到 {len(res['conflicts'])} 处文件占用冲突：")
@@ -1878,7 +2183,7 @@ def main():
             print("  处理：检查锁目录下的损坏锁；确认无人在用后可显式 gc 回收过期锁。"
                   "（本命令不会自动删除或清理任何锁）", file=sys.stderr)
             sys.exit(4)
-        print("✅ 检查通过：所选文件当前无任何 Agent 占用冲突，可安全编辑！")
+        print("✅ 检查通过：所选文件当前无占用冲突，实际占用请使用 claim。")
         sys.exit(0)
 
     elif args.action == "whoami":
@@ -1886,6 +2191,8 @@ def main():
         sys.exit(0)
 
     elif args.action == "log":
+        if args.limit <= 0:
+            p_log.error("--limit 必须是正整数")
         cmd_log(root=root, limit=args.limit)
         sys.exit(0)
 
@@ -1894,9 +2201,10 @@ def main():
         parser.print_help()
 
 
-if __name__ == "__main__":
+def main():
+    # 自动路由器以函数方式调用，也必须和直接运行脚本一样处理错误。
     try:
-        main()
+        _dispatch()
     except TimeoutError as _e:
         # 排他锁等待超时不该以裸 traceback 结束：使用者看到的是几十行堆栈，
         # 而真正该知道的三件事（是谁占着、占了多久、该怎么办）已经在异常的
@@ -1905,6 +2213,14 @@ if __name__ == "__main__":
         print("[!] 排他锁等待超时 —— 未能进入协同临界区。", file=sys.stderr)
         print(str(_e), file=sys.stderr)
         sys.exit(4)
+    except (OSError, ValueError, OverflowError) as exc:
+        print(f"[!] 无法完成协同操作，请核对工作目录和台账：{exc}", file=sys.stderr)
+        sys.exit(4)
     except KeyboardInterrupt:
         print("\n[!] 已中断。", file=sys.stderr)
         sys.exit(130)
+
+
+if __name__ == "__main__":
+    _sibling("runtime_io").configure_cli_streams(json_output="--json" in sys.argv[1:])
+    main()

@@ -3,20 +3,15 @@
 """
 db_sync.py — auto-skills 数据库存储与全链路自动落库引擎 (v3.0)
 ====================================================================
-功能：
-1. 支持 MySQL (如 MySQL 8.4) 与 SQLite 双模存储；
-2. 自动建表并维护四张核心表：
-   - `nm_tasks`: 多 Agent 任务排他认领记录与租约锁状态
-   - `nm_work_logs`: 任务执行完成详细工作日志与改动清单
-   - `skill_registry`: 公开与自安装私有技能台账与元数据
-   - `router_audit_logs`: 路由器意图路由判定与流水线调用轨迹
-   - `academic_references`: 参考文献与知识库引文数据
-3. 读写 `config/config.yaml` 或 `.evolution/config.yaml` 中的 `database` 字段；
-4. 提供 CLI 命令：
-   - `--test`：测试数据库连接与版本
-   - `--init-db`：初始化创建数据库表结构
-   - `--sync-all`：将当前本地 agent_word/、registry 与 router 记录全量同步存入数据库
-   - `--status`：查看数据库中记录概览
+按数据库配置选用 MySQL 或 SQLite。六条业务流覆盖任务认领、任务完成、技能台账、
+路由审计、工具执行和参考文献。补传回执单独保存，查询与预演不会触发补传。
+
+常用命令
+    --doctor                  检查配置、连接、熔断与积压
+    --status --strict         查询表计数，查询失败时返回非零
+    --sync-skills --dry-run   核对待同步技能范围
+    --init-db                 创建缺少的表
+    --flush-spool             尝试重放队列
 """
 
 import os
@@ -24,27 +19,38 @@ import re
 import sys
 import json
 import argparse
+import ast
+import hashlib
+import math
+import uuid
+import threading
+import tempfile
+import stat
 import contextlib
 import time
 from pathlib import Path
 from datetime import datetime
+from contextlib import closing
 from typing import Dict, List, Any, Optional
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 
-try:
+if __package__:
+    from . import config_manager
+    from .runtime_io import (
+        EvolutionRootError, checked_isolation_state, checked_jsonl_opener, configure_cli_streams, file_lock,
+        is_link_stat, log_db_error, print_text, strict_json_load, validate_evolution_root,
+    )
+else:
+    if str(SCRIPT_DIR) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SCRIPT_DIR for entry in sys.path):
+        sys.path.insert(0, str(SCRIPT_DIR))
     import config_manager
-except ImportError:
-    sys.path.insert(0, str(SCRIPT_DIR))
-    import config_manager
-
-from runtime_io import log_db_error
+    from runtime_io import (
+        EvolutionRootError, checked_isolation_state, checked_jsonl_opener, configure_cli_streams, file_lock,
+        is_link_stat, log_db_error, print_text, strict_json_load, validate_evolution_root,
+    )
 
 try:
     import pymysql
@@ -74,7 +80,7 @@ STREAM_TABLES = {
 # 2026-12 按评审意见补：此前 --sync-skills 失败、--cleanup-traces 连接失败、
 # --import-refs 抛异常都只会打印 [OK] 并返回 0。
 # ------------------------------------------------------------------------------
-_LAST_OP: Dict[str, Dict[str, Any]] = {}
+_LAST_OP = threading.local()
 OP_DONE = "done"
 OP_NOOP = "noop"
 OP_DISABLED = "disabled"
@@ -83,12 +89,12 @@ OP_FAILED = "failed"
 
 
 def _set_op_result(op: str, state: str, detail: str = "") -> None:
-    _LAST_OP[op] = {"state": state, "detail": detail}
+    vars(_LAST_OP)[op] = {"state": state, "detail": detail}
 
 
 def op_result(op: str) -> Dict[str, Any]:
-    """上一次操作的结果；没有记录就报 unknown，绝不默认成成功。"""
-    return _LAST_OP.get(op, {"state": "unknown", "detail": ""})
+    """本线程上一次操作的结果。没有记录时返回 unknown。"""
+    return dict(vars(_LAST_OP).get(op, {"state": "unknown", "detail": ""}))
 
 
 # 测试隔离闸门：测试脚本设这个环境变量指向一个临时 SQLite 文件后，本进程
@@ -156,41 +162,93 @@ def db_config() -> Dict[str, Any]:
             "sqlite_path": str(iso),
             "streams": {},
         }
-    cfg = config_manager.get_value("database", {}) or {}
-    return cfg if isinstance(cfg, dict) else {}
+    return _persistent_config()[0]
 
 
-def _isolation_active() -> bool:
-    """当前进程是否跑在隔离 SQLite 上（决定探测 SQL 用 MySQL 还是 SQLite 那套）。"""
+def _persistent_config() -> tuple[dict, str | None]:
+    """配置或部署身份失效时关闭旁路。不可回落到随安装包带来的旧连接。"""
     try:
-        return _isolation_path() is not None
-    except Exception:
-        return False
+        with config_manager.read_only_config(quiet=True):
+            local_only, issue = config_manager.deployment_write_scope()
+            if issue:
+                return {}, issue
+            cfg, issue = config_manager.read_value_status("database", {})
+            if issue or not isinstance(cfg, dict):
+                return {}, issue or "INVALID_DATABASE"
+            if local_only and not config_manager.copy_database_safe(cfg):
+                return {}, "UNSAFE_COPY_STORAGE"
+            return cfg, None
+    except (Exception, SystemExit):
+        return {}, "CONFIG_UNAVAILABLE"
+
+
+def _probe_sqlite_path() -> Optional[Path]:
+    """探测使用只读连接，路径解析与实际写入保持一致。"""
+    cfg = db_config()
+    if str(cfg.get("type", "mysql")).strip().lower() != "sqlite":
+        return None
+    return _sqlite_path(cfg)
+
+
+def _storage_path(path: Path, *, directory: bool = False) -> Path:
+    """允许尚未生成的本地文件，拒绝目录跳转、设备和共享同一文件的其他入口。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    valid = (stat.S_ISDIR(info.st_mode) if directory
+             else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    if is_link_stat(info) or not valid:
+        raise OSError("数据库和运行状态需要独立的普通文件与目录")
+    return path
+
+
+def _sqlite_path(cfg: Dict[str, Any]) -> Path:
+    custom = str(cfg.get("sqlite_path") or "").strip()
+    path = Path(custom) if custom else Path(".evolution") / "auto_skills.db"
+    if not path.is_absolute():
+        path = SKILL_ROOT / path
+    root = SKILL_ROOT / ".evolution"
+    if path.is_relative_to(root):
+        relative = path.relative_to(root)
+        if ".." in relative.parts or not relative.parts:
+            raise OSError("请使用私有目录内的数据库文件或显式指定外部位置")
+        path = _evolution_dir()
+        for part in relative.parts[:-1]:
+            path = _storage_path(path / part, directory=True)
+        path /= relative.name
+    else:
+        _storage_path(path.parent, directory=True)
+    _storage_path(path)
+    for suffix in ("-journal", "-wal", "-shm"):
+        _storage_path(Path(str(path) + suffix))
+    return path
+
+
+def _enabled(value: Any) -> bool:
+    """只有显式开启值才生效。配置中带引号的 "false" 同样关闭。"""
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "yes", "on", "1"}
+    return value is True or (type(value) is int and value == 1)
+
+
+def _configured(cfg) -> bool:
+    return (isinstance(cfg, dict) and bool(cfg) and _enabled(cfg.get("enabled", True)) and
+            str(cfg.get("type", "mysql")).strip().lower() in {"mysql", "sqlite"})
 
 
 def is_db_enabled() -> bool:
-    """总开关：database.enabled=false 或 database.type=disabled 时，任何表都不写。"""
-    cfg = db_config()
-    val = cfg.get("enabled", True)
-    if val is None:
-        val = True
-    if not val:
-        return False
-    return str(cfg.get("type", "mysql")).strip().lower() != "disabled"
+    """空配置或显式关闭时停用。老版非空配置可以省略 enabled。"""
+    return _configured(db_config())
 
 
 def is_stream_enabled(stream: str) -> bool:
-    """分项开关：database.streams.<name>=false 可单独关掉一类落库。
-
-    未配置的项一律按开启处理（保证旧配置文件行为不变）。
-    """
-    if not is_db_enabled():
+    """未列出的项保持历史默认值，有显式值时按开关解析。"""
+    cfg = db_config()
+    if not _configured(cfg):
         return False
-    streams = db_config().get("streams") or {}
-    if not isinstance(streams, dict):
-        return True
-    val = streams.get(stream, True)
-    return True if val is None else bool(val)
+    streams = cfg.get("streams", {})
+    return isinstance(streams, dict) and _enabled(streams.get(stream, True))
 
 
 def _resolve_password(cfg: Dict[str, Any]) -> str:
@@ -229,7 +287,7 @@ def _resolve_password(cfg: Dict[str, Any]) -> str:
 
 
 # ==============================================================================
-# SQLite 方言适配（只服务测试隔离替身，见 _get_db_connection_raw 的 else 分支）
+# SQLite 方言适配（本机及隔离测试共用）
 # ==============================================================================
 #
 # 为什么要把方言差异收在连接层：落库 SQL 全库只有一份（写的是 pymysql 方言）。
@@ -305,10 +363,6 @@ def _sqlite_adapt_ddl(sql: str) -> List[str]:
     return ["CREATE TABLE IF NOT EXISTS %s (%s);" % (table, body)] + indexes
 
 
-# 隔离库 schema 就绪缓存：sqlite 文件路径 -> 已确认建表。
-# 取连接是热路径，没必要每次都查 sqlite_master。
-_SCHEMA_READY = set()
-
 #: 全部落库表名（由 STREAM_TABLES 推导，避免两处清单各自漂移）
 _TABLE_NAMES = tuple(sorted(set(STREAM_TABLES.values())))
 
@@ -330,6 +384,12 @@ _COL_MAXLEN = {
 }
 
 
+def _notice(message: str, *, file=None) -> None:
+    """进度消息不能让已经提交的操作被误判为失败，也不能阻断失败事件入队。"""
+    with contextlib.suppress(OSError, ValueError):
+        print_text(message, file=file)
+
+
 def _fit(col: str, value):
     """按目标列宽截断文本；超宽时往 stderr 留痕（stdout 是给调用方读的 JSON 通道）。"""
     if not isinstance(value, str):
@@ -337,13 +397,12 @@ def _fit(col: str, value):
     limit = _COL_MAXLEN.get(col)
     if not limit or len(value) <= limit:
         return value
-    print(f"[!] {col} 超列宽 {limit}，已截断 {len(value)}→{limit}"
-          f"（完整值见 spool/dead 备份）", file=sys.stderr)
+    _notice(f"[!] {col} 超列宽 {limit}，已截断 {len(value)}→{limit}", file=sys.stderr)
     return value[:limit]
 
 
 def _ensure_isolated_schema(conn, sqlite_file: Path) -> None:
-    """隔离库缺表就补建（只服务 AUTO_SKILLS_DB_ISOLATE 的 sqlite 连接）。
+    """本机 SQLite 及隔离测试建连时补齐表。
 
     为什么兜底放在连接层，而不是让每个测试自己 init：
     ``AUTO_SKILLS_DB_ISOLATE`` 是环境变量，会被子进程原样继承；但子进程里没有
@@ -356,11 +415,8 @@ def _ensure_isolated_schema(conn, sqlite_file: Path) -> None:
 
     失败必须抛出（不吞）：隔离库没就绪时，「写库成功」类断言全是假的。
     """
-    key = str(sqlite_file)
-    if key in _SCHEMA_READY:
-        return
-    # 先占位再建表：init_database_tables() 内部会再取一次连接，不留占位会递归。
-    _SCHEMA_READY.add(key)
+    # 文件可在同一路径被轮换。仅在取得新连接时核实一次，复用连接不重复建表。
+    # 在当前连接建表，避免递归取连接，在表还没建好时就提前触发队列补传。
     try:
         cur = conn.cursor()
         try:
@@ -368,17 +424,61 @@ def _ensure_isolated_schema(conn, sqlite_file: Path) -> None:
             have = {str(row[0]) for row in cur.fetchall()}
         finally:
             cur.close()
-        missing = [n for n in _TABLE_NAMES if n not in have]
+        missing = [n for n in (*_TABLE_NAMES, "db_replay_receipts") if n not in have]
         if missing:
-            init_database_tables(verbose=False)
-            print("[iso] 隔离库补建缺失表：%s -> %s"
+            _create_tables(conn, is_mysql=False)
+            _notice("[iso] 隔离库补建缺失表：%s -> %s"
                   % (",".join(missing), sqlite_file), file=sys.stderr)
     except BaseException:
-        _SCHEMA_READY.discard(key)      # 失败不留「已就绪」的假标记
+        conn.close()
         raise
 
 
-def _get_db_connection_raw(timeout: int = 8):
+class _SnapshotBusy(OSError):
+    """The local read-only probe cannot certify a stable, self-contained SQLite file."""
+
+
+def _sqlite_probe(path: Path):
+    """只检查静止的单文件快照，不在工作目录生成 WAL 或更新共享内存。
+
+    SQLite 的 mode=ro 仍可能创建 -wal 和 -shm。immutable 连接不读取外部日志，
+    因此只有检查前后都没有日志且主文件未变化，才能使用本次读取结果。
+    """
+    import sqlite3
+
+    def snapshot():
+        for suffix in ("-journal", "-wal", "-shm"):
+            try:
+                Path(str(path) + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise _SnapshotBusy
+        row = _storage_path(path).lstat()
+        return row.st_dev, row.st_ino, row.st_size, row.st_mtime_ns, row.st_ctime_ns
+
+    before = snapshot()
+
+    class _Probe(sqlite3.Connection):
+        finished = False
+
+        def close(self):
+            super().close()
+            if not self.finished:
+                self.finished = True
+                if snapshot() != before:
+                    raise _SnapshotBusy
+
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, factory=_Probe)
+    try:
+        # sqlite_version() 只查询引擎，不能确认指定文件是可读的数据库。
+        conn.execute("PRAGMA schema_version").fetchone()
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _get_db_connection_raw(timeout: int = 8, *, read_only: bool = False):
     """
     根据配置获取数据库连接对象。
 
@@ -391,12 +491,12 @@ def _get_db_connection_raw(timeout: int = 8):
             "调用方应先判断 is_stream_enabled()，不要直接连库。"
         )
     db_cfg = db_config()
-    db_type = db_cfg.get("type", "mysql").lower()
+    db_type = str(db_cfg.get("type", "mysql")).strip().lower()
 
     if db_type == "mysql":
         if not pymysql:
             raise RuntimeError("未安装 pymysql 驱动，请先运行: pip install pymysql cryptography")
-        
+
         # 刻意不写默认值：配置缺失就报错，绝不静默连到某个账号上。
         host = str(db_cfg.get("host") or "").strip()
         port = int(db_cfg.get("port") or 3306)
@@ -408,47 +508,24 @@ def _get_db_connection_raw(timeout: int = 8):
                 "数据库未配置完整：config/config.yaml 的 database 段需要 host 与 user"
             )
 
-        # 先尝试连指定数据库，不存在则先建
+        if not dbname or len(dbname) > 64 or any(ord(char) < 32 for char in dbname):
+            raise ValueError("database.dbname 无效")
+        options = dict(host=host, port=port, user=user, password=password,
+                       charset="utf8mb4", connect_timeout=timeout,
+                       read_timeout=timeout, write_timeout=timeout, autocommit=True)
         try:
-            conn = pymysql.connect(
-                host=host,
-                port=port,
-                user=user,
-                password=password,
-                database=dbname,
-                charset="utf8mb4",
-                connect_timeout=timeout,
-                autocommit=True
-            )
-            return conn
-        except pymysql.err.OperationalError as e:
-            # 1049: Unknown database
-            if e.args[0] == 1049:
-                temp_conn = pymysql.connect(
-                    host=host, port=port, user=user, password=password,
-                    charset="utf8mb4", connect_timeout=timeout, autocommit=True
-                )
-                with temp_conn.cursor() as cur:
-                    cur.execute(f"CREATE DATABASE IF NOT EXISTS `{dbname}` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
-                temp_conn.close()
-                return pymysql.connect(
-                    host=host, port=port, user=user, password=password,
-                    database=dbname, charset="utf8mb4", connect_timeout=timeout, autocommit=True
-                )
-            raise e
-    else:
-        # SQLite 模式 —— **只作测试隔离替身**（AUTO_SKILLS_DB_ISOLATE），不是
-        # 生产存储选项。它必须真能把行写进库，否则「测试隔离真的生效」是假象。
-        #
-        # 2026-11-12 之前这段一行都写不进库，原因有三个、彼此独立：
-        #   ① 占位符：全库 SQL 写的是 pymysql 的 %s，sqlite3 只认 ?；
-        #   ② 方言：ON DUPLICATE KEY UPDATE / VALUES(`col`) / AUTO_INCREMENT /
-        #      ENGINE= / 表内 KEY 索引，sqlite3 全都不接受；
-        #   ③ 事务：sqlite3 默认开隐式事务，而全库没有一处 commit()——
-        #      close() 时整笔回滚，可连接本身是「成功」的。
-        # 三者叠加、异常又被上层 except 吞进 dead.jsonl，症状就是「配了 sqlite、
-        # 库里始终零行」。现在 ①② 收在连接层（_sqlite_adapt_sql），③ 用
-        # isolation_level=None（对应 pymysql 的 autocommit=True）。
+            return pymysql.connect(database=dbname, **options)
+        except pymysql.err.OperationalError as exc:
+            if read_only or not exc.args or exc.args[0] != 1049:
+                raise
+            # 仅写入流程可以在首次连接时建库。标识符按 MySQL 反引号规则引用。
+            quoted = dbname.replace(chr(96), chr(96) * 2)
+            with closing(pymysql.connect(**options)) as temp_conn, temp_conn.cursor() as cur:
+                cur.execute(f"CREATE DATABASE IF NOT EXISTS `{quoted}` "
+                            "DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+            return pymysql.connect(database=dbname, **options)
+    elif db_type == "sqlite":
+        # SQLite 与 MySQL 一样默认单语句自动提交，多步操作显式开启事务。
         import sqlite3
 
         class _CursorCtx:
@@ -484,6 +561,9 @@ def _get_db_connection_raw(timeout: int = 8):
                 return getattr(self._c, name)
 
         class _SqliteConnection(sqlite3.Connection):
+            def begin(self):
+                self.execute("BEGIN")
+
             def cursor(self, *args, **kwargs):
                 return _CursorCtx(super().cursor(*args, **kwargs))
 
@@ -497,20 +577,17 @@ def _get_db_connection_raw(timeout: int = 8):
                 """
                 return None
 
-        custom = str(db_cfg.get("sqlite_path") or "").strip()
-        sqlite_file = Path(custom) if custom else (SKILL_ROOT / ".evolution" / "auto_skills.db")
-        if not sqlite_file.is_absolute():
-            sqlite_file = SKILL_ROOT / sqlite_file
+        sqlite_file = _sqlite_path(db_cfg)
+        if read_only:
+            # 不初始化架构，不创建文件。URI 转义保护文件名中的空格、问号与井号。
+            return _sqlite_probe(sqlite_file)
         sqlite_file.parent.mkdir(parents=True, exist_ok=True)
-        # isolation_level=None 关掉 sqlite3 的隐式事务，等价于 pymysql 的
-        # autocommit=True。全库落库代码从不调 commit()（MySQL 那边不需要），
-        # 所以这一项不是性能调优而是**正确性前提**：留着隐式事务，close() 会把
-        # 整笔写入回滚，而调用方拿到的仍是「成功」。
         conn = sqlite3.connect(str(sqlite_file), factory=_SqliteConnection,
                                isolation_level=None)
         # 隔离库的建表由连接层兜底：子进程只继承环境变量，没人调 init。
         _ensure_isolated_schema(conn, sqlite_file)
         return conn
+    raise ValueError("database.type 仅支持 mysql、sqlite 或 disabled")
 
 
 def init_database_tables(verbose: bool = True):
@@ -519,10 +596,26 @@ def init_database_tables(verbose: bool = True):
     ``verbose=False`` 供隔离库兜底路径使用：那里由连接层调用，多打一行
     stdout 会污染 CLI 输出（agent 读的是 stdout，JSON 结果就打在它上面）。
     """
-    conn = get_db_connection()
-    is_mysql = hasattr(conn, "server_version") or "pymysql" in str(type(conn))
+    # 不在建表之前消费尚未补传的记录。
+    with closing(_get_db_connection_raw()) as conn:
+        _create_tables(conn, is_mysql=hasattr(conn, "server_version") or "pymysql" in str(type(conn)))
+    if verbose:
+        _notice("[OK] 数据库表结构初始化/验证完成 "
+              "(nm_tasks, nm_work_logs, tool_execution_traces, skill_registry, "
+              "router_audit_logs, academic_references, db_replay_receipts)！")
+    return True
 
+
+def _create_tables(conn, *, is_mysql: bool) -> None:
+    """只用传入的连接建表，不运行连接池、健康状态或补传逻辑。"""
     tables_sql = [
+        # 回执仅存随机事件与负载的组合摘要，队列确认持久化后即可清理。
+        """
+        CREATE TABLE IF NOT EXISTS `db_replay_receipts` (
+            `event_key` CHAR(64) PRIMARY KEY,
+            `created_at` DATETIME DEFAULT CURRENT_TIMESTAMP
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+        """,
         # 1. nm_tasks: 多 Agent 认领与排他锁表
         """
         CREATE TABLE IF NOT EXISTS `nm_tasks` (
@@ -654,106 +747,243 @@ def init_database_tables(verbose: bool = True):
                 for stmt in _sqlite_adapt_ddl(sql):
                     cur.execute(stmt)
 
-    conn.close()
-    if verbose:
-        print("[OK] 数据库表结构初始化/验证完成 "
-              "(nm_tasks, nm_work_logs, tool_execution_traces, skill_registry, "
-              "router_audit_logs, academic_references)！")
-    return True
-
 
 # ==============================================================================
 # 自动落库 API
 # ==============================================================================
 
-def record_task_claim_db(claim_info: Dict[str, Any], project_root: str = "") -> bool:
-    """自动将认领锁信息存入/更新到数据库"""
-    if not is_stream_enabled("task_claim"):
-        return False
-    try:
-        conn = get_db_connection()
-        sql = """
-        INSERT INTO `nm_tasks`
-            (`task_id`, `task_name`, `holder_id`, `client`, `status`, `claimed_at`, `expires_at`, `expires_at_ts`, `files_involved`, `project_root`)
-        VALUES
-            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-            `task_name`=VALUES(`task_name`),
-            `holder_id`=VALUES(`holder_id`),
-            `client`=VALUES(`client`),
-            `status`=VALUES(`status`),
-            `claimed_at`=VALUES(`claimed_at`),
-            `expires_at`=VALUES(`expires_at`),
-            `expires_at_ts`=VALUES(`expires_at_ts`),
-            `files_involved`=VALUES(`files_involved`),
-            `project_root`=VALUES(`project_root`);
-        """
-        files_str = json.dumps(claim_info.get("files", []), ensure_ascii=False)
-        with conn.cursor() as cur:
-            cur.execute(sql, (
-                claim_info.get("task_id"),
-                _fit("task_name", claim_info.get("task_name")),
-                _fit("holder_id", claim_info.get("holder_id")),
-                _fit("client", claim_info.get("client")),
-                _fit("status", claim_info.get("status", "IN_PROGRESS")),
-                claim_info.get("claimed_at"),
-                claim_info.get("expires_at"),
-                claim_info.get("expires_at_ts", 0),
-                files_str,
-                _fit("project_root", str(project_root))
-            ))
-        conn.close()
+def _reserve_delivery(conn, key: str) -> bool:
+    """在业务写入的同一事务中确认投递。队列重写失败后可以安全重试。"""
+    with conn.cursor() as cur:
+        try:
+            cur.execute("SELECT 1 FROM db_replay_receipts WHERE event_key=%s", (key,))
+        except Exception as exc:
+            if not (exc.args and exc.args[0] == 1146):
+                raise
+            # 旧 MySQL 用户可能没有 DDL 权限。只在显式初始化时添加表。
+            if not _REPLAY_GUARD.get("legacy"):
+                _notice("[!] 未发现补传回执表，本次保留旧版重试行为。"
+                      "请运行 db_sync.py --init-db 以启用事务去重。", file=sys.stderr)
+                _REPLAY_GUARD["legacy"] = True
+            return True
+        if cur.fetchone() is not None:
+            return False
+        cur.execute("INSERT INTO db_replay_receipts (event_key) VALUES (%s)", (key,))
         return True
+
+
+@contextlib.contextmanager
+def _write_connection(*, stream: str = "", atomic: bool = False):
+    """多步操作和补传使用事务。已确认的事件返回 None，异常连接直接丢弃。"""
+    delivery = _REPLAY_GUARD.get("delivery")
+    key = delivery[1] if delivery and delivery[0] == stream else None
+    atomic = atomic or key is not None
+    conn = get_db_connection()
+    try:
+        if atomic:
+            conn.begin()
+        pending = key is None or _reserve_delivery(conn, key)
+        yield conn if pending else None
+        if atomic:
+            conn.commit()
+        if key is not None and not _REPLAY_GUARD.get("legacy"):
+            _REPLAY_GUARD["confirmed"].append(key)
+    except BaseException:
+        if atomic:
+            with contextlib.suppress(Exception):
+                conn.rollback()
+        with contextlib.suppress(Exception):
+            if isinstance(conn, _PooledConnection):
+                conn.really_close()
+            else:
+                conn.close()
+        raise
+    else:
+        conn.close()
+
+
+def _task_identity(column: str, value):
+    """标识列过长时保留可读前缀和全串摘要，避免相同前缀的路径或成员混为一人。"""
+    limit = _COL_MAXLEN[column]
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    tail = hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+    _notice(f"[!] {column} 超过 {limit} 字符，使用前缀和摘要标识。", file=sys.stderr)
+    return value[:limit - len(tail) - 1] + "~" + tail
+
+
+def _store_claim(conn, claim: dict, project: str, action: str) -> bool:
+    """先插入或锁住原记录，再在同一事务内核对归属。业务锁始终以项目文件为准。"""
+    task = claim["task_id"]
+    holder = _task_identity("holder_id", claim["holder_id"])
+    started = claim["claimed_at"]
+    expiry = claim.get("expires_at_ts", 0)
+    status = "RELEASED" if action == "release" else _fit("status", claim.get("status", "IN_PROGRESS"))
+    name = _fit("task_name", claim.get("task_name"))
+    client = _fit("client", claim.get("client"))
+    files = json.dumps(claim.get("files", []), ensure_ascii=False)
+    replay = bool(_REPLAY_GUARD.get("delivery"))
+    mysql = hasattr(conn, "server_version")
+    # 在主键存在时不覆盖任何字段。MySQL 锁定已有行，SQLite 获得写锁。
+    insert = ("INSERT INTO nm_tasks (task_id,task_name,holder_id,client,status,claimed_at,"
+              "expires_at,expires_at_ts,files_involved,project_root) "
+              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ")
+    insert += "ON DUPLICATE KEY UPDATE id=id" if mysql else "ON CONFLICT(task_id) DO NOTHING"
+    with conn.cursor() as cur:
+        cur.execute(insert, (task, name, holder, client, status, started, claim["expires_at"], expiry, files, project))
+        created = cur.rowcount == 1
+        if not created:
+            cur.execute("SELECT task_id,project_root,holder_id,claimed_at,expires_at_ts,status "
+                        "FROM nm_tasks WHERE task_id=%s" + (" FOR UPDATE" if mysql else ""), (task,))
+            old_task, root, owner, claimed, previous_expiry, previous_status = cur.fetchone()
+            if old_task != task or (root or "") != project:
+                _notice("[!] 任务编号与已有项目登记冲突，已保留现有状态。请为项目使用唯一任务编号。", file=sys.stderr)
+                # 旧队列中的永久冲突应确认消费，避免反复写入。
+                return replay
+            start = datetime.fromisoformat(str(started))
+            previous_start = datetime.fromisoformat(str(claimed))
+            same = previous_start == start and owner == holder
+            # 同一秒可能多次接管，各客户端的编号分别递增，不能按编号排序。
+            # 旧版直接调用允许显式替换。旧队列没有交接证据时保留在任者。
+            prior = claim.get("previous_holder_ids")
+            successor = not replay
+            if "previous_holder_ids" in claim:
+                successor = isinstance(prior, list) and any(
+                    isinstance(item, str) and _task_identity("holder_id", item) == owner for item in prior
+                )
+            if (previous_start > start
+                    or (action != "claim" and not same and not isinstance(prior, list))
+                    or (previous_start == start and owner != holder and not successor)
+                    or (same and previous_status in ("COMPLETED", "RELEASED"))
+                    or (same and action != "release" and float(previous_expiry) > float(expiry))):
+                if replay:
+                    _notice("[SKIP] 迟到的认领与当前登记不符，已保留现有状态。", file=sys.stderr)
+                return True
+            if not same:
+                # 同一轮的续期或释放可能先于积压认领到达。交接可核实时一并更新持有者。
+                action = "claim"
+        if created or replay or action == "claim":
+            # 本机先落锁、再在锁外登记。完成可能早于初次认领，也可能早于补传。
+            cur.execute("SELECT 1 FROM nm_work_logs WHERE task_id=%s AND HEX(task_id)=HEX(%s) "
+                        "AND HEX(agent_id)=HEX(%s) AND HEX(COALESCE(project_root,''))=HEX(%s) "
+                        "AND status='COMPLETED' AND done_time >= %s LIMIT 1",
+                        (task, task, holder, project, started))
+            if cur.fetchone() is not None:
+                status = "COMPLETED"
+        if created:
+            if status == "COMPLETED":
+                cur.execute("UPDATE nm_tasks SET status='COMPLETED' WHERE task_id=%s", (task,))
+        elif action == "release":
+            cur.execute("UPDATE nm_tasks SET status=%s WHERE task_id=%s", (status, task))
+        elif action == "renew":
+            cur.execute("UPDATE nm_tasks SET status=%s,expires_at=%s,expires_at_ts=%s WHERE task_id=%s",
+                        (status, claim["expires_at"], expiry, task))
+        else:
+            cur.execute("UPDATE nm_tasks SET task_name=%s,holder_id=%s,client=%s,status=%s,"
+                        "claimed_at=%s,expires_at=%s,expires_at_ts=%s,files_involved=%s WHERE task_id=%s",
+                        (name, holder, client, status, started, claim["expires_at"], expiry, files, task))
+    return True
+
+
+def record_task_claim_db(claim_info: Dict[str, Any], project_root: str = "", *, action: str = "claim") -> bool:
+    """登记认领、续期或释放。只允许传送台账字段，租约凭据不得进入离线队列。"""
+    if not is_stream_enabled("task_claim") or action not in ("claim", "renew", "release"):
+        return False
+    keys = ("task_id", "task_name", "holder_id", "client", "status", "claimed_at", "expires_at",
+            "expires_at_ts", "files", "previous_holder_ids")
+    if not isinstance(claim_info, dict):
+        return False
+    payload = {key: claim_info[key] for key in keys if key in claim_info}
+    try:
+        with _write_connection(stream="task_claim", atomic=True) as conn:
+            if conn is None:
+                return True
+            project = _task_identity("project_root", str(project_root))
+            return _store_claim(conn, payload, project, action)
     except Exception as e:
-        print(f"[!] 自动落库 nm_tasks 提示: {e}", file=sys.stderr)
+        _notice(f"[!] 自动落库 nm_tasks 提示: {_error_label(e)}", file=sys.stderr)
         _spool_on_failure("task_claim", "record_task_claim_db",
-                          (claim_info, project_root), {}, e)
+                          (payload, project_root), {"action": action} if action != "claim" else {}, e)
         return False
 
 
 def record_task_done_db(done_info: Dict[str, Any], project_root: str = "") -> bool:
     """自动将任务完成与日志存入数据库"""
-    if not is_stream_enabled("task_done"):
+    if not is_stream_enabled("task_done") or not isinstance(done_info, dict):
         return False
+    keys = ("task_id", "holder_id", "client", "task_name", "changes", "api", "files", "skills",
+            "mcps", "tools", "start_time", "claimed_at", "done_time", "journal")
+    done_info = {key: done_info[key] for key in keys if key in done_info}
     try:
-        conn = get_db_connection()
-        tid = done_info.get("task_id")
-        # 1. 更新 nm_tasks 状态为 COMPLETED
-        with conn.cursor() as cur:
-            cur.execute("UPDATE `nm_tasks` SET `status`='COMPLETED' WHERE `task_id`=%s", (tid,))
-            
-            # 2. 写入 nm_work_logs
-            sql = """
-            INSERT INTO `nm_work_logs`
-                (`task_id`, `agent_id`, `client`, `task_name`, `changes_summary`, `api_changes`, `files_modified`,
-                 `skills_used`, `mcps_used`, `tools_called`, `start_time`, `done_time`, `status`, `raw_journal`, `project_root`)
-            VALUES
-                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-            """
-            cur.execute(sql, (
-                tid,
-                _fit("holder_id", done_info.get("holder_id", "NM-AUTO")),
-                _fit("client", done_info.get("client", "CODE")),
-                _fit("task_name", done_info.get("task_name", tid)),
-                done_info.get("changes", ""),
-                done_info.get("api", ""),
-                done_info.get("files", ""),
-                _fit("skills_used", done_info.get("skills", "nm-skills")),
-                _fit("mcps_used", done_info.get("mcps", "")),
-                _fit("tools_called", done_info.get("tools", "")),
-                done_info.get("start_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                done_info.get("done_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-                "COMPLETED",
-                done_info.get("journal", ""),
-                _fit("project_root", str(project_root))
-            ))
-        conn.close()
+        with _write_connection(stream="task_done", atomic=True) as conn:
+            if conn is None:
+                return True
+            tid = done_info.get("task_id")
+            # 旧任务的日志仍需保留，但不能将已接管的任务或其他项目结案。
+            project = _task_identity("project_root", str(project_root))
+            holder = _task_identity("holder_id", done_info.get("holder_id"))
+            started = done_info.get("start_time", done_info.get("claimed_at"))
+            with conn.cursor() as cur:
+                # 项目路径与持有者按原始字节核对，避免 MySQL 默认排序规则忽略大小写。
+                update = ("UPDATE nm_tasks SET status='COMPLETED' WHERE task_id=%s "
+                          "AND HEX(task_id)=HEX(%s) AND HEX(COALESCE(project_root,''))=HEX(%s) "
+                          "AND status='IN_PROGRESS'")
+                params = [tid, tid, project]
+                if holder:
+                    update += " AND HEX(holder_id)=HEX(%s)"
+                    params.append(holder)
+                if started:
+                    update += " AND claimed_at=%s"
+                    params.append(started)
+                elif done_info.get("done_time"):
+                    update += " AND claimed_at<=%s"
+                    params.append(done_info["done_time"])
+                if holder or not _REPLAY_GUARD.get("delivery"):
+                    # 兼容直接调用的旧接口。积压里缺少持有者时只保存日志。
+                    cur.execute(update, tuple(params))
+
+                # 2. 写入 nm_work_logs
+                sql = """
+                INSERT INTO `nm_work_logs`
+                    (`task_id`, `agent_id`, `client`, `task_name`, `changes_summary`, `api_changes`, `files_modified`,
+                     `skills_used`, `mcps_used`, `tools_called`, `start_time`, `done_time`, `status`, `raw_journal`, `project_root`)
+                VALUES
+                    (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+                """
+                cur.execute(sql, (
+                    tid,
+                    holder or "NM-AUTO",
+                    _fit("client", done_info.get("client", "CODE")),
+                    _fit("task_name", done_info.get("task_name", tid)),
+                    done_info.get("changes", ""),
+                    done_info.get("api", ""),
+                    done_info.get("files", ""),
+                    _fit("skills_used", done_info.get("skills", "nm-skills")),
+                    _fit("mcps_used", done_info.get("mcps", "")),
+                    _fit("tools_called", done_info.get("tools", "")),
+                    started,
+                    done_info.get("done_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                    "COMPLETED",
+                    done_info.get("journal", ""),
+                    project
+                ))
         return True
     except Exception as e:
-        print(f"[!] 自动落库 nm_work_logs 提示: {e}", file=sys.stderr)
+        _notice(f"[!] 自动落库 nm_work_logs 提示: {_error_label(e)}", file=sys.stderr)
         _spool_on_failure("task_done", "record_task_done_db",
                           (done_info, project_root), {}, e)
         return False
+
+
+def _error_label(exc: BaseException) -> str:
+    """驱动异常可能含地址、账号、SQL 和绑定值。保留类型及可供排查的错误号。"""
+    if isinstance(exc, _SnapshotBusy):
+        return "SQLite 有 WAL、回滚日志或并发变更，请等待数据库空闲后重试，勿删除日志"
+    number = exc.args[0] if exc.args and type(exc.args[0]) is int else None
+    name = type(exc).__name__
+    if number is not None and 0 <= number <= 99999:
+        return f"{name} ({number})"
+    return name
 
 
 def _log_db_error(where: str, exc: BaseException) -> None:
@@ -766,7 +996,7 @@ def _log_db_error(where: str, exc: BaseException) -> None:
     读 stdout），但失败可追溯。
     """
     # 隔离时日志与临时库的状态文件同目录。
-    log_db_error(where, exc, _state_dir)
+    log_db_error(where, RuntimeError(_error_label(exc)), _state_dir)
 
 
 @contextlib.contextmanager
@@ -837,41 +1067,47 @@ def record_tool_trace_db(
     if not is_stream_enabled("tool_trace"):
         return False
 
+    # 旧队列没有额外标志。重放时也按当前配置处理自动派发，显式 trace 保持原约定。
+    if (skill_name == "auto-skills" and tool_name == "auto_router" and action == "route_dispatch"
+            and db_config().get("capture_route_context") is not True):
+        user_query = project_root = output_summary = error_message = lessons_learned = ""
+        mode = input_params.get("mode") if isinstance(input_params, dict) else None
+        input_params = {"mode": mode} if mode in ("auto", "fast", "full", "find") else None
+
     # 首次或按配置执行 30 天超期数据滚动清理
-    if config_manager.get_value("database.auto_cleanup_expired_traces", True):
+    if _enabled(config_manager.get_value("database.auto_cleanup_expired_traces", True)):
         try:
             cleanup_expired_traces(days=config_manager.get_value("database.retention_days", 30))
         except Exception:
             pass
 
-    import uuid
     trace_id = f"TR-{int(time.time())}-{uuid.uuid4().hex[:6].upper()}"
 
     try:
-        conn = get_db_connection()
-        sql = """
-        INSERT INTO `tool_execution_traces`
-            (`trace_id`, `task_id`, `agent_name`, `client`, `user_query`, `stage`,
-             `skill_name`, `tool_name`, `action`, `input_params`, `output_summary`,
-             `status`, `error_message`, `duration_ms`, `lessons_learned`, `project_root`)
-        VALUES
-            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
-        """
-        params_json = json.dumps(input_params, ensure_ascii=False) if input_params is not None else None
-        with conn.cursor() as cur:
-            cur.execute(sql, (
-                trace_id, task_id, "auto-skills", client, user_query[:1000] if user_query else "",
-                stage, skill_name, tool_name, action, params_json,
-                output_summary[:2000] if output_summary else "",
-                status, error_message[:1000] if error_message else "",
-                duration_ms, lessons_learned[:1000] if lessons_learned else "",
-                str(project_root)
-            ))
-        conn.close()
+        with _write_connection(stream="tool_trace") as conn:
+            if conn is None:
+                return True
+            sql = """
+            INSERT INTO `tool_execution_traces`
+                (`trace_id`, `task_id`, `agent_name`, `client`, `user_query`, `stage`,
+                 `skill_name`, `tool_name`, `action`, `input_params`, `output_summary`,
+                 `status`, `error_message`, `duration_ms`, `lessons_learned`, `project_root`)
+            VALUES
+                (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+            """
+            params_json = json.dumps(input_params, ensure_ascii=False) if input_params is not None else None
+            with conn.cursor() as cur:
+                cur.execute(sql, (
+                    trace_id, task_id, "auto-skills", client, user_query[:1000] if user_query else "",
+                    stage, skill_name, tool_name, action, params_json,
+                    output_summary[:2000] if output_summary else "",
+                    status, error_message[:1000] if error_message else "",
+                    duration_ms, lessons_learned[:1000] if lessons_learned else "",
+                    str(project_root)
+                ))
         return True
     except Exception as e:
         # 不打断工具链主执行，但必须留痕（见 _log_db_error）
-        _log_db_error("record_tool_trace_db", e)
         _spool_on_failure("tool_trace", "record_tool_trace_db", (), {
             "skill_name": skill_name, "tool_name": tool_name, "action": action,
             "task_id": task_id, "user_query": user_query, "stage": stage,
@@ -896,12 +1132,18 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
         _set_op_result("cleanup", OP_DISABLED, "database.enabled=false")
         return 0
 
+    if isinstance(days, str) and re.fullmatch(r"[0-9]{1,7}", days.strip()):
+        days = int(days.strip())
+    if type(days) is not int or days <= 0:
+        _set_op_result("cleanup", OP_FAILED, "保留天数必须为正整数")
+        return 0
+
     _now = time.time()
     if not force:
         try:
-            _st = _state_dir() / "db_cleanup.json"
+            _st = _storage_path(_state_dir() / "db_cleanup.json")
             if _st.exists():
-                _last = float(json.loads(_st.read_text(encoding="utf-8")).get("last_run", 0))
+                _last = float(_read_state(_st).get("last_run", 0))
                 if _now - _last < 3600:
                     _set_op_result("cleanup", OP_THROTTLED, "距上次清理不足 3600 秒")
                     return 0
@@ -909,29 +1151,26 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
             pass  # 状态文件坏了就照常清理，不影响主流程
 
     try:
-        conn = get_db_connection()
-        sql = "DELETE FROM `tool_execution_traces` WHERE `created_at` < DATE_SUB(NOW(), INTERVAL %s DAY);"
-        with conn.cursor() as cur:
-            _ret = cur.execute(sql, (days,))
-            if isinstance(_ret, int) and not isinstance(_ret, bool):
-                affected = _ret
-            else:
-                # pymysql 的 execute() 返回受影响行数；隔离模式走 sqlite3 时返回的是
-                # Cursor 本身（行数在 rowcount 上）。按 int 直接用会让下面的
-                # `affected > 0` 抛 TypeError，把「清理成功」记成 OP_FAILED。
-                _rc = getattr(cur, "rowcount", None)
-                affected = int(_rc) if isinstance(_rc, int) and _rc >= 0 else 0
-        conn.close()
+        with _write_connection() as conn:
+            sql = "DELETE FROM `tool_execution_traces` WHERE `created_at` < DATE_SUB(NOW(), INTERVAL %s DAY);"
+            with conn.cursor() as cur:
+                _ret = cur.execute(sql, (days,))
+                if isinstance(_ret, int) and not isinstance(_ret, bool):
+                    affected = _ret
+                else:
+                    # pymysql 的 execute() 返回受影响行数；隔离模式走 sqlite3 时返回的是
+                    # Cursor 本身（行数在 rowcount 上）。按 int 直接用会让下面的
+                    # `affected > 0` 抛 TypeError，把「清理成功」记成 OP_FAILED。
+                    _rc = getattr(cur, "rowcount", None)
+                    affected = int(_rc) if isinstance(_rc, int) and _rc >= 0 else 0
         # 清理成功才写节流时间戳。
         # 落点必须与上面读取节流时一致（_state_dir）——原先这里写死
         # SKILL_ROOT/.evolution，于是隔离测试读的是临时目录、写的却是真实目录：
         # 真源 db_cleanup.json 被测试改写，而测试自己的节流状态永远是空的
         # （读完即空 → 每次都真去删库）。2026-11-30 评审抓出这处不对称。
         try:
-            _st = _state_dir() / "db_cleanup.json"
-            _st.parent.mkdir(parents=True, exist_ok=True)
-            _st.write_text(json.dumps({"last_run": _now, "last_affected": affected}),
-                           encoding="utf-8")
+            _st = _storage_path(_state_dir() / "db_cleanup.json")
+            _atomic_text(_st, json.dumps({"last_run": _now, "last_affected": affected}))
         except Exception:
             pass
         if affected > 0:
@@ -941,48 +1180,71 @@ def cleanup_expired_traces(days: int = 30, force: bool = False) -> int:
             # stdout」那条断言的同一条纪律。2026-11-30 实测：_test_failover 阶段 5
             # 就因为它按 stdout 解析而被这条横幅打红（且只在 3600 秒节流过期后的第一次
             # 运行出现，表现为随机红）。
-            print(f"[*] 【30天滚动清理】已成功清理 {affected} 条超过 {days} 天的历史工具调用轨迹。",
+            _notice(f"[*] 【滚动清理】已成功清理 {affected} 条超过 {days} 天的历史工具调用轨迹。",
                   file=sys.stderr)
         _set_op_result("cleanup", OP_DONE if affected else OP_NOOP,
                        "affected=%d" % affected)
         return affected
     except Exception as e:
-        _set_op_result("cleanup", OP_FAILED, "%s: %s" % (type(e).__name__, e))
+        _set_op_result("cleanup", OP_FAILED, _error_label(e))
         return 0
 
 
-def record_router_audit_db(query: str, plan: Dict[str, Any], caller: str = "CODE") -> bool:
-    """自动将路由器的每次调用、阶段流水与决策存入数据库"""
+def _route_summary(plan: dict) -> dict:
+    """仅投影路由标识和步骤。禁止把完整计划、提问或本机路径复制到离线队列。"""
+    def label(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value) else ""
+
+    steps = plan.get("pipeline")
+    return {
+        "task_tier": label(plan.get("task_tier")) or "UNKNOWN",
+        "primary_focus": label(plan.get("primary_focus")),
+        "pipeline": [
+            {"order": i, "skill": label(step.get("skill")), "stage": label(step.get("stage"))}
+            for i, step in enumerate(steps if isinstance(steps, list) else [])
+            if isinstance(step, dict)
+        ],
+    }
+
+
+def record_router_audit_db(query: str, plan: Dict[str, Any], caller: str = "CODE",
+                           *, automatic: bool = False) -> bool:
+    """自动派发默认只保存结构化摘要。旧队列中的完整计划同样按当前设置重审。"""
     if not is_stream_enabled("router_audit"):
         return False
+    automatic = automatic or (isinstance(plan, dict) and "query" in plan)
+    if automatic and db_config().get("capture_route_context") is not True:
+        query = ""
+        plan = _route_summary(plan if isinstance(plan, dict) else {})
     try:
-        conn = get_db_connection()
-        sql = """
-        INSERT INTO `router_audit_logs`
-            (`query_text`, `task_tier`, `tier_reason`, `primary_focus`, `pipeline_json`, `caller_agent`)
-        VALUES
-            (%s, %s, %s, %s, %s, %s);
-        """
-        pipeline_str = json.dumps(plan.get("pipeline", []), ensure_ascii=False)
-        with conn.cursor() as cur:
-            cur.execute(sql, (
-                query,
-                plan.get("task_tier", "UNKNOWN"),
-                plan.get("tier_reason", ""),
-                plan.get("primary_focus", ""),
-                pipeline_str,
-                caller
-            ))
-        conn.close()
+        with _write_connection(stream="router_audit") as conn:
+            if conn is None:
+                return True
+            sql = """
+            INSERT INTO `router_audit_logs`
+                (`query_text`, `task_tier`, `tier_reason`, `primary_focus`, `pipeline_json`, `caller_agent`)
+            VALUES
+                (%s, %s, %s, %s, %s, %s);
+            """
+            pipeline_str = json.dumps(plan.get("pipeline", []), ensure_ascii=False)
+            with conn.cursor() as cur:
+                cur.execute(sql, (
+                    query,
+                    plan.get("task_tier", "UNKNOWN"),
+                    plan.get("tier_reason", ""),
+                    plan.get("primary_focus", ""),
+                    pipeline_str,
+                    caller
+                ))
         return True
     except Exception as e:
         # 静默不阻塞主调用，但失败要留底并可补传
         _spool_on_failure("router_audit", "record_router_audit_db",
-                          (query, plan, caller), {}, e)
+                          (query, plan, caller), {"automatic": True} if automatic else {}, e)
         return False
 
 
-def _skill_content_version(skill_md: Path) -> str:
+def _skill_content_version(skill_md: Path, *, fingerprint_only: bool = False) -> str:
     """给一份 SKILL.md 一个可比的版本标记。
 
     为什么需要它：`skill_registry.version` 有 `DEFAULT '1.0.0'`，而旧版同步 SQL
@@ -994,12 +1256,16 @@ def _skill_content_version(skill_md: Path) -> str:
       2. 没有版本号的，用内容指纹 `content-<sha256 前 8 位>`。
          这类 skill 上游不给版本号，哈希至少能让"内容改过了"在库里可见——
          比恒定的 1.0.0 有信息量。
-    读不到文件时返回 `unknown`，不抛异常（它是台账字段，不该把同步整条拖挂）。
+    缺失文件显示 unknown。读取失败或文件异常时，调用方会在同步前中止。
+    私有技能只导出内容指纹，不从正文中提取可包含自定义文本的版本标签。
     """
     try:
-        text = skill_md.read_text(encoding="utf-8", errors="replace")
-    except Exception:
+        with open(skill_md, "r", encoding="utf-8", errors="replace", opener=checked_jsonl_opener) as src:
+            text = src.read()
+    except FileNotFoundError:
         return "unknown"
+    if fingerprint_only:
+        return "content-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
     head = text[:4000]
     for line in head.splitlines():
         s = line.strip()
@@ -1011,295 +1277,277 @@ def _skill_content_version(skill_md: Path) -> str:
             v = s.split(":", 1)[1].strip().strip('"').strip("'")
             if v:
                 return v[:32]
-    import hashlib
     return "content-" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:8]
 
 
-def sync_skills_registry_to_db() -> int:
-    """将公共与私有技能台账同步至数据库"""
+def _skill_rows(include_custom: bool) -> list[tuple]:
+    """在尝试连库之前验证整份清单。路径由已核实的根目录和单段名称生成。"""
+    sources = [(SKILL_ROOT / "tools", "public", "tools")]
+    if include_custom:
+        sources.append((_evolution_dir() / "custom_skills", "custom", ".evolution/custom_skills"))
+    rows = []
+    for root, scope, prefix in sources:
+        _storage_path(root, directory=True)
+        try:
+            data = _read_state(root / "registry.json")
+        except FileNotFoundError:
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("tools"), dict):
+            raise ValueError("无效的技能台账")
+        for name, info in data["tools"].items():
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name)
+                    or name.endswith(".") or not isinstance(info, dict)):
+                raise ValueError("请检查技能目录名称和元数据")
+            category = info.get("category", "general")
+            description = info.get("description", "") if scope == "public" else ""
+            if (not isinstance(category, str) or not re.fullmatch(r"[\w.-]{1,64}", category)
+                    or not isinstance(description, str)):
+                raise ValueError("请检查技能分类和说明")
+            directory = _storage_path(root / name, directory=True)
+            source = directory / "SKILL.md"
+            version = _skill_content_version(source, fingerprint_only=(scope == "custom"))
+            rows.append((name, scope, category, description, f"{prefix}/{name}", int(source.is_file()), version))
+    return rows
+
+
+def _custom_allowed() -> bool:
+    return db_config().get("include_custom_skills") is True
+
+
+@config_manager.read_only_config()
+def preview_skill_import() -> bool:
+    """只读预演，不连接数据库、不记录失败事件、不回显内容。"""
+    try:
+        include_custom = _custom_allowed()
+        rows = _skill_rows(include_custom)
+        public = sum(row[1] == "public" for row in rows)
+        _notice(f"[PLAN] public={public} custom={len(rows) - public} "
+              f"include_custom_skills={'on' if include_custom else 'off'} "
+              f"stream={'on' if is_stream_enabled('skill_registry') else 'off'}")
+        return True
+    except (OSError, ValueError, RecursionError) as exc:
+        _notice(f"[FAIL] 无法核对技能台账（{_error_label(exc)}），请检查目录和登记文件。", file=sys.stderr)
+        return False
+
+
+def sync_skills_registry_to_db(*, include_custom: bool | None = None) -> int:
+    """默认只同步公开技能。重放需同时满足原事件范围和当前设置。"""
     if not is_stream_enabled("skill_registry"):
         _set_op_result("sync_skills", OP_DISABLED, "skill_registry 流未启用")
         return 0
+    if include_custom is None:
+        # 旧版积压没有范围标识，不能在后来打开私有同步时自动扩大范围。
+        include_custom = not _REPLAY_GUARD["running"]
+    include_custom = include_custom is True and _custom_allowed()
     try:
-        conn = get_db_connection()
-        count = 0
-        sql = """
-        INSERT INTO `skill_registry`
-            (`skill_name`, `scope`, `category`, `description`, `path`, `has_skill_md`, `version`)
-        VALUES
-            (%s, %s, %s, %s, %s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-            `category`=VALUES(`category`),
-            `description`=VALUES(`description`),
-            `path`=VALUES(`path`),
-            `has_skill_md`=VALUES(`has_skill_md`),
-            `version`=VALUES(`version`),
-            `last_synced`=CURRENT_TIMESTAMP;
-        """
-        # 公共工具
-        pub_reg = SKILL_ROOT / "tools" / "registry.json"
-        if pub_reg.exists():
-            data = json.loads(pub_reg.read_text(encoding="utf-8"))
-            for name, info in data.get("tools", {}).items():
-                _md = SKILL_ROOT / "tools" / name / "SKILL.md"
-                with conn.cursor() as cur:
-                    cur.execute(sql, (
-                        name, "public", info.get("category", "general"),
-                        info.get("description", ""), info.get("path", f"tools/{name}"),
-                        1 if info.get("has_skill_md") else 0,
-                        _skill_content_version(_md)
-                    ))
+        rows = _skill_rows(include_custom)
+    except (OSError, ValueError, RecursionError) as exc:
+        _set_op_result("sync_skills", OP_FAILED, _error_label(exc))
+        _notice(f"[!] 请检查技能台账和文件链接（{_error_label(exc)}），尚未连接数据库。", file=sys.stderr)
+        return 0
+    if not rows:
+        _set_op_result("sync_skills", OP_NOOP, "count=0")
+        return 0
+    try:
+        with _write_connection(stream="skill_registry", atomic=True) as conn:
+            if conn is None:
+                return 1
+            count = 0
+            sql = """
+            INSERT INTO `skill_registry`
+                (`skill_name`, `scope`, `category`, `description`, `path`, `has_skill_md`, `version`)
+            VALUES
+                (%s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                `category`=VALUES(`category`),
+                `description`=VALUES(`description`),
+                `path`=VALUES(`path`),
+                `has_skill_md`=VALUES(`has_skill_md`),
+                `version`=VALUES(`version`),
+                `last_synced`=CURRENT_TIMESTAMP;
+            """
+            with conn.cursor() as cur:
+                for row in rows:
+                    cur.execute(sql, row)
                     count += 1
-
-        # 私有技能
-        priv_reg = SKILL_ROOT / ".evolution" / "custom_skills" / "registry.json"
-        if priv_reg.exists():
-            data = json.loads(priv_reg.read_text(encoding="utf-8"))
-            for name, info in data.get("tools", {}).items():
-                _md = SKILL_ROOT / ".evolution" / "custom_skills" / name / "SKILL.md"
-                with conn.cursor() as cur:
-                    cur.execute(sql, (
-                        name, "custom", info.get("category", "general"),
-                        info.get("description", ""), info.get("path", f".evolution/custom_skills/{name}"),
-                        1 if info.get("has_skill_md") else 0,
-                        _skill_content_version(_md)
-                    ))
-                    count += 1
-
-
-        conn.close()
         _set_op_result("sync_skills", OP_DONE if count else OP_NOOP, "count=%d" % count)
         return count
     except Exception as e:
-        _set_op_result("sync_skills", OP_FAILED, "%s: %s" % (type(e).__name__, e))
-        print(f"[!] 同步技能台账至数据库失败: {e}", file=sys.stderr)
-        _spool_on_failure("skill_registry", "sync_skills_registry_to_db", (), {}, e)
+        _set_op_result("sync_skills", OP_FAILED, _error_label(e))
+        _notice(f"[!] 同步技能台账至数据库失败: {_error_label(e)}", file=sys.stderr)
+        _spool_on_failure("skill_registry", "sync_skills_registry_to_db", (),
+                          {"include_custom": include_custom}, e)
         return 0
 
 
-def _import_refs_raw(ref_file_path: str) -> int:
-    """解析 compile_references_100.py 并存入 academic_references 表"""
+def _reference_list(raw: bytes, *, json_file: bool) -> list[str]:
+    """只提取静态引用数组，绝不导入或执行来源文件。"""
+    text = raw.decode("utf-8-sig")
+    if json_file:
+        items = strict_json_load(text)
+        if isinstance(items, dict):
+            items = items.get("references")
+    else:
+        names = {}
+        for node in ast.parse(text).body:
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+            elif isinstance(node, ast.AnnAssign):
+                targets = (node.target,)
+            else:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name) and re.fullmatch(r"references(?:_\d+)?", target.id):
+                    if target.id in names:
+                        raise ValueError("多次定义 references 数组")
+                    names[target.id] = node.value
+        ordered = ("references_100", "references_85", "references", *sorted(names))
+        value = next((names[k] for k in ordered if k in names), None)
+        if not isinstance(value, (ast.List, ast.Tuple)):
+            raise ValueError("请提供静态 references 数组或 JSON 文件")
+        items = ast.literal_eval(value)
+    if not isinstance(items, (list, tuple)) or any(not isinstance(i, str) or not i.strip() for i in items):
+        raise ValueError("参考文献必须是非空字符串的数组")
+    return list(items)
+
+
+def _import_refs_raw(ref_file_path: str, *, expected_digest: str | None = None) -> int:
+    """导入静态数组。重放时只接受原文件的同一版本。"""
     if not is_stream_enabled("academic_references"):
-        # 与 record_* 保持一致：关闭落库时直接跳过，不建连、不记错误、不进暂存。
-        # 缺这一句的后果（2026-11-30 独立评审实测）：--import-refs 会抛
-        # DatabaseUnavailable，被外层 import_academic_references_file 的 except
-        # 捕获后，既往 db_sync_errors.log 刷一行，又往 pending.jsonl 塞一条**永远
-        # 补不出去**的记录——库是「按配置关闭」而不是「暂时连不上」，重放只会把
-        # attempts 累加，满 max_attempts 后进死信。
         _set_op_result("import_refs", OP_DISABLED, "academic_references 流未启用")
         return 0
-    p = Path(ref_file_path).resolve()
-    if not p.exists():
-        # 输入文件不存在是**真实失败**，不是「这次没有可导入的条目」：
-        # 后者是合法零项、退出码 0，前者必须让 CLI 非零退出，否则调用方
-        # 会以为参考文献已经入库。
-        print(f"[ERROR] 参考文献文件未找到: {p}")
-        _set_op_result("import_refs", OP_FAILED, "文件未找到: %s" % p)
-        return 0
-
-    import importlib.util
-    import re
-
     try:
-        spec = importlib.util.spec_from_file_location("ref_module_auto", str(p))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        # 按「字段是否存在」选，不按真值选：`references = {}` / `references = ""` 是
-        # falsy，用 `or` 链会让它们掉到 dir() 兜底里，最后被当成「合法零项」。
-        _MISSING = object()
-        ref_list = _MISSING
-        for _attr in ("references_100", "references_85", "references"):
-            if hasattr(mod, _attr):
-                ref_list = getattr(mod, _attr)
-                break
-        if ref_list is _MISSING:
-            for attr in dir(mod):
-                if attr.startswith("references"):
-                    ref_list = getattr(mod, attr)
-                    break
-        if ref_list is _MISSING:
-            print(f"[ERROR] 未能在模块 {p.name} 中找到 references 数组！")
-            _set_op_result("import_refs", OP_FAILED,
-                           "模块内没有 references 数组: %s" % p.name)
+        p = Path(ref_file_path).resolve(strict=True)
+        with p.open("rb") as file:
+            raw = file.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("参考文献文件超过 8 MiB")
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_digest is not None and digest != expected_digest:
+            _set_op_result("import_refs", OP_FAILED, "暂存后来源已变化，请复核后手动导入")
             return 0
-        if not isinstance(ref_list, (list, tuple)):
-            print(f"[ERROR] 模块 {p.name} 的 references 不是数组（实际类型 {type(ref_list).__name__}）！")
-            _set_op_result("import_refs", OP_FAILED,
-                           "references 类型非法: %s" % type(ref_list).__name__)
-            return 0
-        _bad_elems = [i for i, _it in enumerate(ref_list, 1) if not isinstance(_it, str)]
-        if _bad_elems:
-            print(f"[ERROR] 模块 {p.name} 的 references 第 {_bad_elems[:5]} 项不是字符串，无法解析！")
-            _set_op_result("import_refs", OP_FAILED,
-                           "references 元素类型非法: %s" % _bad_elems[:5])
-            return 0
-        if len(ref_list) == 0:
-            # 合法零项：文件在、数组在、就是空的。与「找不到数组」必须分开——
-            # 一个 exit 0（SKIP），一个 exit 1（FAIL）。
-            print(f"[SKIP] 模块 {p.name} 的 references 数组为空（合法零项），未写入任何行。")
-            _set_op_result("import_refs", OP_NOOP, "references 为空（合法零项）")
-            return 0
-    except SystemExit as e:
-        # 模块在导入期自己 sys.exit(0)：既没入库、也没失败信号，只能记失败。
-        print(f"[ERROR] 模块 {p.name} 在导入期调用了 sys.exit({e.code})，未完成任何导入。")
-        _set_op_result("import_refs", OP_FAILED, "模块导入期 SystemExit(%s)" % (e.code,))
+        ref_list = _reference_list(raw, json_file=p.suffix.lower() == ".json")
+    except (OSError, UnicodeError, TypeError, ValueError, SyntaxError, RecursionError, RuntimeError) as exc:
+        _set_op_result("import_refs", OP_FAILED,
+                       f"{type(exc).__name__}，请检查文件路径与格式（静态 references 字符串数组或 JSON）")
         return 0
-    except Exception as e:
-        print(f"[ERROR] 加载模块失败: {e}")
-        _set_op_result("import_refs", OP_FAILED, "加载模块失败: %s" % e)
+    if not ref_list:
+        _set_op_result("import_refs", OP_NOOP, "references 为空")
+        if not _REPLAY_GUARD["running"]:
+            _notice("[SKIP] 参考文献数组为空，未写入任何行。")
         return 0
+    try:
+        with _write_connection(stream="academic_references", atomic=True) as conn:
+            if conn is None:
+                return 1
+            sql = """
+            INSERT INTO `academic_references`
+                (`ref_index`, `raw_citation`, `title`, `author_or_org`, `pub_date`, `url`)
+            VALUES
+                (%s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                `raw_citation`=VALUES(`raw_citation`),
+                `title`=VALUES(`title`),
+                `author_or_org`=VALUES(`author_or_org`),
+                `pub_date`=VALUES(`pub_date`),
+                `url`=VALUES(`url`);
+            """
+            inserted = 0
+            with conn.cursor() as cur:
+                for idx, item in enumerate(ref_list, 1):
+                    raw = str(item).strip()
+                    # 提取序号如 [1]
+                    idx_match = re.match(r"^\[(\d+)\]", raw)
+                    real_idx = int(idx_match.group(1)) if idx_match else idx
 
-    conn = get_db_connection()
-    sql = """
-    INSERT INTO `academic_references`
-        (`ref_index`, `raw_citation`, `title`, `author_or_org`, `pub_date`, `url`)
-    VALUES
-        (%s, %s, %s, %s, %s, %s)
-    ON DUPLICATE KEY UPDATE
-        `raw_citation`=VALUES(`raw_citation`),
-        `title`=VALUES(`title`),
-        `author_or_org`=VALUES(`author_or_org`),
-        `pub_date`=VALUES(`pub_date`),
-        `url`=VALUES(`url`);
-    """
-    inserted = 0
-    with conn.cursor() as cur:
-        for idx, item in enumerate(ref_list, 1):
-            raw = str(item).strip()
-            # 提取序号如 [1]
-            idx_match = re.match(r"^\[(\d+)\]", raw)
-            real_idx = int(idx_match.group(1)) if idx_match else idx
+                    # 提取 URL
+                    url_match = re.search(r"https?://[^\s\]]+", raw)
+                    url = url_match.group(0) if url_match else ""
 
-            # 提取 URL
-            url_match = re.search(r"https?://[^\s\]]+", raw)
-            url = url_match.group(0) if url_match else ""
+                    # 提取 作者与标题: [1] 中共中央、国务院. 关于锚定...[EB/OL]. 2026-02-03.
+                    body = re.sub(r"^\[\d+\]\s*", "", raw)
+                    parts = body.split(". ", 1)
+                    author = parts[0].strip() if len(parts) > 1 else ""
+                    remainder = parts[1] if len(parts) > 1 else parts[0]
 
-            # 提取 作者与标题: [1] 中共中央、国务院. 关于锚定...[EB/OL]. 2026-02-03.
-            body = re.sub(r"^\[\d+\]\s*", "", raw)
-            parts = body.split(". ", 1)
-            author = parts[0].strip() if len(parts) > 1 else ""
-            remainder = parts[1] if len(parts) > 1 else parts[0]
+                    title_match = re.search(r"^(.*?)(?:\[|\.|$)", remainder)
+                    title = title_match.group(1).strip() if title_match else remainder[:100]
 
-            title_match = re.search(r"^(.*?)(?:\[|\.|$)", remainder)
-            title = title_match.group(1).strip() if title_match else remainder[:100]
+                    # 提取日期
+                    date_match = re.search(r"\b(20\d{2}(?:-\d{2}-\d{2}|年\d{1,2}月|\b))", remainder)
+                    pub_date = date_match.group(1) if date_match else ""
 
-            # 提取日期
-            date_match = re.search(r"\b(20\d{2}(?:-\d{2}-\d{2}|年\d{1,2}月|\b))", remainder)
-            pub_date = date_match.group(1) if date_match else ""
+                    cur.execute(sql, (real_idx, raw, title, author, pub_date, url))
+                    inserted += 1
 
-            cur.execute(sql, (real_idx, raw, title, author, pub_date, url))
-            inserted += 1
-
-    conn.close()
-    if inserted:
-        print(f"[OK] 成功将 {inserted} 篇权威参考文献入库存入 `academic_references`！")
-    else:
-        # 合法零项：文件里没有可入库的条目 ≠ 失败，但也不能报成「已入库 N 篇」
-        print("[SKIP] 参考文献文件里没有可入库的条目（合法零项，未写入任何行）。")
-    _set_op_result("import_refs", OP_DONE if inserted else OP_NOOP,
-                   "inserted=%d" % inserted)
+    except Exception as exc:
+        saved = _spool_on_failure("academic_references", "_import_refs_raw",
+                                  (str(p),), {"expected_digest": digest}, exc)
+        _set_op_result("import_refs", OP_FAILED, _error_label(exc) + ("，已写入本地暂存" if saved else ""))
+        return 0
+    if not _REPLAY_GUARD["running"]:
+        _notice(f"[OK] 已写入 {inserted} 条参考文献。")
+    _set_op_result("import_refs", OP_DONE, "inserted=%d" % inserted)
     return inserted
 
 
-# ---- academic_references：原实现没有 try/except 包住落库段，
-#      一次数据库故障会直接把异常抛给调用方。这里补上外层包装。----
 def import_academic_references_file(ref_file_path: str) -> int:
-    try:
-        return _import_refs_raw(ref_file_path)
-    except Exception as e:
-        _set_op_result("import_refs", OP_FAILED, "%s: %s" % (type(e).__name__, e))
-        _before = spool_count()
-        _spool_on_failure("academic_references", "_import_refs_raw",
-                          (str(ref_file_path),), {}, e)
-        # 只有暂存队列真的变长，才允许对外说「已写入本地暂存」。
-        _spooled = spool_count() > _before
-        _set_op_result("import_refs", OP_FAILED,
-                       "落库失败: %s: %s%s" % (type(e).__name__, e,
-                                            "；已写入本地暂存" if _spooled else ""))
-        return 0
+    return _import_refs_raw(ref_file_path)
 
 
-def print_db_status():
-    """查看数据库连接与各表行数概览。
-
-    本函数**只负责打印**（保持原签名、无返回值）：退出码由 CLI 读
-    op_result("status") 决定。改成返回 bool 会让「内部返回值一律不变」这条
-    约束失效，也会让调用方误以为它是个判定函数。
-    """
+@config_manager.read_only_config()
+def print_db_status() -> bool:
+    """只读返回连通性与表行数，同时维护历史布尔返回值及 op_result 接口。"""
     if not is_db_enabled():
-        # 停用不是故障：照常去连再报「连接失败」，以后每次自检都像又坏了，
-        # 反而会把真正的连接问题盖掉。
         print("[SKIP] 落库已按配置停用（database.enabled=false），未连接数据库。")
-        print("       如需查看真实库状态：把 .evolution/config.yaml 的 database.enabled 改回 true 再执行。")
         _set_op_result("status", OP_NOOP, "database.enabled=false")
-        return
+        return True
     try:
-        _iso = _isolation_active()
-        if _iso:
-            # 只读探测：库文件不存在就**不要建**它（一个标称只读的 --test 不该在
-            # 磁盘上留下新库），直接按「尚未创建」跳过。
-            _iso_path = _isolation_path()
-            if _iso_path is None or not _iso_path.exists():
-                print("[SKIP] 隔离库尚未创建（%s），未连接、未建表。" % (_iso_path or "<未设置>"))
-                _set_op_result("status", OP_NOOP, "isolated db absent")
-                return
-            import sqlite3 as _sqlite3
-            # 必须用 Path.as_uri()：路径里出现 `#` 时，`file:C:/a#b.db?mode=ro`
-            # 会在 `#` 处截断，打开的是另一个文件且 mode=ro 失效（实测会新建 `with`）。
-            conn = _sqlite3.connect(_iso_path.as_uri() + "?mode=ro", uri=True)
-            cur = conn.cursor()
-            cur.execute("SELECT sqlite_version(), 'sqlite(isolated)', 'n/a'")
-        else:
-            conn = get_db_connection()
-            cur = conn.cursor()
-            cur.execute("SELECT VERSION(), DATABASE(), CURRENT_USER()")
-        v, db, u = cur.fetchone()
-
-        tables = ["nm_tasks", "nm_work_logs", "tool_execution_traces", "skill_registry", "router_audit_logs", "academic_references"]
-        table_stream = {t: s for s, t in STREAM_TABLES.items()}
-        counts = {}
-        failures = []
-        for t in tables:
-            try:
-                cur.execute(f"SELECT COUNT(*) FROM `{t}`")
-                counts[t] = cur.fetchone()[0]
-            except Exception as e:
-                stream = table_stream.get(t, "")
-                if stream and not is_stream_enabled(stream):
-                    # 该落库流按配置关掉了，表不存在是预期结果，不算查询失败
-                    counts[t] = "（该落库流未启用）"
-                else:
-                    counts[t] = "查询失败"
-                    failures.append("%s: %s: %s" % (t, type(e).__name__, e))
-
-        conn.close()
-        print("\n" + "=" * 70)
-        print("🐬 auto-skills 数据库存储状态 (MySQL 8.4 Engine)")
+        sqlite_file = _probe_sqlite_path()
+        if sqlite_file is not None and not sqlite_file.exists():
+            print("[SKIP] SQLite 库尚未创建，未连接、未建表。")
+            _set_op_result("status", OP_NOOP, "isolated db absent")
+            return True
+        # 绕过池、熔断状态更新和暂存补传。探测失败也要释放连接。
+        engine = "SQLite" if sqlite_file is not None else "MySQL"
+        counts, failures = {}, []
+        with closing(_get_db_connection_raw(read_only=True)) as conn, closing(conn.cursor()) as cur:
+            if sqlite_file is not None:
+                cur.execute("SELECT sqlite_version(), 'sqlite', 'n/a'")
+            else:
+                cur.execute("SELECT VERSION(), DATABASE(), CURRENT_USER()")
+            version, db, user = cur.fetchone()
+            for stream, table in STREAM_TABLES.items():
+                try:
+                    cur.execute(f"SELECT COUNT(*) FROM {table}")
+                    counts[table] = cur.fetchone()[0]
+                except Exception as exc:
+                    if not is_stream_enabled(stream):
+                        counts[table] = "（该落库流未启用）"
+                    else:
+                        counts[table] = "查询失败"
+                        failures.append(f"{table}: {_error_label(exc)}")
         print("=" * 70)
-        print(f"- 数据库引擎 : {'SQLite' if _iso else 'MySQL'} {v}")
+        print("auto-skills 数据库存储状态")
+        print(f"- 数据库引擎 : {engine} {version}")
         print(f"- 当前数据库 : {db}")
-        print(f"- 数据库用户 : {u}")
-        print(f"- 主机与端口 : (见 config.yaml / 环境变量)")
+        print(f"- 数据库用户 : {user}")
         print("-" * 70)
-        print("📊 核心数据表记录统计：")
-        for t, cnt in counts.items():
-            print(f"  • {t:<24}: {cnt} 条记录")
-        print("=" * 70 + "\n")
+        for table, count in counts.items():
+            value = f"{count} 条记录" if isinstance(count, int) else count
+            print(f"  • {table:<24}: {value}")
+        print("=" * 70)
         if failures:
             for item in failures:
                 print(f"[FAIL] 表读数失败 {item}", file=sys.stderr)
-            _set_op_result("status", OP_FAILED, "; ".join(failures)[:300])
-            return
+            _set_op_result("status", OP_FAILED, " / ".join(failures)[:300])
+            return False
         _set_op_result("status", OP_DONE, "tables=%d" % len(counts))
-        return
-    except Exception as e:
-        print(f"[ERROR] 数据库连接失败: {e}")
-        try:
-            conn.close()
-        except Exception:
-            pass
-        _set_op_result("status", OP_FAILED, "%s: %s" % (type(e).__name__, e))
-        return
+        return True
+    except Exception as exc:
+        print(f"[ERROR] 数据库连接失败: {_error_label(exc)}", file=sys.stderr)
+        _set_op_result("status", OP_FAILED, _error_label(exc))
+        return False
 
 
 # ==============================================================================
@@ -1316,7 +1564,36 @@ def print_db_status():
 import time as _time
 
 _FAILOVER_MARK = "failover-v1"
-_REPLAY_GUARD = {"running": False}
+class _ThreadValues(dict):
+    """The worker may exit without calling close_db_pool()."""
+    def __del__(self):
+        raw = self.get("conn")
+        if raw is not None:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+
+class _ThreadState(threading.local):
+    """线程独立的连接池和重放状态。保留原先的键值访问方式。"""
+    def __init__(self, **initial):
+        self.data = _ThreadValues(initial)
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def __setitem__(self, key, value):
+        self.data[key] = value
+
+    def get(self, key, default=None):
+        return self.data.get(key, default)
+
+    def update(self, **kwargs):
+        self.data.update(kwargs)
+
+
+_REPLAY_GUARD = _ThreadState(running=False)
 
 
 class DatabaseUnavailable(RuntimeError):
@@ -1330,76 +1607,123 @@ def _failover_cfg() -> Dict[str, Any]:
 
 
 def _fo_get(key: str, default):
-    return _failover_cfg().get(key, default)
+    value = _failover_cfg().get(key, default)
+    if type(default) is bool:
+        return _enabled(value)
+    if type(default) not in (int, float):
+        return value
+    # 错误的数值选项不能递归打断熔断处理，也不能触发即时丢弃。
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    minimum = 1 if key in ("max_attempts", "breaker_threshold", "breaker_cooldown_seconds") else 0
+    if not math.isfinite(number) or number < minimum or number > 1e12:
+        return default
+    if key in ("replay_interval_seconds", "spool_max_age_days"):
+        return number
+    return int(number) if number.is_integer() else default
 
 
 def _evolution_dir() -> Path:
-    """**只算路径，不建目录**：`--doctor` 是只读自检，读一次状态不该在磁盘上
-    留下 `.evolution/` 或隔离态的 `state/`（agy/codex 第 7 轮：缺库时报只读，
-    实际却先 mkdir，隔离父目录不可写时还会抛 PermissionError 打断自检）。
-    所有写入点（_save_health / _append_jsonl / 清理记录 / 暂存刷写）都各自
-    mkdir(parents=True, exist_ok=True)，不依赖这里的副作用。
-    """
-    return SKILL_ROOT / ".evolution"
+    """仅在共享快照的链接与真源布局相符时使用源私有目录，查询不建目录。"""
+    try:
+        return validate_evolution_root(SKILL_ROOT / ".evolution")
+    except EvolutionRootError as exc:
+        raise OSError("请从源码运行 --check-deploy 核对私有目录") from exc
 
 
 def _state_dir() -> Path:
-    """运行期状态目录（熔断健康 + 暂存队列 + 死信）。
-
-    测试隔离时改到隔离文件旁边的 state/：库隔离了但状态仍写进工作区
-    .evolution/ 的话，跑一轮回归就会留下暂存行与熔断记录，隔离不彻底。
-    同样只算路径，不建目录（见 _evolution_dir 的说明）。
-    """
+    """开启测试隔离时，所有状态与错误日志也只能落在隔离文件同级的 state/。"""
     iso = _isolation_path()
-    if iso is not None:
-        return iso.parent / "state"
-    return _evolution_dir()
+    if iso is None:
+        return _evolution_dir()
+    try:
+        return checked_isolation_state(iso)
+    except ValueError as exc:
+        raise OSError("请核对数据库的隔离路径") from exc
 
 
 def _health_file() -> Path:
-    return _state_dir() / "db_health.json"
+    return _storage_path(_state_dir() / "db_health.json")
+
+
+def _queue_path(name: str) -> Path:
+    directory = _storage_path(_state_dir() / "db_spool", directory=True)
+    return _storage_path(directory / name)
 
 
 def _spool_file() -> Path:
-    return _state_dir() / "db_spool" / "pending.jsonl"
+    return _queue_path("pending.jsonl")
 
 
 def _dead_file() -> Path:
-    return _state_dir() / "db_spool" / "dead.jsonl"
+    return _queue_path("dead.jsonl")
+
+
+def _read_state(path: Path):
+    with open(path, "r", encoding="utf-8-sig", opener=checked_jsonl_opener) as src:
+        return strict_json_load(src.read())
 
 
 def _load_health() -> Dict[str, Any]:
     try:
-        return json.loads(_health_file().read_text(encoding="utf-8")) or {}
+        h = _read_state(_health_file())
+        if not isinstance(h, dict):
+            return {}
+        for key in ("consecutive_failures", "breaker_open_until", "last_replay_at"):
+            v = h.get(key)
+            if type(v) not in (int, float) or not 0 <= v < 1e16:
+                h.pop(key, None)
+        if "last_error" in h:
+            value = h["last_error"]
+            if isinstance(value, str) and value:
+                label = value.partition(":")[0]
+                h["last_error"] = (label if re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]{0,60}(?: \([0-9]{1,5}\))?", label) else "DatabaseError")
+            else:
+                h.pop("last_error", None)
+        return h
     except Exception:
         return {}
 
 
-def _save_health(h: Dict[str, Any]) -> None:
-    """写健康状态。**失败必须出声**，见下方说明。
-
-    为什么不静默：这个文件承载熔断器状态（连续失败次数、熔断解除时刻）。
-    每次调用都是新进程，状态只能靠落盘跨进程生效 —— 写得进去，熔断才有意义。
-    写不进去而一声不吭，等于熔断器静默失效：库不可达时每次落库都要干等
-    8 秒 TCP 超时，而那正是熔断要避免的事，使用者却只看到「变慢了」。
-
-    只警告不抛：本函数在失败路径上被调用（_health_record_failure），
-    抛异常会把原始错误盖掉，反而更难排查。
-    """
-    p = _health_file()
-    tmp = p.parent / (p.name + ".tmp")
+def _atomic_text(path: Path, text: str) -> None:
+    _storage_path(path.parent, directory=True)
+    _storage_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix="." + path.name + ".", suffix=".tmp")
     try:
-        tmp.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(h, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(_health_file())
-    except Exception as e:
-        print("[!] 熔断器状态写入失败（熔断将无法跨进程生效）：%s  (%s: %s)"
-              % (p, type(e).__name__, e), file=sys.stderr)
-        print("    影响：库不可达时每次落库都会干等连接超时，熔断不会打开。",
-              file=sys.stderr)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, _storage_path(path))
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
 
 
-# ---------------------------------------------------------------- 通知（可选）
+def _save_health(h: Dict[str, Any]) -> None:
+    try:
+        with file_lock(_health_file()):
+            _atomic_text(_health_file(), json.dumps(h, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        _notice("[!] 熔断器状态写入失败，后续进程可能重复等待连接超时（%s）" % type(exc).__name__, file=sys.stderr)
+
+
+def _update_health(change) -> None:
+    """锁住读改写周期。避免其他进程的计数或补传结果被旧快照覆盖。"""
+    try:
+        with file_lock(_health_file()):
+            h = _load_health()
+            change(h)
+            _save_health(h)
+    except Exception as exc:
+        _notice("[!] 熔断器状态更新失败，后续进程可能重复等待连接超时（%s）" % type(exc).__name__, file=sys.stderr)
+
 
 def _notify(title: str, body: str) -> None:
     """熔断打开时的告警。best-effort：任何失败都不得影响主流程。
@@ -1419,10 +1743,18 @@ def _notify(title: str, body: str) -> None:
             pass
 
     try:
-        if not _fo_get("notify_on_breaker", False):
+        if (_isolation_path() is not None or _failover_cfg().get("notify_on_breaker") is not True
+                or config_manager.deployment_write_scope() != (False, None)):
             return
-        cfg = config_manager.get_value("notifications", {}) or {}
-        if not isinstance(cfg, dict):
+        if __package__:
+            from .notify_push import resolve_notify_policy
+        else:
+            from notify_push import resolve_notify_policy
+        allowed, channels = resolve_notify_policy()
+        if not allowed or (channels is not None and "serverchan" not in channels):
+            return
+        cfg, issue = config_manager.read_value_status("notifications", {})
+        if issue or not isinstance(cfg, dict):
             # 开关开着、配置却坏了：这本身就是「你以为会告警、其实不会」，
             # 静默 return 等于让使用者永远查不出原因。
             raise RuntimeError("notifications 配置不是对象，取不到 SendKey（告警不会发出）")
@@ -1452,12 +1784,14 @@ def _notify(title: str, body: str) -> None:
                 _he.close()
             except Exception:
                 pass
-            raise RuntimeError("HTTP 错误 %s（告警未确认送达）" % _he.code)
+            raise RuntimeError("HTTP 错误 %s（告警未确认送达）" % _he.code) from None
         try:
             _status = getattr(_resp, "status", None)
             if _status is None or int(_status) != 200:
                 raise RuntimeError("HTTP 状态 %s（只接受明确的 200）" % _status)
-            _raw = _resp.read()
+            _raw = _resp.read(65537)
+            if len(_raw) > 65536:
+                raise RuntimeError("回执长度超过限制")
         finally:
             try:
                 _resp.close()
@@ -1473,8 +1807,8 @@ def _notify(title: str, body: str) -> None:
         # 都没有的响应，恰恰是「无法确认送达」——不能当成成功。
         try:
             _text = _raw.decode("utf-8")
-        except UnicodeDecodeError as _de:
-            raise RuntimeError("响应不是合法 UTF-8：%s" % _de)
+        except UnicodeDecodeError:
+            raise RuntimeError("响应不是合法 UTF-8") from None
         if _text.startswith("\ufeff"):     # 带 BOM 的 JSON 不是「非法响应」，先去掉
             _text = _text[1:]
         import json as _json
@@ -1498,9 +1832,8 @@ def _notify(title: str, body: str) -> None:
                 # Decimal 而不是 float：`1e-400` 会被浮点下溢成 0.0，让一个天文数字
                 # 以外的「正值」冒充成功码。
                 parse_float=decimal.Decimal, parse_int=decimal.Decimal)
-        except ValueError as _je:
-            raise RuntimeError("响应不是可确认的 JSON（%s；前 80 字符）：%r"
-                               % (_je, _text[:80]))
+        except ValueError:
+            raise RuntimeError("响应不是可确认的 JSON") from None
         if not isinstance(_obj, dict):
             raise RuntimeError("响应不是 JSON 对象（前 80 字符）：%r" % _text[:80])
         _codes = [(k, _obj[k]) for k in ("code", "errno", "err_code") if k in _obj]
@@ -1530,12 +1863,13 @@ def _notify(title: str, body: str) -> None:
     except Exception as e:
         # stderr 本身也可能写不进去（被关闭/重定向到坏管道，或 pythonw 下为 None）。
         # 诊断输出失败绝不能反过来把主流程打断 —— 这是 best-effort 的最后一道边界。
-        _emit("[!] 熔断告警推送失败（主流程不受影响，但你将收不到这条告警）："
-              "%s: %s" % (type(e).__name__, e))
+        _emit("[!] 熔断告警推送失败（主流程不受影响），请检查通知设置与连通性。"
+              + _error_label(e))
 
 
 # ---------------------------------------------------------------- 健康状态
 
+@config_manager.read_only_config()
 def health_state() -> Dict[str, Any]:
     """给 --doctor / --status 用的健康快照"""
     h = _load_health()
@@ -1553,57 +1887,66 @@ def health_state() -> Dict[str, Any]:
     # 仍显示「当前仍失败」，因为池里那条连接一直活着、从未触发 _health_record_success）。
     _ok_at = str(h.get("last_ok_at") or "")
     _err_at = str(h.get("last_error_at") or "")
-    _recovered = bool(_ok_at and _err_at and _ok_at > _err_at)
+    # 同一秒内连接可能先失败后恢复。时间相等时以连续失败计数判定先后。
+    _recovered = bool(_ok_at and _err_at and
+                      (_ok_at > _err_at or
+                       (_ok_at == _err_at and not h["consecutive_failures"])))
     h["last_error_recovered"] = bool(h.get("last_error")) and _recovered
     h["current_state"] = (
         "breaker_open" if h["breaker_open"]
         else ("degraded" if int(h.get("consecutive_failures") or 0) > 0 else "ok")
     )
     h["last_error_is_current"] = bool(h.get("last_error")) and not _recovered
+    # 停用是**配置状态**，不是故障：consecutive_failures / last_error 都是停用前
+    # （或别的调用方）留下的历史，照常报 degraded 会让使用者以为库坏了。
+    if not is_db_enabled():
+        h["current_state"] = "disabled"
+        h["last_error_is_current"] = False
     return h
 
 
 def _health_record_success() -> None:
-    h = _load_health()
-    h["consecutive_failures"] = 0
-    h["breaker_open_until"] = 0
-    h["last_ok_at"] = datetime.now().isoformat(timespec="seconds")
-    # last_error 记的是「历史最后一次错误」，成功一次就该标出它已经翻篇——否则库
-    # 早就恢复了、last_error 还停在几天前，单看这一项会误判成「现在连不上」。
-    if h.get("last_error"):
-        h["last_error_resolved_at"] = h["last_ok_at"]
-    _save_health(h)
+    def update(h):
+        h["consecutive_failures"] = 0
+        h["breaker_open_until"] = 0
+        h["last_ok_at"] = datetime.now().isoformat(timespec="seconds")
+        if h.get("last_error"):
+            h["last_error_resolved_at"] = h["last_ok_at"]
+    _update_health(update)
 
 
 def _health_record_failure(exc: BaseException) -> None:
-    h = _load_health()
-    n = int(h.get("consecutive_failures") or 0) + 1
-    h["consecutive_failures"] = n
-    h["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
-    h["last_error_at"] = datetime.now().isoformat(timespec="seconds")
     threshold = int(_fo_get("breaker_threshold", 3))
-    opened_now = False
-    if n >= threshold and float(h.get("breaker_open_until") or 0) <= _time.time():
-        cooldown = int(_fo_get("breaker_cooldown_seconds", 120))
-        h["breaker_open_until"] = _time.time() + cooldown
-        h["breaker_opened_at"] = datetime.now().isoformat(timespec="seconds")
-        opened_now = True
-    _save_health(h)
-    if opened_now:
+    cooldown = int(_fo_get("breaker_cooldown_seconds", 120))
+    opened = []
+
+    def update(h):
+        n = int(h.get("consecutive_failures") or 0) + 1
+        h["consecutive_failures"] = n
+        h["last_error"] = _error_label(exc)
+        h["last_error_at"] = datetime.now().isoformat(timespec="seconds")
+        if n >= threshold and float(h.get("breaker_open_until") or 0) <= _time.time():
+            h["breaker_open_until"] = _time.time() + cooldown
+            h["breaker_opened_at"] = h["last_error_at"]
+            opened.append(n)
+
+    _update_health(update)
+    if opened:
+        try:
+            backlog = str(spool_count())
+        except OSError:
+            backlog = "未知"
+        # 告警只报告数量和错误类型。
         _notify("auto-skills 落库熔断",
-                f"连续 {n} 次无法使用数据库，已熔断 {_fo_get('breaker_cooldown_seconds', 120)} 秒。\\n"
-                f"最后一次错误：{h['last_error']}\\n"
-                f"期间失败的记录已本地暂存，库恢复后会自动补传。\\n"
-                f"待补传：{spool_count()} 条")
+                f"连续 {opened[0]} 次连接失败，暂停 {cooldown} 秒。\n"
+                f"错误类型 {type(exc).__name__}，待补传 {backlog} 条。")
 
-
-# ---------------------------------------------------------------- 本地暂存
 
 def _count_lines(p: Path) -> int:
     try:
-        with open(p, "r", encoding="utf-8") as f:
+        with open(p, "rb", opener=checked_jsonl_opener) as f:
             return sum(1 for line in f if line.strip())
-    except Exception:
+    except FileNotFoundError:
         return 0
 
 
@@ -1612,190 +1955,269 @@ def spool_count() -> int:
 
 
 def _append_jsonl(p: Path, obj: Dict[str, Any]) -> None:
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a", encoding="utf-8") as f:
-        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    line = (json.dumps(obj, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    with file_lock(p):
+        with open(p, "a+b", opener=checked_jsonl_opener) as handle:
+            if handle.seek(0, os.SEEK_END):
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    line = b"\n" + line
+            if handle.write(line) != len(line):
+                raise OSError("写入暂存记录不完整")
+            handle.flush()
+            os.fsync(handle.fileno())
 
 
 def spool_add(stream: str, fn_name: str, args, kwargs, error: BaseException) -> bool:
-    """把一次失败落库的调用参数暂存到本地，等库恢复后补传。"""
+    """校验容量和追加使用同一个锁。补传中的新记录留到下一轮。"""
     if not _fo_get("enabled", True) or not _fo_get("spool_enabled", True):
         return False
-    limit = int(_fo_get("spool_max_records", 2000))
-    if spool_count() >= limit:
-        _log_db_error("spool_add", RuntimeError(f"暂存已满（{limit} 条），本次丢弃以保护磁盘"))
-        return False
-    rec = {
-        "at": datetime.now().isoformat(timespec="seconds"),
-        "stream": stream,
-        "fn": fn_name,
-        "args": list(args or []),
-        "kwargs": dict(kwargs or {}),
-        "attempts": 0,
-        "error": f"{type(error).__name__}: {error}"[:300],
-    }
+    rec = {"at": datetime.now().isoformat(timespec="seconds"), "stream": stream,
+           "fn": fn_name, "args": list(args or []), "kwargs": dict(kwargs or {}),
+           "event_id": uuid.uuid4().hex, "attempts": 0, "error": _error_label(error)}
     try:
-        json.dumps(rec, ensure_ascii=False)   # 不可序列化就别存（避免补传时炸）
-    except Exception as e:
-        _log_db_error("spool_add", RuntimeError(f"参数不可序列化，无法暂存：{e}"))
-        return False
-    try:
-        _append_jsonl(_spool_file(), rec)
+        limit = int(_fo_get("spool_max_records", 2000))
+        path = _spool_file()
+        with file_lock(path):
+            if spool_count() >= limit:
+                raise RuntimeError(f"暂存已满（{limit} 条），本次未能保存新记录")
+            _append_jsonl(path, rec)
         return True
-    except Exception as e:
-        _log_db_error("spool_add", e)
+    except Exception as exc:
+        _log_db_error("spool_add", exc)
         return False
 
 
-def _spool_on_failure(stream: str, fn_name: str, args, kwargs, exc: BaseException) -> None:
-    """落库失败的统一收口：记日志 + 本地暂存，绝不抛给调用方。"""
+def _spool_on_failure(stream: str, fn_name: str, args, kwargs, exc: BaseException) -> bool:
     _log_db_error(fn_name, exc)
-    spool_add(stream, fn_name, args, kwargs, exc)
+    # 正在重放的失败项由调用者在原位置增加次数，不能另起相同记录。
+    return not _REPLAY_GUARD["running"] and spool_add(stream, fn_name, args, kwargs, exc)
 
 
-def _read_spool() -> List[Dict[str, Any]]:
-    """读暂存队列。
-
-    损坏的行不能静默跳过：暂存是「数据不丢」的最后一道防线，而调用方
-    （spool_replay / spool_purge_expired）读完会**整体重写**这个文件 ——
-    跳过一行就等于在重写时把它永久删掉。使用者必须知道丢了几条。
-    """
-    out: List[Dict[str, Any]] = []
+def _read_spool(*, strict: bool = False) -> List[Dict[str, Any]]:
+    """诊断可以展示可读记录，任何涉及重写的操作遇到坏行必须保留原文件。"""
+    out = []
+    seen = set()
     bad = 0
     try:
-        with open(_spool_file(), "r", encoding="utf-8") as f:
+        with open(_spool_file(), "rb", opener=checked_jsonl_opener) as f:
             for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        out.append(json.loads(line))
-                    except Exception:
-                        bad += 1
+                if not line.strip():
+                    continue
+                try:
+                    item = strict_json_load(line.decode("utf-8"))
+                    if (not isinstance(item, dict) or not isinstance(item.get("fn"), str)
+                            or not isinstance(item.get("stream", ""), str)
+                            or not isinstance(item.get("args", []), list)
+                            or not isinstance(item.get("kwargs", {}), dict)
+                            or type(item.get("attempts", 0)) is not int
+                            or item.get("attempts", 0) < 0):
+                        raise ValueError("无效的暂存记录")
+                    if "event_id" in item:
+                        event = item["event_id"]
+                        if not isinstance(event, str) or not re.fullmatch("[a-f0-9]{32}", event) or event in seen:
+                            raise ValueError("暂存记录标识无效或重复")
+                        seen.add(event)
+                    # 读到不完整的 Unicode 或非有限数时，同样禁止覆盖文件。
+                    if strict:
+                        json.dumps(item, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    out.append(item)
+                except (ValueError, RecursionError, OverflowError):
+                    bad += 1
     except FileNotFoundError:
-        pass
-    except Exception as e:
-        _log_db_error("_read_spool", e)
+        return []
+    except OSError as exc:
+        if strict:
+            raise
+        _log_db_error("_read_spool", exc)
     if bad:
-        print("[!] 暂存队列有 %d 行无法解析，已跳过（这些记录不会被补传）。"
-              % bad, file=sys.stderr)
-        print("    文件：%s" % _spool_file(), file=sys.stderr)
+        msg = "暂存队列有 %d 行无法解析，原文件已保留。文件：%s" % (bad, _spool_file())
+        _notice("[!] " + msg, file=sys.stderr)
+        if strict:
+            raise ValueError("暂存文件含损坏记录")
     return out
 
 
 def _write_spool(items: List[Dict[str, Any]]) -> None:
-    p = _spool_file()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.parent / (p.name + ".tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            for it in items:
-                f.write(json.dumps(it, ensure_ascii=False) + "\n")
-        tmp.replace(p)
-    except Exception as e:
-        _log_db_error("_write_spool", e)
+    path = _spool_file()
+    with file_lock(path):
+        _atomic_text(path, "".join(json.dumps(it, ensure_ascii=False, allow_nan=False) + "\n" for it in items))
+
+
+def _queue_snapshot():
+    with file_lock(_spool_file()):
+        items = _read_spool(strict=True)
+        # 老格式队列没有标识。先持久化标识，随后才能跨进程识别同一笔重试。
+        migrated = False
+        for item in items:
+            if "event_id" not in item and is_stream_enabled(item.get("stream", "")):
+                item["event_id"] = uuid.uuid4().hex
+                migrated = True
+        if migrated:
+            _write_spool(items)
+        return items
+
+
+def _event_key(item: dict) -> str:
+    payload = [item["event_id"], item.get("stream"), item["fn"], item.get("args"), item.get("kwargs")]
+    body = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _archive_dead(items):
+    """若死信已追加但主队列未成功切换，重试时保留唯一一份。"""
+    if not items:
+        return
+    path = _dead_file()
+    with file_lock(path):
+        todo = {row["event_id"]: row for row in items}
+        if path.exists():
+            with open(path, "rb", opener=checked_jsonl_opener) as src:
+                for line in src:
+                    try:
+                        row = strict_json_load(line.decode("utf-8"))
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(row, dict) and isinstance(row.get("event_id"), str):
+                        key = row["event_id"]
+                        if key in todo:
+                            if _event_key(row) != _event_key(todo[key]):
+                                raise ValueError("死信标识对应不同记录")
+                            todo.pop(key)
+        for row in todo.values():
+            _append_jsonl(path, row)
+
+
+def _commit_queue(original, remaining, dead):
+    """补传期间写入者可以继续追加。只替换已处理的前缀，保留其余记录。"""
+    path = _spool_file()
+    with file_lock(path):
+        latest = _read_spool(strict=True)
+        if latest[:len(original)] != original:
+            raise RuntimeError("暂存队列已变化，未覆盖新内容")
+        _archive_dead(dead)
+        if original != remaining:
+            _write_spool(remaining + latest[len(original):])
+
+
+def _consumer_lock():
+    # 生产者只拿 pending 锁。消费者按 consumer → pending 的固定顺序取锁。
+    return file_lock(_spool_file().with_name("consumer"), timeout=10.0)
 
 
 def spool_purge_expired() -> int:
-    """丢弃超过 spool_max_age_days 的暂存记录，防止无限积压。"""
     days = float(_fo_get("spool_max_age_days", 7))
-    if days <= 0:
+    if days <= 0 or not is_db_enabled() or not _spool_file().is_file():
         return 0
-    items = _read_spool()
-    if not items:
-        return 0
-    cutoff = datetime.now().timestamp() - days * 86400
-    keep, dropped = [], []
-    for it in items:
-        try:
-            ts = datetime.fromisoformat(it.get("at", "")).timestamp()
-        except Exception:
-            ts = _time.time()
-        (keep if ts >= cutoff else dropped).append(it)
-    if dropped:
-        for it in dropped:
-            _append_jsonl(_dead_file(), dict(it, dead_reason="expired"))
-        _write_spool(keep)
-        _log_db_error("spool_purge_expired",
-                      RuntimeError(f"{len(dropped)} 条暂存超过 {days} 天，已移入 dead.jsonl"))
-    return len(dropped)
+    with _consumer_lock():
+        items = _queue_snapshot()
+        cutoff = datetime.now().timestamp() - days * 86400
+        keep, dropped = [], []
+        for it in items:
+            try:
+                ts = datetime.fromisoformat(it.get("at", "")).timestamp()
+            except (ValueError, TypeError, OverflowError, OSError):
+                ts = _time.time()
+            if ts < cutoff and is_stream_enabled(it.get("stream", "")):
+                dropped.append(dict(it, dead_reason="expired"))
+            else:
+                keep.append(it)
+        if dropped:
+            _commit_queue(items, keep, dropped)
+            _log_db_error("spool_purge_expired",
+                          RuntimeError(f"{len(dropped)} 条暂存超过 {days} 天，已移入 dead.jsonl"))
+        return len(dropped)
+
+
+def _replay_handlers():
+    """队列只接受六个已声明的数据流及其对应函数。"""
+    return {"task_claim": record_task_claim_db, "task_done": record_task_done_db,
+            "tool_trace": record_tool_trace_db, "router_audit": record_router_audit_db,
+            "skill_registry": sync_skills_registry_to_db, "academic_references": _import_refs_raw}
+
+
+_REPLAY_NAMES = {stream: fn.__name__ for stream, fn in _replay_handlers().items()}
+
+
+def _retire_deliveries(keys):
+    """仅在本地队列提交成功后释放短期回执。清理失败不会重投业务数据。"""
+    if not keys:
+        return
+    try:
+        with _write_connection(atomic=True) as conn, conn.cursor() as cursor:
+            for start in range(0, len(keys), 300):
+                chunk = keys[start:start + 300]
+                markers = ",".join(["%s"] * len(chunk))
+                cursor.execute(f"DELETE FROM db_replay_receipts WHERE event_key IN ({markers})", tuple(chunk))
+    except Exception as exc:
+        _log_db_error("receipt_cleanup", exc)
 
 
 def spool_replay(limit: int = 50) -> tuple:
-    """把暂存记录按原参数重新调用对应落库函数。返回 (成功数, 仍失败数)。"""
-    if not is_db_enabled():
-        # 库是「按配置关闭」而非「暂时连不上」：此时重放只会把每条记录的 attempts
-        # 加一，满 max_attempts 后推进 dead.jsonl —— 一次误操作就把还完好的积压
-        # 烧成死信。原样保留，等真正恢复（或临时开回开关）后再补。
-        # 与 _maybe_replay 的区别：那条路只在连接成功后才走到，天然不可能在关闭态
-        # 触发；而这里是 --flush-spool 的手动入口，没人拦。
+    """单消费者补传。读写异常时保留队列并返回失败，禁止把未确认的补传报告为成功。"""
+    if not is_db_enabled() or _REPLAY_GUARD["running"]:
         return (0, 0)
-    # 防重入：外层每调一次落库函数，get_db_connection() 内部都可能触发
-    # _maybe_replay()，它会再进一次本函数；内层跑完用 _write_spool() 覆盖掉外层
-    # 仍在处理的 items，结果同一条记录被落库两次、已重放的又复活
-    # （agy 第 57 轮 high：--flush-spool 实测每条写了两遍，spool_replay(limit=1)
-    # 还会把已重放的那条写回 pending）。
-    # _maybe_replay 自己**不设**这个 guard（它正是靠它判断的），所以由这里设、finally 清。
-    if _REPLAY_GUARD["running"]:
+    if type(limit) is not int or limit <= 0:
         return (0, 0)
-    _REPLAY_GUARD["running"] = True
+    _REPLAY_GUARD.update(running=True, confirmed=[], delivery=None, legacy=False)
     try:
-        items = _read_spool()
-        if not items:
+        if not _spool_file().exists():
             return (0, 0)
-        max_attempts = int(_fo_get("max_attempts", 5))
-        g = globals()
-        replayed = failed = 0
-        keep: List[Dict[str, Any]] = []
-        handled = 0
-
-        # 遍历全表而不是 items[:limit]：**被配置停用的记录不占 limit 名额**。
-        # 两条缺陷一起修（agy 第 56 轮 #8）：
-        #   ① 把 no-op 的 False 当写失败，满 max_attempts 后把还完好的积压推进
-        #      dead.jsonl（codex 复核 P2）；
-        #   ② 停用记录若排在前面且 >= limit 条，后面的启用记录永远轮不到
-        #      （实测 50 条停用 router_audit + 1 条启用 task_claim → (0, 0) 且 51 条
-        #      全部原地不动）。改为「停用只 keep、不计数」，顺序与内容都不变，
-        #      也不再有队头阻塞。
-        for it in items:
-            if handled >= limit:
-                keep.append(it)          # 本轮名额已满，原样保留
-                continue
-            _stream = it.get("stream")
-            if _stream and not is_stream_enabled(_stream):
-                keep.append(it)          # 配置停用：保留、不消耗重试次数、不占名额
-                continue
-            handled += 1
-            fn = g.get(it.get("fn") or "")
-            if fn is None:
-                _append_jsonl(_dead_file(), dict(it, dead_reason="unknown_fn"))
-                failed += 1
-                continue
-            ok = False
-            try:
-                ok = bool(fn(*(it.get("args") or []), **(it.get("kwargs") or {})))
-            except Exception as e:
-                _log_db_error(f"replay:{it.get('fn')}", e)
-            if ok:
-                replayed += 1
-            else:
-                it["attempts"] = int(it.get("attempts") or 0) + 1
-                if it["attempts"] >= max_attempts:
-                    _append_jsonl(_dead_file(), dict(it, dead_reason="max_attempts"))
+        with _consumer_lock():
+            items = _queue_snapshot()
+            maximum = int(_fo_get("max_attempts", 5))
+            handlers = _replay_handlers()
+            replayed = failed = 0
+            keep, dead = [], []
+            for item in items:
+                stream = item.get("stream")
+                if replayed + failed >= limit or (stream and not is_stream_enabled(stream)):
+                    keep.append(item)
+                    continue
+                fn = handlers.get(stream)
+                if fn is None or item["fn"] != _REPLAY_NAMES.get(stream):
+                    dead.append(dict(item, dead_reason="unknown_fn"))
+                    failed += 1
+                    continue
+                _REPLAY_GUARD["delivery"] = (stream, _event_key(item))
+                try:
+                    ok = bool(fn(*(item.get("args") or []), **(item.get("kwargs") or {})))
+                except Exception as exc:
+                    _log_db_error("replay:" + stream, exc)
+                    ok = False
+                finally:
+                    _REPLAY_GUARD["delivery"] = None
+                if ok:
+                    replayed += 1
+                    continue
+                retry = dict(item, attempts=item.get("attempts", 0) + 1)
+                if retry["attempts"] >= maximum:
+                    dead.append(dict(retry, dead_reason="max_attempts"))
                 else:
-                    keep.append(it)
+                    keep.append(retry)
                 failed += 1
-
-        _write_spool(keep)
-        return (replayed, failed)
+            _commit_queue(items, keep, dead)
+            _retire_deliveries(_REPLAY_GUARD["confirmed"])
+            return replayed, failed
+    except Exception as exc:
+        _log_db_error("spool_replay", exc)
+        _notice("[!] 暂存补传未能确认，原队列已保留。请检查本地日志。", file=sys.stderr)
+        return (0, 1)
     finally:
-        _REPLAY_GUARD["running"] = False
+        _REPLAY_GUARD.update(running=False, confirmed=[], delivery=None, legacy=False)
 
 
 def _maybe_replay() -> None:
     """库刚连上时顺手补传。节流 + 防重入（补传本身会再进 get_db_connection）。"""
-    if not _fo_get("enabled", True) or _REPLAY_GUARD["running"]:
+    if (_REPLAY_GUARD["running"] or not _fo_get("enabled", True)
+            or not _fo_get("spool_enabled", True) or not _fo_get("replay_batch", 50)):
         return
-    if spool_count() == 0:
+    try:
+        if spool_count() == 0:
+            return
+    except OSError as exc:
+        # 一个不可访问的暂存队列不应中断本次已建立的数据库连接。
+        _log_db_error("_maybe_replay", exc)
         return
     h = _load_health()
     interval = float(_fo_get("replay_interval_seconds", 60))
@@ -1810,11 +2232,11 @@ def _maybe_replay() -> None:
     try:
         spool_purge_expired()
         ok, bad = spool_replay(limit=int(_fo_get("replay_batch", 50)))
-        h = _load_health()
-        h["last_replay_at"] = _time.time()
-        h["last_replay_at_human"] = datetime.now().isoformat(timespec="seconds")
-        h["last_replay_result"] = f"补传成功 {ok} 条，仍待补 {spool_count()} 条"
-        _save_health(h)
+        result = f"补传成功 {ok} 条，失败 {bad} 条，仍待补 {spool_count()} 条"
+        _update_health(lambda state: state.update(
+            last_replay_at=_time.time(),
+            last_replay_at_human=datetime.now().isoformat(timespec="seconds"),
+            last_replay_result=result))
     except Exception as e:
         _log_db_error("_maybe_replay", e)
 
@@ -1828,14 +2250,13 @@ def _maybe_replay() -> None:
 #   也就是 2 次完整握手 ≈ 2.7s —— 占路由全程 3.0s 的 90%+。
 #   复用一个连接即可省下其中一次握手（1.1~1.6s）。
 #
-# 为什么用「包装 close()」而不是改 13 个调用点：
-#   全部调用方都写成 `conn = get_db_connection() ... conn.close()`。
-#   包装后 close() 的语义从「关闭」变为「归还」，调用点一行不用改，出错面最小。
+# close() 归还当前线程的可用连接。多步操作显式提交或回滚。
+# 发生异常时 _write_connection 丢弃底层连接，下一次写入重新建连。
 #
 # 存活检查只在「闲置超过阈值」时做：
 #   热路径是 取→用→还，间隔毫秒级，连接不可能失效，ping 就是白花一个 RTT；
 #   长驻进程（定时器/看门狗）闲置久了才需要确认，那时一个 RTT 可以接受。
-_POOL: Dict[str, Any] = {"conn": None, "idle_since": 0.0}
+_POOL = _ThreadState(conn=None, idle_since=0.0, key=None)
 _POOL_IDLE_PING_AFTER = 30.0     # 闲置超过 30s 才 ping 存活
 
 
@@ -1851,96 +2272,97 @@ def _reuse_enabled() -> bool:
         return True
 
 
+def _connection_identity():
+    """只绑定进程、数据库实例和文件身份，不存储连接密码。"""
+    cfg = db_config()
+    if str(cfg.get("type", "mysql")).strip().lower() == "sqlite":
+        path = _sqlite_path(cfg)
+        try:
+            info = path.stat()
+            identity = (info.st_dev, info.st_ino)
+        except OSError:
+            identity = None
+        return os.getpid(), "sqlite", os.path.normcase(str(path)), identity
+    return (os.getpid(), "mysql", cfg.get("host"), cfg.get("port"), cfg.get("user"), cfg.get("dbname"))
+
+
 class _PooledConnection:
-    """让 close() 变成「归还池子」而不是「真关」。
+    """借用一个连接。关闭后与底层对象脱钩，异常退出时不把坏连接归还。"""
+    __slots__ = ("_raw", "_key", "_owner")
 
-    其余属性/方法一律透传给底层连接（cursor / ping / commit ...）。
-    """
-
-    __slots__ = ("_raw",)
-
-    def __init__(self, raw):
+    def __init__(self, raw, key=None):
         object.__setattr__(self, "_raw", raw)
+        object.__setattr__(self, "_key", _connection_identity() if key is None else key)
+        object.__setattr__(self, "_owner", threading.get_ident())
+
+    def _active(self):
+        if self._raw is None:
+            raise RuntimeError("连接已归还")
+        if self._owner != threading.get_ident() or self._key[0] != os.getpid():
+            raise RuntimeError("连接仅可在原进程和线程使用")
+        return self._raw
 
     def __getattr__(self, name):
-        return getattr(object.__getattribute__(self, "_raw"), name)
+        return getattr(self._active(), name)
 
     def __setattr__(self, name, value):
-        setattr(object.__getattribute__(self, "_raw"), name, value)
+        setattr(self._active(), name, value)
 
     def __enter__(self):
+        self._active()
         return self
 
-    def __exit__(self, *exc):
-        self.close()
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.close()
+        else:
+            self.really_close()
         return False
 
     def close(self):
-        """归还而非关闭（真正关闭用 really_close）。"""
-        _release_pooled(object.__getattribute__(self, "_raw"))
+        if self._raw is None:
+            return
+        raw = self._active()
+        object.__setattr__(self, "_raw", None)
+        if _reuse_enabled() and _POOL["conn"] is None:
+            _POOL.update(conn=raw, idle_since=_time.time(), key=self._key)
+        else:
+            with contextlib.suppress(Exception):
+                raw.close()
 
     def really_close(self):
-        object.__getattribute__(self, "_raw").close()
-
-
-def _release_pooled(raw) -> None:
-    """把底层连接放回池子；池子已有人（或已关闭）就真关掉。"""
-    if not _reuse_enabled():
-        try:
+        if self._raw is not None:
+            raw = self._active()
+            object.__setattr__(self, "_raw", None)
             raw.close()
-        except Exception:
-            pass
-        return
-    if _POOL["conn"] is None:
-        _POOL["conn"] = raw
-        _POOL["idle_since"] = _time.time()
-    else:
-        # 池子只留一条：多出来的直接关，避免连接泄漏
-        try:
-            raw.close()
-        except Exception:
-            pass
 
 
 def _acquire_pooled():
-    """取池中连接（必要时先验活）。没有可用连接返回 None。"""
     raw = _POOL["conn"]
     if raw is None:
         return None
-
-    idle = _time.time() - float(_POOL["idle_since"] or 0)
-    if idle > _POOL_IDLE_PING_AFTER:
-        # 闲置久了才验活：reconnect=False 表示「坏了就报错」，
-        # 由我们决定丢弃重建，而不是让驱动悄悄换一条连接。
-        try:
-            raw.ping(reconnect=False)
-        except Exception:
-            try:
-                raw.close()
-            except Exception:
-                pass
-            _POOL["conn"] = None
-            return None
-
-    _POOL["conn"] = None          # 先摘出来，防止同一连接被两处同时持有
-    return _PooledConnection(raw)
+    key = _POOL["key"]
+    idle = _time.time() - _POOL["idle_since"]
+    _POOL.update(conn=None, idle_since=0.0, key=None)
+    try:
+        if _reuse_enabled() and key == _connection_identity():
+            if idle > _POOL_IDLE_PING_AFTER:
+                raw.ping(reconnect=False)
+            return _PooledConnection(raw, key)
+    except Exception:
+        pass
+    with contextlib.suppress(Exception):
+        raw.close()
+    return None
 
 
 def close_db_pool() -> None:
-    """进程收尾时调用，真正关闭池中连接并复位池状态。
-
-    idle_since 也一并归零：当前 conn 为 None 时没人读它，留着无害；
-    但「池空 ⟺ 状态干净」这个不变式不成立时，将来任何新增的读取路径
-    都会踩到陈旧值。刻意不省这一行。
-    """
+    """释放当前线程唯一的闲置连接。"""
     raw = _POOL.get("conn")
-    _POOL["conn"] = None
-    _POOL["idle_since"] = 0.0
+    _POOL.update(conn=None, idle_since=0.0, key=None)
     if raw is not None:
-        try:
+        with contextlib.suppress(Exception):
             raw.close()
-        except Exception:
-            pass
 
 
 def get_db_connection(timeout: int = 8):
@@ -1979,6 +2401,7 @@ def get_db_connection(timeout: int = 8):
     return conn
 
 
+@config_manager.read_only_config()
 def print_db_doctor() -> bool:
     """落库健康自检：开关 / 连通性 / 熔断 / 暂存积压。"""
     print("=" * 70)
@@ -1987,27 +2410,38 @@ def print_db_doctor() -> bool:
     cfg = db_config()
     print(f"  enabled            : {cfg.get('enabled')}")
     print(f"  type               : {cfg.get('type')}")
-    print(f"  分项开关           : ", end="")
+    print("  分项开关           : ", end="")
     print(", ".join(f"{s}={'on' if is_stream_enabled(s) else 'off'}" for s in STREAM_TABLES))
     print(f"  failover.enabled   : {_fo_get('enabled', True)}")
     print(f"  breaker_threshold  : {_fo_get('breaker_threshold', 3)} 次"
           f"  cooldown={_fo_get('breaker_cooldown_seconds', 120)}s")
 
-    h = health_state()
+    try:
+        _health_file()
+        h = health_state()
+        pending, dead = _spool_file(), _dead_file()
+    except OSError as exc:
+        print(f"[FAIL] 无法核实本地状态或队列（{_error_label(exc)}），请核对私有目录、文件链接及权限。",
+              file=sys.stderr)
+        return False
     print("-" * 70)
-    print(f"  当前状态           : {h['current_state']}")
+    state_text = "已停用（database.enabled=false）" if h["current_state"] == "disabled" else h["current_state"]
+    print(f"  当前状态           : {state_text}")
     print(f"  熔断器             : {'【打开】剩余 ' + str(h['breaker_remaining_seconds']) + 's' if h['breaker_open'] else '正常（闭合）'}")
     print(f"  连续失败次数       : {h.get('consecutive_failures', 0)}")
     print(f"  上次成功           : {h.get('last_ok_at', '—')}")
     _lerr = h.get("last_error") or ""
     if _lerr:
-        _tag = "（当前仍失败）" if h.get("last_error_is_current") else "（历史，之后已成功恢复）"
+        if h["current_state"] == "disabled":
+            _tag = "（历史，落库已停用）"
+        else:
+            _tag = "（当前仍失败）" if h.get("last_error_is_current") else "（历史，之后已成功恢复）"
         print(f"  上次失败           : {h.get('last_error_at', '—')}{_tag}  {_lerr[:90]}")
     else:
-        print(f"  上次失败           : —")
+        print("  上次失败           : —")
     print(f"  上次补传           : {h.get('last_replay_at_human', '—')}  {h.get('last_replay_result', '')}")
-    print(f"  暂存待补传         : {h['spool_pending']} 条   （{_spool_file()}）")
-    print(f"  暂存已放弃         : {h['spool_dead']} 条   （{_dead_file()}）")
+    print(f"  暂存待补传         : {h['spool_pending']} 条   （{pending}）")
+    print(f"  暂存已放弃         : {h['spool_dead']} 条   （{dead}）")
 
     print("-" * 70)
     if not is_db_enabled():
@@ -2017,35 +2451,18 @@ def print_db_doctor() -> bool:
         print("=" * 70)
         return True
     try:
-        if _isolation_active():
-            # 隔离态：只读打开，库不存在就跳过（一个自检不该顺手建库建表）；
-            # 探测 SQL 也必须换方言，MySQL 的 VERSION() 在 SQLite 下必然失败。
-            _iso_path = _isolation_path()
-            if _iso_path is None or not _iso_path.exists():
-                print("  实时连通性         : 跳过（隔离库尚未创建，未连接、未建表）")
-                print("=" * 70)
-                return True
-            import sqlite3 as _sqlite3
-            # 必须用 Path.as_uri()：路径里出现 `#` 时，`file:C:/a#b.db?mode=ro`
-            # 会在 `#` 处截断，打开的是另一个文件且 mode=ro 失效（实测会新建 `with`）。
-            conn = _sqlite3.connect(_iso_path.as_uri() + "?mode=ro", uri=True)
-            # sqlite3.Cursor 不支持上下文管理器（只有 Connection 支持）：沿用
-            # `with conn.cursor()` 会让健康库也抛 AttributeError，自检恒返回 1。
-            ver = conn.execute("SELECT sqlite_version()").fetchone()[0]
-        else:
-            # 刻意绕过连接池（_get_db_connection_raw）：
-            # 复用池里的旧连接会让「实时连通性」变成一句假话——
-            # 网络已经断了、池里那条还没被发现坏，照样回报 OK。
-            # 自检要的就是一次真实的握手，那个 RTT 是它该花的成本。
-            conn = _get_db_connection_raw()
-            with conn.cursor() as cur:
-                cur.execute("SELECT VERSION()")
-                ver = cur.fetchone()[0]
-        conn.close()
+        sqlite_file = _probe_sqlite_path()
+        if sqlite_file is not None and not sqlite_file.exists():
+            print("  实时连通性         : 跳过（SQLite 库尚未创建，未连接、未建表）")
+            print("=" * 70)
+            return True
+        with closing(_get_db_connection_raw(read_only=True)) as conn, closing(conn.cursor()) as cur:
+            cur.execute("SELECT sqlite_version()" if sqlite_file is not None else "SELECT VERSION()")
+            ver = cur.fetchone()[0]
         print(f"  实时连通性         : OK（服务端 {ver}）")
         conn_ok = True
     except Exception as e:
-        print(f"  实时连通性         : 失败 —— {type(e).__name__}: {e}")
+        print(f"  实时连通性         : 失败 —— {_error_label(e)}")
         conn_ok = False
     print("=" * 70)
     return bool(conn_ok)
@@ -2060,24 +2477,46 @@ def main():
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--test", action="store_true", help="测试数据库连接与版本信息（只读）")
-    parser.add_argument("--init-db", action="store_true", help="[写] 初始化创建全部数据表结构")
-    parser.add_argument("--status", action="store_true", help="查看数据库记录概况（只读）")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--test", action="store_true", help="测试数据库连接与版本信息（只读）")
+    action.add_argument("--init-db", action="store_true", help="[写] 初始化创建全部数据表结构")
+    action.add_argument("--status", action="store_true", help="查看数据库记录概况（只读）")
     parser.add_argument("--strict", action="store_true",
                         help="配合 --status：落库已启用但查询失败时返回非零（供健康门禁使用）")
-    parser.add_argument("--sync-skills", action="store_true", help="[写] 将当前技能台账同步至数据库")
-    parser.add_argument("--import-refs", help="[写] 导入参考文献定义文件至数据库 (如 compile_references_100.py)")
+    action.add_argument("--sync-skills", action="store_true", help="[写] 同步技能台账，默认仅公开技能")
+    parser.add_argument("--dry-run", action="store_true", help="配合 --sync-skills 只读预演范围和条数")
+    action.add_argument("--import-refs", help="[写] 导入 JSON 或 Python 中的静态 references 数组，不执行来源文件")
 
-    parser.add_argument("--doctor", action="store_true", help="落库健康自检：开关/连通性/熔断/暂存积压（只读）")
-    parser.add_argument("--flush-spool", action="store_true", help="[写] 手动补传本地暂存的失败记录")
-    parser.add_argument("--cleanup-traces", type=int, nargs="?", const=30, default=None,
+    action.add_argument("--doctor", action="store_true", help="落库健康自检：开关/连通性/熔断/暂存积压（只读）")
+    action.add_argument("--flush-spool", action="store_true", help="[写] 手动补传本地暂存的失败记录")
+    action.add_argument("--cleanup-traces", type=int, nargs="?", const=30, default=None,
                         help="[写·会删行] 执行指定天数(默认30天)滚动清理过期工具调用轨迹")
 
     args = parser.parse_args()
+    if args.dry_run and not args.sync_skills:
+        parser.error("--dry-run 仅适用于 --sync-skills")
+    if args.strict:
+        if (args.init_db or args.sync_skills or args.import_refs is not None or args.doctor
+                or args.flush_spool or args.cleanup_traces is not None or args.test):
+            parser.error("--strict 仅适用于 --status")
+        args.status = True
+    if args.import_refs is not None and not args.import_refs.strip():
+        parser.error("--import-refs 需要参考文献文件路径")
+
+    try:
+        isolated = _isolation_path()
+    except ValueError:
+        parser.error(f"{ISOLATE_ENV} 需要临时 SQLite 文件的绝对路径，不能填写布尔开关。")
+    if isolated is None:
+        _, issue = _persistent_config()
+        if issue:
+            print(f"[FAIL] 无法核实落库配置或安装来源（{issue}）。请核对配置并从源码运行 "
+                  "python scripts/wizard_setup.py --check-deploy。", file=sys.stderr)
+            sys.exit(1)
 
     if args.doctor:
         if not print_db_doctor():
-            print("[FAIL] 落库已启用，但实时连通性检查失败（见上）。", file=sys.stderr)
+            print("[FAIL] 落库自检未通过，详见上方信息。", file=sys.stderr)
             sys.exit(1)
         sys.exit(0)
 
@@ -2120,7 +2559,7 @@ def main():
         sys.exit(0)
 
     if args.test:
-        # 结果从结果层读：print_db_status() 只负责打印（保持无返回值）。
+        # 状态接口统一记录本次查询结果。
         print_db_status()
         if op_result("status")["state"] == OP_FAILED:
             print("[FAIL] 数据库连接或查询失败（--test 需要一次真实读数）。", file=sys.stderr)
@@ -2128,10 +2567,20 @@ def main():
         sys.exit(0)
 
     if args.init_db:
-        init_database_tables()
+        if not is_db_enabled():
+            print("[SKIP] 落库已停用，未连接数据库或初始化表结构。")
+            sys.exit(0)
+        try:
+            init_database_tables()
+        except Exception as exc:
+            print(f"[FAIL] 初始化失败（{_error_label(exc)}），请核对目标、配置和建表权限。",
+                  file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
 
     if args.sync_skills:
+        if args.dry_run:
+            sys.exit(0 if preview_skill_import() else 1)
         cnt = sync_skills_registry_to_db()
         r = op_result("sync_skills")
         if r["state"] == OP_DISABLED:
@@ -2171,8 +2620,13 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_cli_streams()
     try:
         main()
+    except OSError as exc:
+        print(f"[FAIL] 无法核实存储状态（{_error_label(exc)}），请核对目录、文件链接及权限。",
+              file=sys.stderr)
+        sys.exit(1)
     finally:
         # main() 各分支都走 sys.exit()，SystemExit 也会经过 finally ——
         # 这里统一把池中连接真正关掉，不留半开连接。

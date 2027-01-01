@@ -30,8 +30,8 @@ import os
 import re
 import sys
 import json
-import shutil
 import argparse
+import tempfile
 import subprocess
 import urllib.request
 import urllib.parse
@@ -40,19 +40,18 @@ from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import masked_display
+    from .runtime_io import checked_jsonl_opener, configure_cli_streams, file_lock, masked_display
+    from . import private_sync_policy as _policy
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
+    if _here not in _sys.path and not any(
+            _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
+            for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import masked_display
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    from runtime_io import checked_jsonl_opener, configure_cli_streams, file_lock, masked_display
+    import private_sync_policy as _policy
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -82,6 +81,7 @@ def auto_detect_obsidian_env(
     """
     首次自动确定知识库的信息和同步方式
     """
+    _validate_location()
     print("[*] 正在自动侦测 Obsidian 知识库环境与最优同步机制...")
 
     # 1. 确定本地路径
@@ -104,8 +104,10 @@ def auto_detect_obsidian_env(
                 break
 
     # 2. 确定在线地址与密钥 (支持传参或环境变量，可留空)
-    online_url = (explicit_online_url or os.environ.get("OBSIDIAN_ONLINE_URL") or "").strip()
-    access_token = (explicit_token or os.environ.get("OBSIDIAN_ACCESS_TOKEN") or "").strip()
+    online_url = (os.environ.get("OBSIDIAN_ONLINE_URL", "")
+                  if explicit_online_url is None else explicit_online_url).strip()
+    access_token = (os.environ.get("OBSIDIAN_ACCESS_TOKEN", "")
+                    if explicit_token is None else explicit_token).strip()
 
     # 3. 判定本地是否为 Git 仓库
     is_git_vault = False
@@ -120,41 +122,22 @@ def auto_detect_obsidian_env(
                     cwd=local_vault_path,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True
+                    text=True, encoding="utf-8", errors="replace", timeout=10
                 )
                 git_remote = res.stdout.strip()
             except Exception:
                 pass
 
-    # 4. 智能裁决同步模式 (sync_mode)
-    if online_url and local_vault_path:
-        sync_mode = "hybrid"
-        mode_desc = f"混合模式：本地目录 ({local_vault_path}) + 在线端点 ({online_url})"
-    elif online_url and not local_vault_path:
-        sync_mode = "online_api"
-        mode_desc = f"在线知识库 API 模式：端点 ({online_url})，鉴权: {'Bearer Token' if access_token else '公开/匿名'}"
-    elif is_git_vault:
-        sync_mode = "git_sync"
-        mode_desc = f"本地 Git 知识库联动：路径 ({local_vault_path})，远端: {git_remote or '本地仓库'}"
-    elif local_vault_path:
-        sync_mode = "local_folder"
-        mode_desc = f"本地文件系统热同步：路径 ({local_vault_path})"
-    else:
-        # 如果全部留空，创建内嵌知识库
+    if not local_vault_path and not online_url:
         fallback_dir = EVOLUTION_DIR / "obsidian_sync" / "default_vault"
         fallback_dir.mkdir(parents=True, exist_ok=True)
         local_vault_path = str(fallback_dir.resolve())
-        sync_mode = "standalone_vault"
-        mode_desc = f"自洽独立知识库模式 (内置于 .evolution 工作区中)"
-
     detected_cfg = {
         "version": "2.0",
         "enabled": True,
         "vault_path": local_vault_path,
         "online_url": online_url,
         "access_token": access_token,
-        "sync_mode": sync_mode,
-        "mode_description": mode_desc,
         "is_git_backed": is_git_vault,
         "git_remote": git_remote,
         "sync_folders": ["skills", "workflows", "knowledge", "prompts"],
@@ -162,35 +145,121 @@ def auto_detect_obsidian_env(
         "detected_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     }
 
-    print(f"  [+] 自动判定同步方式: 【{sync_mode}】 -> {mode_desc}")
+    _update_mode(detected_cfg)
+    print(f"  [+] 自动判定同步方式: 【{detected_cfg['sync_mode']}】")
     return detected_cfg
 
 
-def load_config() -> Dict[str, Any]:
-    """读取或初始化配置"""
-    if CFG_PATH.exists():
-        try:
-            data = json.loads(CFG_PATH.read_text(encoding="utf-8"))
-            if "version" in data and "sync_mode" in data:
-                return data
-        except Exception:
-            pass
+def _update_mode(cfg):
+    local, online = cfg.get("vault_path"), cfg.get("online_url")
+    if online:
+        kind = "hybrid" if local else "online_api"
+    elif local and cfg.get("is_git_backed"):
+        kind = "git_sync"
+    elif local and Path(local) == EVOLUTION_DIR / "obsidian_sync" / "default_vault":
+        kind = "standalone_vault"
+    else:
+        kind = "local_folder" if local else "unconfigured"
+    cfg["sync_mode"] = kind
+    # 不把端点或远端 URL 再拼进描述字段，旧配置也不应在查看状态时回显。
+    cfg["mode_description"] = {
+        "hybrid": "本地目录与在线端点", "online_api": "在线知识库",
+        "git_sync": "本地 Git 知识库", "local_folder": "本地文件夹",
+        "standalone_vault": "内置知识库", "unconfigured": "尚未配置目标",
+    }[kind]
 
-    # 首次自动探测并写入
-    cfg = auto_detect_obsidian_env()
-    save_config(cfg)
-    return cfg
+
+def _validate_location():
+    try:
+        _policy.validate_evolution_root(EVOLUTION_DIR)
+        if _policy._root_link(CFG_PATH.parent):
+            raise ValueError("本机 Obsidian 配置目录不可通过链接指向其他位置")
+    except _policy.PolicyError as exc:
+        raise ValueError("私有目录不可用（%s）" % exc) from None
+
+
+def _validate_config_fields(cfg):
+    if not isinstance(cfg, dict) or any(
+            cfg.get(k) is not None and not isinstance(cfg[k], str)
+            for k in ("vault_path", "access_token", "online_url")):
+        raise ValueError("Obsidian 配置字段无效")
+    if "sync_folders" in cfg and (not isinstance(cfg["sync_folders"], list)
+                                  or not all(isinstance(v, str) for v in cfg["sync_folders"])):
+        raise ValueError("Obsidian 文件夹清单无效")
+
+
+def _read_existing_config():
+    _validate_location()
+    try:
+        with open(CFG_PATH, "rb", opener=checked_jsonl_opener) as stream:
+            cfg = _policy._parse_row(stream.read())
+        _validate_config_fields(cfg)
+        return cfg
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, RecursionError):
+        raise ValueError("Obsidian 配置无法读取，请核对原文件。") from None
+
+
+def configure_vault(vault=None, online=None, token=None):
+    """仅在首次初始化时填充默认选项。以后只更新用户明确指定的字段。"""
+    _validate_location()
+    if vault is None and online is None and token is None:
+        existing = _read_existing_config()
+        if existing is not None:
+            return existing
+    with file_lock(CFG_PATH):
+        existing = _read_existing_config()
+        if existing is None:
+            cfg = auto_detect_obsidian_env(vault, online, token)
+        else:
+            cfg = existing.copy()
+            if online is not None:
+                cfg["online_url"] = online.strip()
+            if token is not None:
+                cfg["access_token"] = token.strip()
+            if vault is not None:
+                update = auto_detect_obsidian_env(vault, cfg.get("online_url") or "",
+                                                  cfg.get("access_token") or "")
+                for k in ("vault_path", "is_git_backed", "git_remote", "detected_at"):
+                    cfg[k] = update[k]
+            if cfg == existing:
+                return cfg
+            _update_mode(cfg)
+        if not save_config(cfg):
+            raise OSError("保存 Obsidian 配置失败")
+        return cfg
+
+
+def load_config() -> Dict[str, Any]:
+    """首次自动探测；原配置读取失败时绝不重置。"""
+    return configure_vault()
 
 
 def save_config(cfg: Dict[str, Any]) -> bool:
+    tmp = None
     try:
-        CFG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        _validate_config_fields(cfg)
+        _validate_location()
+        with file_lock(CFG_PATH):
+            # 即使从库接口直接保存，也不覆盖无法解析或有歧义的旧配置。
+            _read_existing_config()
+            cfg = dict(cfg, updated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp",
+                                             dir=CFG_PATH.parent, delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(cfg, f, ensure_ascii=False, indent=2, allow_nan=False)
+            os.replace(tmp, CFG_PATH)
         return True
-    except Exception as e:
-        print(f"[ERROR] 保存 Obsidian 配置失败: {e}")
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
+        print(f"[ERROR] 保存 Obsidian 配置失败（{type(exc).__name__}）", file=sys.stderr)
         return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # ==============================================================================
@@ -203,6 +272,8 @@ def push_note_to_online_vault(online_url: str, token: str, subfolder: str, filen
     """
     if not online_url:
         return False, "在线知识库地址为空"
+    if _policy.outbound_issue():
+        return False, "当前安装仅限本机，未推送笔记"
 
     base_url = online_url.rstrip("/")
     api_url = f"{base_url}/api/v1/notes/{subfolder}/{filename}"
@@ -225,7 +296,7 @@ def push_note_to_online_vault(online_url: str, token: str, subfolder: str, filen
             return True, f"在线同步成功 (HTTP {resp.status})"
     except Exception as e:
         # 如果特定 PUT 接口不可用，记录但不阻断主流程
-        return False, f"在线推送通知或异常: {e}"
+        return False, f"在线推送失败（{type(e).__name__}）"
 
 
 # ==============================================================================
@@ -240,7 +311,13 @@ def import_skills_from_obsidian(vault_path: Optional[str] = None) -> Tuple[List[
     「知识库里没有带 #skill 的笔记」与「有笔记但全部解析失败」对使用者的
     意义完全不同，调用方必须能从返回值上分辨这两件事，并据此决定退出码。
     """
-    cfg = load_config()
+    try:
+        _validate_location()
+        if _policy._root_link(CUSTOM_SKILLS_DIR):
+            raise ValueError("无效的技能目录")
+        cfg = load_config() if vault_path is None else {}
+    except (OSError, ValueError) as exc:
+        return [], ["无法读取 Obsidian 配置（%s）" % type(exc).__name__]
     # 必须先在**字符串**上判空：Path("") 等于当前工作目录，既 exists() 为真、也会被
     # rglob 递归扫描——于是「路径没配」被当成「扫当前目录」，一次都不报错。
     raw_vault = (vault_path if vault_path is not None else cfg.get("vault_path", "")) or ""
@@ -263,15 +340,17 @@ def import_skills_from_obsidian(vault_path: Optional[str] = None) -> Tuple[List[
     seen: Dict[str, str] = {}          # 归一化技能名 → 首个来源笔记，用于暴露撞名
     collisions: List[str] = []
     for md_file in target_vault.rglob("*.md"):
-        if any(part.startswith(".") for part in md_file.parts):
+        # 只解释知识库内部的目录。库上方的隐藏目录或 skills 目录均与笔记无关。
+        rel_path = md_file.relative_to(target_vault)
+        if any(part.startswith(".") for part in rel_path.parts):
             continue
 
         try:
             text = md_file.read_text(encoding="utf-8", errors="ignore")
+            folded = text.lower()
             is_skill_candidate = (
-                "#skill" in text.lower() or 
-                "#agent-skill" in text.lower() or 
-                "skills" in [p.lower() for p in md_file.parts]
+                "#skill" in folded or "#agent-skill" in folded or
+                any(part.casefold() == "skills" for part in rel_path.parent.parts)
             )
 
             if is_skill_candidate:
@@ -305,8 +384,7 @@ def import_skills_from_obsidian(vault_path: Optional[str] = None) -> Tuple[List[
                 # 直接 f'"{值}"' 会把「他说"你好"」这类首行写成非法 YAML，
                 # 后果是该技能的 frontmatter 整块解析不了。
                 desc_yaml = json.dumps(first_line, ensure_ascii=False)
-                rel_yaml = json.dumps(str(md_file.relative_to(target_vault)),
-                                      ensure_ascii=False)
+                rel_yaml = json.dumps(str(rel_path), ensure_ascii=False)
                 formatted_content = f"""---
 name: {skill_name}
 description: {desc_yaml}
@@ -357,13 +435,16 @@ metadata:
         print(f"[FAIL] 未导入任何技能：{len(failed)} 个候选笔记全部解析失败"
               f"（原因见上）", file=sys.stderr)
     else:
-        print(f"[OK] 知识库中未发现带 #skill / #agent-skill 标记的笔记，无需导入。")
+        print("[OK] 知识库中未发现带 #skill / #agent-skill 标记的笔记，无需导入。")
 
     # 操作日志：知识库导入是「技能下载」的第二条来源（第一条是 tool_onboarder 收拢外部目录）。
     # 记 skips/failed 的数量，而不是只记成功 —— 「导入 0 个」到底是知识库里没有，
     # 还是全部解析失败，事后必须能从日志里分清。
     try:
-        from op_journal import record as _journal_record
+        if __package__:
+            from .op_journal import record as _journal_record
+        else:
+            from op_journal import record as _journal_record
         _journal_record(
             "skill.download",
             skill=(",".join(sorted(set(imported))) or None),
@@ -449,7 +530,7 @@ exported_at: "{now_str}"
 
     # 2. 若配置了在线知识库，尝试在线推送
     if online_url:
-        print(f"[*] 正在推送到在线知识库: {online_url} ...")
+        print("[*] 正在推送到已配置的在线知识库...")
         ok, msg = push_note_to_online_vault(
             online_url=online_url,
             token=token,
@@ -476,16 +557,17 @@ exported_at: "{now_str}"
 
 
 def print_bridge_status():
-    cfg = load_config()
+    cfg = _read_existing_config() or {}
+    _update_mode(cfg)
     print("\n" + "=" * 70)
     print("📚 auto-skills × Obsidian 知识库双向桥梁配置一览")
     print(f"   配置保存文件: {CFG_PATH}")
     print("=" * 70)
     print(f"- 本地知识库路径 : {cfg.get('vault_path') or '<未绑定本地路径>'}")
-    print(f"- 在线知识库地址 : {cfg.get('online_url') or '<未配置在线端点 (留空)>'}")
+    print(f"- 在线知识库地址 : {'已配置' if cfg.get('online_url') else '未配置'}")
     print(f"- 访问鉴权密钥   : {mask_token(cfg.get('access_token'))}")
     print(f"- 智能同步模式   : {cfg.get('sync_mode')} ({cfg.get('mode_description')})")
-    print(f"- Git 仓库支持   : {'已挂载 Git 远端: ' + cfg.get('git_remote') if cfg.get('is_git_backed') else '非 Git 或本地单机'}")
+    print(f"- Git 仓库支持   : {'本地 Git 仓库' if cfg.get('is_git_backed') else '非 Git 或本地单机'}")
     print(f"- 监听同步文件夹 : {', '.join(cfg.get('sync_folders', []))}")
     print("=" * 70)
     print("💡 快捷命令指南：")
@@ -495,6 +577,53 @@ def print_bridge_status():
     print("  - 自动重新侦测: python scripts/obsidian_bridge.py --auto-detect")
     print("  - 导入所有技能: python scripts/obsidian_bridge.py --import-all")
     print("  - 导出技能笔记: python scripts/obsidian_bridge.py --export <skill_name>\n")
+
+
+def _apply_cli_settings(args) -> int:
+    """把一次命令中的显式修改应用到最新配置，保留其他客户端的设置。"""
+    _validate_location()
+    changes: List[str] = []
+    with file_lock(CFG_PATH):
+        previous = _read_existing_config()
+        cfg = previous.copy() if previous is not None else auto_detect_obsidian_env()
+        if args.clear_online:
+            cfg.update(online_url="", access_token="")
+            changes.append("已清空在线知识库地址与访问密钥")
+        if args.set_vault is not None:
+            value = args.set_vault.strip()
+            if value != cfg.get("vault_path"):
+                cfg.update(vault_path=value, is_git_backed=False, git_remote="")
+            changes.append("本地知识库路径已更新" if value else "已清空本地知识库路径")
+        if args.set_online is not None:
+            cfg["online_url"] = args.set_online.strip()
+            changes.append("在线知识库地址已更新" if cfg["online_url"] else "已清空在线知识库地址")
+        if args.set_token is not None:
+            cfg["access_token"] = args.set_token.strip()
+            changes.append("访问密钥已更新" if cfg["access_token"] else "已清空访问密钥")
+        if args.auto_detect:
+            try:
+                detected = auto_detect_obsidian_env(
+                    explicit_vault=(cfg.get("vault_path") or "").strip() or None,
+                    explicit_online_url=(cfg.get("online_url") or "").strip(),
+                    explicit_token=(cfg.get("access_token") or "").strip())
+            except ValueError:
+                print("[ERROR] 自动探测失败，请用 --set-vault 核对本地知识库目录。", file=sys.stderr)
+                return 2
+            for key in ("enabled", "tag_filter", "sync_folders"):
+                if key in cfg:
+                    detected[key] = cfg[key]
+            cfg.update(detected)
+        _update_mode(cfg)
+        if cfg != previous:
+            if previous != _read_existing_config():
+                print("[FAIL] 配置已被其他程序修改，请重新核对后重试。", file=sys.stderr)
+                return 1
+            if not save_config(cfg):
+                print("[FAIL] 配置没有写入磁盘，以上改动未生效。", file=sys.stderr)
+                return 1
+    for message in changes:
+        print(f"[OK] {message}")
+    return 0
 
 
 def main():
@@ -526,58 +655,20 @@ def main():
                         help="[写] 将指定技能导出为 Obsidian 笔记沉淀")
 
     args = parser.parse_args()
-
-    cfg = load_config()
-
-    # 处理设置更改
-    # 口径：先把配置写进磁盘，成功之后才报「已更新」。
-    # 旧实现是先打 [OK]、再调用 save_config 并把返回值丢掉——写盘失败时
-    # 使用者看到的是「已更新为 …」，而文件里根本没有这行。
-    modified = False
-    changes: List[str] = []
-    if args.clear_online:
-        cfg["online_url"] = ""
-        cfg["access_token"] = ""
-        modified = True
-        changes.append("已清空在线知识库地址与访问密钥 (恢复纯本地模式)")
-
-    if args.set_vault is not None:
-        cfg["vault_path"] = args.set_vault.strip()
-        modified = True
-        changes.append(f"本地知识库路径已更新为: {cfg['vault_path'] or '<留空>'}")
-
-    if args.set_online is not None:
-        cfg["online_url"] = args.set_online.strip()
-        modified = True
-        changes.append(f"在线知识库地址已更新为: {cfg['online_url'] or '<留空>'}")
-
-    if args.set_token is not None:
-        cfg["access_token"] = args.set_token.strip()
-        modified = True
-        changes.append(f"访问密钥已更新为: {mask_token(cfg['access_token'])}")
-
-    if args.auto_detect:
-        # 配置里存下来的空串表示「没设」。原样传给 auto_detect 会被当成显式路径，
-        # 于是 --auto-detect 抛 ValueError（Path("")==cwd 那一类问题的入口）。
-        try:
-            new_detected = auto_detect_obsidian_env(
-                explicit_vault=(cfg.get("vault_path") or "").strip() or None,
-                explicit_online_url=(cfg.get("online_url") or "").strip() or None,
-                explicit_token=(cfg.get("access_token") or "").strip() or None
-            )
-        except ValueError as _ve:
-            print("[ERROR] 自动探测失败：%s" % _ve)
-            print("        请用 --set-vault <路径> 指定明确的知识库目录，或清空该配置后重试。")
-            return 2
-        cfg.update(new_detected)
-        modified = True
-
-    if modified:
-        if not save_config(cfg):
-            print("[FAIL] 配置没有写入磁盘，以上改动一律未生效。", file=sys.stderr)
-            sys.exit(1)
-        for msg in changes:
-            print(f"[OK] {msg}")
+    try:
+        if (args.clear_online or args.set_vault is not None or args.set_online is not None
+                or args.set_token is not None or args.auto_detect):
+            code = _apply_cli_settings(args)
+            if code:
+                return code
+        elif args.import_all or args.export:
+            load_config()
+        else:
+            print_bridge_status()
+            return 0
+    except (OSError, ValueError) as exc:
+        print("[ERROR] 无法访问 Obsidian 配置（%s），保留原文件" % type(exc).__name__, file=sys.stderr)
+        return 1
 
     if args.status:
         print_bridge_status()
@@ -603,4 +694,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_cli_streams()
     sys.exit(main())

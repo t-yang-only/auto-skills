@@ -57,7 +57,7 @@ def main():
         "auto_router.py:224 用关键词给任务分级：security|vulnerability|injection",
         "Agent A 写 agent_word/工作日志.md，Agent B 读进上下文",
         "cd /d/skills/auto-skills && python scripts/db_sync.py --doctor",
-        " 客户端的 request_timeout_seconds 已收紧到 90 秒",
+        " Hermes 的 request_timeout_seconds 已收紧到 90 秒",
     ]
     for text in BENIGN:
         got = ut.detect(text)

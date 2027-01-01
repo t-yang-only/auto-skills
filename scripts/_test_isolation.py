@@ -38,6 +38,7 @@ REGISTRY_ENV = "AUTO_SKILLS_REGISTRY_DIR"
 _state = {"dir": None, "path": None}
 _jstate = {"dir": None}
 _rstate = {"dir": None}
+_coord_env = {}
 
 
 def isolate_database(tag: str = "test") -> Path:
@@ -83,6 +84,71 @@ def isolate_registry(tag: str = "test") -> Path:
     return d
 
 
+def isolate_coordination(tag: str = "test") -> None:
+    """协调测试统一使用临时登记、任务库、日志和统计，关闭自动同步。"""
+    for key in ("AUTO_SKILLS_STATS_DIR", "AUTO_SKILLS_SYNC_DISABLE"):
+        _coord_env.setdefault(key, os.environ.get(key))
+    isolate_registry(tag)
+    db = isolate_database(tag)
+    isolate_journal(tag)
+    os.environ["AUTO_SKILLS_STATS_DIR"] = str(db.parent / "stats")
+    os.environ["AUTO_SKILLS_SYNC_DISABLE"] = "1"
+
+
+def make_directory_link(link: Path, target: Path, *, require_junction: bool = True) -> bool:
+    """Windows 建真实 junction，POSIX 建相对 symlink。允许测试指定悬空目标与环。
+
+    只关心链接语义的用例可传 require_junction=False，Windows 缺原生 API 时改建 symlink。
+    """
+    try:
+        check_identity = target.exists()
+        if os.name == "nt":
+            import _winapi
+            junction = getattr(_winapi, "CreateJunction", None)
+            if junction is None:
+                if require_junction:
+                    return False
+                link.symlink_to(os.path.abspath(target), target_is_directory=True)
+                return link.is_symlink() and (not check_identity or link.samefile(target))
+            # Windows 需要真实目标目录。悬空测试先临时创建，联接成功后移除空目录。
+            # 自环需要在同一父目录建临时联接，再将联接改名。
+            pending = link
+            missing = not os.path.lexists(target)
+            if missing:
+                if not target.parent.resolve(strict=True).is_relative_to(Path(tempfile.gettempdir()).resolve()):
+                    return False
+                if link == target:
+                    import uuid
+                    pending = link.with_name(".loop-" + uuid.uuid4().hex)
+                target.mkdir()
+            try:
+                junction(os.path.abspath(target), os.path.abspath(pending))
+            finally:
+                if missing:
+                    target.rmdir()
+            if pending != link:
+                pending.rename(link)
+            if link.is_symlink() or getattr(link.lstat(), "st_reparse_tag", None) != 0xA0000003:
+                return False
+        else:
+            link.symlink_to(os.path.relpath(target, link.parent), target_is_directory=True)
+            if not link.is_symlink():
+                return False
+        return not check_identity or link.samefile(target)
+    except (OSError, NotImplementedError):
+        return False
+
+
+def remove_directory_link(link: Path) -> None:
+    """只移除测试创建的链接本身，保留实际目标。"""
+    if link.is_symlink():
+        link.unlink()
+    elif os.name == "nt" and os.path.lexists(link) and getattr(link.lstat(), "st_reparse_tag", 0) == 0xA0000003:
+        link.rmdir()
+    elif os.path.lexists(link):
+        raise OSError("拒绝删除非目录链接")
+
+
 def cleanup():
     """删除临时目录并清掉环境变量（atexit 自动执行，也可手动调）。"""
     d = _state["dir"]
@@ -95,6 +161,12 @@ def cleanup():
     os.environ.pop(ENV, None)
     os.environ.pop(JOURNAL_ENV, None)
     os.environ.pop(REGISTRY_ENV, None)
+    for key, value in _coord_env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+    _coord_env.clear()
     for path in (d, jd, rd):
         if path is not None:
             shutil.rmtree(str(path), ignore_errors=True)
@@ -176,11 +248,12 @@ if __name__ == "__main__":
     _real_log = Path(__file__).resolve().parent.parent / ".evolution" / "db_sync_errors.log"
     _mk = "isolation-selfcheck-probe"
     _before_real = _real_log.read_text(encoding="utf-8").count(_mk) if _real_log.exists() else 0
-    db_sync._log_db_error("isolation-selfcheck", RuntimeError(_mk))
+    db_sync._log_db_error(_mk, RuntimeError("private driver message"))
     _after_real = _real_log.read_text(encoding="utf-8").count(_mk) if _real_log.exists() else 0
     _iso_log = Path(db_sync._state_dir()) / "db_sync_errors.log"
-    ck("错误日志落在隔离目录",
-       _iso_log.exists() and _mk in _iso_log.read_text(encoding="utf-8"), str(_iso_log))
+    _diagnostic = _iso_log.read_text(encoding="utf-8") if _iso_log.exists() else ""
+    ck("错误日志落在隔离目录且不记录驱动原文",
+       _mk in _diagnostic and "private driver message" not in _diagnostic, str(_iso_log))
     ck("真实错误日志未被写入", _after_real == _before_real,
        "%d → %d 次" % (_before_real, _after_real))
 

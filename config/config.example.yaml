@@ -6,7 +6,7 @@ version: "3.0.0"
 is_configured: false
 
 database:
-  enabled: null
+  enabled: false
   # type 三选一：mysql / sqlite / disabled。
   #   mysql    —— 需要 host/port/dbname/user + 密码（见下方密码三选一）
   #   sqlite   —— 本地单文件，路径写 sqlite_path；无需任何服务端
@@ -24,6 +24,12 @@ database:
   password_file: ""
   # type=sqlite 时生效；mysql 下忽略
   sqlite_path: ""
+
+  # 两项默认关闭。请在本机覆盖层显式设为 true，详见 references/upgrade-guide.md。
+  # 自动派发的原始问题、步骤详情与本机路径
+  capture_route_context: false
+  # 同步技能台账时纳入自装技能的最小元数据
+  include_custom_skills: false
 
   # 分项开关：默认全部开启。未列出的项按开启处理（向后兼容）。
   # 关掉某一项只影响那一条流，其余照常落库。
@@ -63,7 +69,7 @@ notifications:
   # 若默认改成关，升级后所有安装会突然收不到通知且毫无提示。
   enabled: null
   # ⚠️ 各渠道的**凭据与启停状态不在本文件** —— 它们在私有层
-  #    `.evolution/secrets/notify_channels.json`（随私人库做多端同步）。
+  #    `.evolution/secrets/notify_channels.json`（仅限本机，每台机器单独配置）。
   #    改渠道用 CLI 最稳：python scripts/notify_push.py --config-set <渠道> <参数>
   #    本段只保留「总开关 enabled」与「渠道筛选 channels」两项。
   #
@@ -115,3 +121,16 @@ cognition:
     min_files_for_bytes: 20 # 配合体积门槛的最小源码文件数
   scope:
     extra_source_extensions: [] # 附加受管扩展名 (如 [".sol", ".cairo"])
+
+# 放在本机 .evolution/config.yaml，可通过 sync_evolution.py --plan --json 预览。
+# 已设置私有远端时延续自动推送，未设置远端时不创建远端、不推送。
+private_sync:
+  auto_push: true
+  sync_registry: true
+  sync_journal: true
+  sync_stats: true
+  sync_handoffs: false
+
+# 只允许已审核且通过内容校验的条目参加同步。草稿、索引与向量始终留在本机。
+knowledge:
+  sync_approved: false

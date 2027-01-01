@@ -6,7 +6,7 @@
 1. **PROJECT.md** —— 这个项目是什么、能干什么。执行本 skill 的 agent 先读它，
    不必翻 SKILL.md 全文也能知道该调用哪些能力、边界在哪。
 2. **TIMELINE.md** —— 某个时间点做了什么工作。日期取自三条来源的**并集**：
-   `daily/<YYYY-MM-DD>.md`（人/agent 写的工作日志）+ `journal/ops-*.jsonl`（操作流水，
+   `daily/<YYYY-MM-DD>.md`（人/agent 写的工作日志）+ `journal/v1/ops-*.jsonl`（操作流水，
    全主机）+ `stats/skill-usage-*.jsonl`（技能调用账本，全主机）。只按 daily 枚举会漏掉
    「当天只跑了活、没写日志」的日子，而那种日子恰恰是最需要能被回看的。
    **不要手改**（下次生成会覆盖）。
@@ -29,36 +29,40 @@
 from __future__ import annotations
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import note_optional_failure
+    from .runtime_io import checked_jsonl_opener, configure_cli_streams, note_optional_failure
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
+    if _here not in _sys.path and not any(
+            _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
+            for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import note_optional_failure
+    from runtime_io import checked_jsonl_opener, configure_cli_streams, note_optional_failure
 
 import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import agent_memory as am  # noqa: E402
+if __package__:
+    from . import agent_memory as am
+    from . import private_sync_policy as policy
+    from .op_journal import is_summary_record
+else:
+    import agent_memory as am
+    import private_sync_policy as policy
+    from op_journal import is_summary_record
 
 DEFAULT_REPO_NAME = "skills-private"
 NOTICE_STATE = ".private-repo-notice"
-# 两个入口放**私有库根目录**，不放 memory/：`sync.enabled` 默认关，关闭时
-# sync_evolution 用 pathspec `:(exclude)memory` 把 memory/ 排出提交面——放里面的话，
-# 要么被排除在私有库外（用户要的「能查到这个项目和时间线」直接落空），
-# 要么靠 -f 强塞进去后再也不更新（时间线静默过期）。
+# 入口文档位于私有库根目录。生成可同步时间线时按本机开关省略未启用的数据源。
 PROJECT_REL = "PROJECT.md"
 TIMELINE_REL = "TIMELINE.md"
 # 旧版把两份文档放在 memory/ 里；路径相对**记忆层根**（以前写成 memory/PROJECT.md，
@@ -86,25 +90,27 @@ def _notice_state_env() -> str:
     return (os.environ.get("AUTO_SKILLS_NOTICE_STATE") or "").strip()
 
 
-_ISOLATION_ENVS = ("AUTO_SKILLS_DB_ISOLATE", "AUTO_SKILLS_STATS_DIR",
-                   "AUTO_SKILLS_REGISTRY_DIR", "AUTO_SKILLS_MEMORY_DIR",
-                   "AUTO_SKILLS_JOURNAL_DIR")
+_ISOLATION_ENVS = policy.ISOLATION_ENVS
 # 私有库里由本模块保证被忽略的运行期状态（新机器上 init 会写进 .gitignore）。
 def _runtime_ignore() -> tuple:
-    """私有库要忽略的运行期状态：**取 sync_evolution 的唯一清单**，再加本模块自己的两项。
-
-    两份清单各自维护过一轮就漂移了（agy 第 67 轮指出）：少一行的后果是新机器上那个
-    运行期文件被 `git add -A` 提交进私有库，多端来回冲突且暴露本机活动痕迹。
-    """
+    """沿用同步引擎的统一清单，附加本机提醒状态与评审日志。"""
     try:
-        import sync_evolution as _se
+        if __package__:
+            from . import sync_evolution as _se
+        else:
+            import sync_evolution as _se
         base = tuple(getattr(_se, "GITIGNORE_LINES", ()) or ())
     except Exception:
         base = ()
     if not base:
-        base = ("db_spool/", "db_health.json", "db_cleanup.json", "db_sync_errors.log",
+        base = ("/secrets/", "/config.yaml", "/memory/config.yaml", "/memory/projects/index.json",
+                "/obsidian_sync/config.json", "/journal/local/", "/journal/ops-*.jsonl",
+                "*.autoskills.guard", "/knowledge/*", "!/knowledge/approved/",
+                "/knowledge/approved/*", "!/knowledge/approved/*.json",
+                "db_spool/", "db_health.json", "db_cleanup.json", "db_sync_errors.log",
                 "auto_skills.db", "hk-channel-state.json", "auto_sync.lock", "sync_auto.log",
                 "registry/.push-*.json", "registry/.errors-*.log", "registry/.doctor-probe",
+                "registry/.local/",
                 "knowledge_bases.json", "archive/", "__pycache__/", "*.py[cod]", "*.tmp")
     return tuple(base) + (".private-repo-notice*", "agy_review.log")
 
@@ -217,9 +223,7 @@ def unsafe_root_reason() -> Optional[str]:
 def notice_state_path() -> Path:
     """提醒限频状态文件：本机本用户目录，**绝不在私有库里**。
 
-    放私有库里的两个后果都踩过：① 新建仓库时它会被 `git add -A` 提交进去，
-    越过了「私有库只放这些文件」的白名单；② 同步到别的机器后，A 机的日期会压住
-    B 机的提醒，新机器反而收不到「你还没建私有库」。
+    各台机器单独记录提醒日期，避免互相覆盖。
     """
     env = _notice_state_env()
     if env:
@@ -231,10 +235,7 @@ def notice_state_path() -> Path:
 
 # ── git / gh ────────────────────────────────────────────────────────────────
 def _run(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
-    env = dict(os.environ)
-    # 非交互：没有终端时 git 会等凭据输入直到超时，表现为「命令挂住」。
-    env.setdefault("GIT_TERMINAL_PROMPT", "0")
-    env.setdefault("GCM_INTERACTIVE", "never")
+    env = policy.git_environment()
     try:
         r = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT,
@@ -246,17 +247,27 @@ def _run(cmd: List[str], cwd: Path) -> Tuple[int, str, str]:
             return 127, "", "工作目录不存在: %s" % cwd
         return 127, "", "命令不存在: %s" % cmd[0]
     except subprocess.TimeoutExpired:
-        return 124, "", "命令超时: %s" % " ".join(cmd)
+        return 124, "", "命令超时: %s" % cmd[0]
     except OSError as exc:
-        return 126, "", "命令无法执行: %s: %s" % (" ".join(cmd), exc)
+        return 126, "", "命令无法执行: %s (%s)" % (cmd[0], type(exc).__name__)
 
 
 def get_remote() -> str:
     root = private_root()
     if not (root / ".git").exists():
         return ""
-    rc, out, _ = _run(["git", "remote", "get-url", "origin"], root)
+    rc, out, _ = _run(["git", "config", "--local", "--get", "remote.origin.url"], root)
     return out.strip() if rc == 0 else ""
+
+
+def _remote_display(url: str) -> str:
+    if not url:
+        return ""
+    if __package__:
+        from .sync_evolution import remote_display
+    else:
+        from sync_evolution import remote_display
+    return remote_display(url)
 
 
 def gh_available() -> bool:
@@ -292,7 +303,7 @@ def status() -> Dict[str, object]:
         "memory_dir": str(mem),
         "private_dir": str(root),
         "is_git": (root / ".git").exists(),
-        "remote": remote,
+        "remote": _remote_display(remote),
         "configured": bool(remote),
         "memory_files": len(list(mem.rglob("*.md"))) if mem.exists() else 0,
         "has_project": (root / PROJECT_REL).exists(),
@@ -392,19 +403,33 @@ def _repo_target(rel: str) -> Optional[Path]:
 
 
 def _drop_legacy(rel: Optional[str] = None) -> None:
-    """清掉上一版放在 memory/ 里的旧副本（默认两份都清，调用方应按文件点名）。
-
-    必须能按**单个文件**调用：以前一次删两份，`build_project()` 成功就把旧
-    `memory/TIMELINE.md` 一起删了，紧接着 `build_timeline()` 因落点被拒失败——
-    用户手里两份 TIMELINE 全没了（agy 第 69 轮实测 `unsafe-target legacy_tl_exists=False`）。
-    """
-    for rel in ([rel] if rel else LEGACY_RELS):
-        p = memory_root() / rel
+    """新入口写入后，把未跟踪的旧副本原样留存在本地。已跟踪或已暂存文件不移动。"""
+    for name in ([rel] if rel else LEGACY_RELS):
+        if name not in LEGACY_RELS:
+            continue
+        path = memory_root() / name
         try:
-            if p.is_file() and not p.is_symlink() and getattr(p.stat(), "st_nlink", 1) <= 1:
-                p.unlink()
-        except OSError:
-            pass
+            if not path.is_file() or _is_reparse(path) or path.stat().st_nlink != 1:
+                continue
+            root = path.parent.parent
+            if policy._check_root(root):
+                relpath = path.relative_to(root).as_posix()
+                if policy._git(root, "ls-files", "-z", "--", relpath)[1]:
+                    continue
+                if policy._reference(root, "HEAD") and policy._git(
+                        root, "ls-tree", "-z", "HEAD", "--", relpath)[1]:
+                    continue
+            # 同目录换名，保留原字节与时间戳，不覆盖任何先前版本。
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".legacy-" + name + "-",
+                                             suffix=".bak", delete=False) as tmp:
+                saved = Path(tmp.name)
+            try:
+                os.replace(path, saved)
+            except OSError:
+                saved.unlink(missing_ok=True)
+                raise
+        except (OSError, policy.PolicyError) as exc:
+            note_optional_failure("保留旧入口副本", exc)
 
 
 def _write(rel: str, text: str) -> Optional[Path]:
@@ -414,7 +439,21 @@ def _write(rel: str, text: str) -> Optional[Path]:
         _LAST_ERROR = _LAST_ERROR or "生成物落点被拒（%s 被链接改道或落在私有库根之外）" % rel
         return None
     try:
-        p.write_text(text, encoding="utf-8")
+        # 同一份输入应产生同一版本。内容一致时不刷新 mtime。
+        if p.is_file() and p.read_bytes() == text.encode("utf-8"):
+            return p
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=p.parent, prefix=".doc-", suffix=".tmp",
+                                             mode="wb", delete=False) as tmp:
+                temp = Path(tmp.name)
+                tmp.write(text.encode("utf-8"))
+            if _repo_target(rel) != p:
+                raise OSError("生成物落点在写入期间发生变化")
+            os.replace(temp, p)
+        finally:
+            if temp is not None:
+                temp.unlink(missing_ok=True)
     except OSError as exc:
         # 例如 PROJECT.md 是指向目录的 junction：write_text 抛 PermissionError，
         # 不接住就会把整个 init 变成未捕获异常（契约是「返回 None + 说清原因」）。
@@ -427,7 +466,10 @@ def _write(rel: str, text: str) -> Optional[Path]:
 def host() -> str:
     """本机标识，与 op_journal / skill_usage 的 `ops-<host>.jsonl` 同一口径。"""
     try:
-        import op_journal
+        if __package__:
+            from . import op_journal
+        else:
+            import op_journal
         return op_journal._hostname()
     except Exception:
         raw = os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "unknown"
@@ -472,7 +514,10 @@ def _skill_one_liner() -> str:
 
 def _members_by_category() -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
-    from skill_catalog import get_all_members
+    if __package__:
+        from .skill_catalog import get_all_members
+    else:
+        from skill_catalog import get_all_members
     for name, _label, cat, mode, pat, _stage in get_all_members():
         if mode == "baseline" or not pat:
             continue
@@ -524,15 +569,15 @@ def build_project() -> Optional[Path]:
         "- `scripts/auto_router.py` —— 路由：句子 → 成员流水线。",
         "- `scripts/agent_memory.py` —— 五轨记忆（memory/user/project/key/daily）。",
         "- `scripts/private_repo.py` —— 私有库：项目说明 + 时间线 + 首次提醒。",
-        "- `scripts/sync_evolution.py` —— 调用即推送私有库（受 `sync.enabled` 开关约束，默认关）。",
-        "- `.evolution/memory/` —— 记忆层本体；`sync.enabled` 打开时随私有库同步，默认只在本地。",
+        "- `scripts/sync_evolution.py --plan` —— 只读预览私库同步范围、排除原因和待推提交。",
+        "- `.evolution/memory/` —— 记忆与归档默认保存在本机。启用 `sync.enabled` 后按规则同步，项目路径表始终留在本机。",
         "",
         "## 想知道「某个时间做了什么」",
         "",
         "读同目录的 `TIMELINE.md`（按日期倒序：当天的工作条目 + 当日路由派发与操作流水条数）。",
         "",
         "---",
-        "生成时间：%s · 机器：%s" % (datetime.now().strftime("%Y-%m-%d %H:%M"), host()),
+        "内容源自本机安装的技能目录与成员表。",
         "",
     ]
     # 先写成功、再清旧副本：反过来时，一旦落点被围栏拒绝，旧副本已经删光，
@@ -587,87 +632,60 @@ def _daily_entries(mem: Path, day: str, limit: int = 12) -> Tuple[List[str], int
     return heads[:limit], len(heads)
 
 
-def _jsonl_days(paths: List[Path], key: str = "ts") -> set:
-    days = set()
+def _ledger_days(paths: List[Path], route: bool = False):
+    """一次顺序遍历汇总各日记录，避免生成 60 天视图时把同一份日志反复扫描。"""
+    totals: Dict[str, int] = {}
+    names: Dict[str, Dict[str, int]] = {}
     for p in paths:
         try:
-            with p.open("r", encoding="utf-8", errors="replace") as fh:
-                for ln in fh:
+            if _is_reparse_point(p) or p.stat().st_nlink > 1:
+                continue
+            with open(p, "rb", opener=checked_jsonl_opener) as fh:
+                for line in fh:
                     try:
-                        row = json.loads(ln)
-                    except Exception:
+                        row = policy._parse_row(line)
+                    except (ValueError, RecursionError):
                         continue
-                    if not isinstance(row, dict):
+                    if not isinstance(row, dict) or (not route and not is_summary_record(row)):
                         continue
-                    d = str(row.get(key, ""))[:10]
-                    if _DAY_RE.match(d):
-                        days.add(d)
+                    day = str(row.get("ts", ""))[:10]
+                    if not _DAY_RE.fullmatch(day):
+                        continue
+                    totals[day] = totals.get(day, 0) + 1
+                    if route and isinstance(row.get("skills"), list):
+                        bucket = names.setdefault(day, {})
+                        for name in row["skills"]:
+                            if isinstance(name, str) and name:
+                                bucket[name] = bucket.get(name, 0) + 1
         except OSError:
             continue
-    return days
+    return totals, names
 
 
-def _jsonl_per_day(paths: List[Path], day: str, key: str = "ts") -> int:
-    n = 0
-    for p in paths:
-        try:
-            with p.open("r", encoding="utf-8", errors="replace") as fh:
-                for ln in fh:
-                    try:
-                        row = json.loads(ln)
-                    except Exception:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    if str(row.get(key, "")).startswith(day):
-                        n += 1
-        except OSError:
-            continue
-    return n
-
-
-def _ledger_top(mem: Path, day: str, k: int = 3) -> Tuple[int, List[str]]:
-    """当天的路由派发次数与前 k 个成员（一行派发算一次，不去重）。"""
-    counts: Dict[str, int] = {}
-    total = 0
-    for p in sorted((mem.parent / "stats").glob("skill-usage-*.jsonl")):
-        try:
-            with p.open("r", encoding="utf-8", errors="replace") as fh:
-                for ln in fh:
-                    try:
-                        row = json.loads(ln)
-                    except Exception:
-                        continue
-                    if not isinstance(row, dict):
-                        continue
-                    if not str(row.get("ts", "")).startswith(day):
-                        continue
-                    total += 1
-                    _sk = row.get("skills")
-                    if not isinstance(_sk, list):
-                        continue  # skills 写成数字/字符串的行：跳过计数，别让一行脏数据拖垮整份时间线
-                    for s in _sk:
-                        counts[str(s)] = counts.get(str(s), 0) + 1
-        except OSError:
-            continue
-    top = [name for name, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:k]]
-    return total, top
-
-
-def build_timeline(max_days: int = 60) -> Optional[Path]:
+def build_timeline(max_days: int = 60, *, sync_scope=None) -> Optional[Path]:
     """写出 TIMELINE.md：按日期倒序，每天的工作条目 + 当日路由派发/操作流水。"""
     global _LAST_ERROR
     _LAST_ERROR = ""
     mem = memory_root()
     mem.mkdir(parents=True, exist_ok=True)
-    ops = sorted((mem.parent / "journal").glob("ops-*.jsonl"))
-    led = sorted((mem.parent / "stats").glob("skill-usage-*.jsonl"))
-    daily_days = {p.stem for p in (mem / "daily").glob("*.md") if _DAY_RE.match(p.stem)}
-    days = sorted(daily_days | _jsonl_days(ops) | _jsonl_days(led), reverse=True)[:max_days]
+    include_daily = sync_scope is None or sync_scope.memory
+    include_journal = sync_scope is None or sync_scope.sync_journal
+    include_stats = sync_scope is None or sync_scope.sync_stats
+    ops_dir, stats_dir = mem.parent / "journal" / "v1", mem.parent / "stats"
+    ops, led = [], []
+    if include_journal and not (_is_reparse_point(ops_dir.parent) or _is_reparse_point(ops_dir)):
+        ops = sorted(ops_dir.glob("ops-*.jsonl"))
+    if include_stats and not _is_reparse_point(stats_dir):
+        led = sorted(stats_dir.glob("skill-usage-*.jsonl"))
+    daily_days = ({p.stem for p in (mem / "daily").glob("*.md") if _DAY_RE.fullmatch(p.stem)}
+                  if include_daily else set())
+    op_counts, _ = _ledger_days(ops)
+    route_counts, name_counts = _ledger_days(led, route=True)
+    days = sorted(daily_days | set(op_counts) | set(route_counts), reverse=True)[:max_days]
     lines = [
         "# TIMELINE · 哪一天做了什么工作",
         "",
-        "> 自动生成：日期取 `daily/<日期>.md` + `journal/ops-*.jsonl` + `stats/skill-usage-*.jsonl` 的并集"
+        "> 自动生成：日期取 `daily/<日期>.md` + `journal/v1/ops-*.jsonl` + `stats/skill-usage-*.jsonl` 的并集"
         "（只写日志没写日记的日子也算）。",
         "> 不要手改（下次生成会覆盖）；要补内容就写 `agent_memory.py append daily`。",
         "> 明细小节只展开最近 %d 天（表格仍是全部 %d 天）；更早的细节读 `daily/<日期>.md`。"
@@ -678,14 +696,14 @@ def build_timeline(max_days: int = 60) -> Optional[Path]:
     ]
     cache: Dict[str, Tuple[List[str], int]] = {}
     for day in days:
-        heads, n_ent = _daily_entries(mem, day)
+        heads, n_ent = _daily_entries(mem, day) if include_daily else ([], 0)
         cache[day] = (heads, n_ent)
-        n_led, _top = _ledger_top(mem, day)
+        n_led = route_counts.get(day, 0)
         if heads:
             summ = heads[0][:80] + ("…" if len(heads[0]) > 80 else "")
             if n_ent > 1:
                 summ += "（共 %d 条）" % n_ent
-        elif n_led or _jsonl_per_day(ops, day):
+        elif n_led or op_counts.get(day):
             summ = "（当天没有日志条目，只有流水/账本）"
         else:
             summ = "（当天没有记录）"
@@ -696,8 +714,10 @@ def build_timeline(max_days: int = 60) -> Optional[Path]:
         if _idx >= _DETAIL_DAYS:
             break  # 更早的日期只留在上面的表格里（不是丢数据，规则写在表头）
         heads, n_ent = cache.get(day, ([], 0))
-        n_led, top = _ledger_top(mem, day)
-        n_ops = _jsonl_per_day(ops, day)
+        n_led = route_counts.get(day, 0)
+        names = name_counts.get(day, {})
+        top = sorted(names, key=lambda name: (-names[name], name))[:3]
+        n_ops = op_counts.get(day, 0)
         if not heads and not n_led and not n_ops:
             continue
         lines.append("## %s" % day)
@@ -713,7 +733,12 @@ def build_timeline(max_days: int = 60) -> Optional[Path]:
         if extra:
             lines.append("- 统计：%s" % "；".join(extra))
         lines.append("")
-    lines += ["---", "生成时间：%s · 机器：%s" % (datetime.now().strftime("%Y-%m-%d %H:%M"), host()), ""]
+    omitted = [name for name, keep in (("daily", include_daily), ("journal", include_journal),
+                                         ("stats", include_stats)) if not keep]
+    if omitted:
+        lines[2:3] = ["> 自动生成。已按本机同步设置省去 " + "、".join(omitted) + " 数据。",
+                      *("<!-- private-sync: omit-" + source + " -->" for source in omitted)]
+    lines += ["---", ""]
     p = _write(TIMELINE_REL, "\n".join(lines))
     if p is not None:
         _drop_legacy(TIMELINE_REL)     # 只清自己这份的旧副本
@@ -721,24 +746,19 @@ def build_timeline(max_days: int = 60) -> Optional[Path]:
 
 
 # ── init：用户同意才建 ──────────────────────────────────────────────────────
-def _push_and_report(root: Path) -> Dict[str, object]:
-    """推送并**如实**回报结果。
-
-    私有库的推送可能因为没配远端、凭据过期、网络失败而失败；失败时 `created` 仍可为真
-    （仓库与远端都已经建出来了），但必须让调用方看见 `pushed=False` 与原始错误，
-    不能因为「仓库建好了」就假装一切都成（用户会以为数据已经安全上云）。
-    """
-    rc, out, err = _run(["git", "push", "-u", "origin", "HEAD:main"], root)
-    msg = (err or out).strip()
-    return {"pushed": rc == 0, "error": None if rc == 0 else (msg[:300] or "push failed")}
+def _push_and_report(root: Path, *, expected_origin=None) -> Dict[str, object]:
+    """与日常同步共用历史与目标检查，不把 Git 原始错误或地址回显给调用方。"""
+    try:
+        def current_scope():
+            return policy.load_scope(root, memory=_sync_enabled())
+        return policy.push(root, current_scope(), current_scope=current_scope,
+                           expected_origin=expected_origin)
+    except policy.PolicyError as exc:
+        return {"pushed": False, "error": str(exc)}
 
 
 def _ensure_gitignore(root: Path) -> bool:
-    """确保私有库自己忽略运行期状态；返回 False 表示**没能保证**（调用方必须中止提交）。
-
-    返回布尔而不是静默 return：以前拒绝写入后 init 照样 `git add -A` 推送，
-    结果该被忽略的运行期状态反而被提交进私有库（agy 第 68 轮实测）。
-    """
+    """补齐本机状态的忽略规则。保留原始字节和换行风格，不重写用户已有的选择。"""
     p = root / ".gitignore"
     # 守卫必须在「读内容 / 判断缺哪些行」**之前**：以前先判断「没有缺行」就 return True，
     # 于是一份内容齐全的硬链/软链 .gitignore 直接放行；软链还会被 git 按 120000 提交
@@ -747,21 +767,36 @@ def _ensure_gitignore(root: Path) -> bool:
         print("[ERROR] 私有库 .gitignore 是链接/硬链，拒绝写入也不再继续建库: %s" % p,
               file=sys.stderr)
         return False
+    temp = None
     try:
-        cur = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
-    except OSError:
-        return False
-    have = {ln.strip() for ln in cur.splitlines()}
-    missing = [ln for ln in _runtime_ignore() if ln.strip() not in have]
-    if not missing:
+        before = p.read_bytes() if p.exists() else b""
+        cur = before.decode("utf-8-sig")
+        have = {ln.strip() for ln in cur.splitlines()}
+        missing = [ln for ln in _runtime_ignore() if ln.strip() not in have]
+        if not missing:
+            return True
+        newline = b"\r\n" if b"\r\n" in before else b"\n"
+        sep = b"" if not before or before.endswith(b"\n") else newline
+        tail = newline.join(ln.encode("utf-8") for ln in missing) + newline
+        with tempfile.NamedTemporaryFile(dir=root, prefix=".ignore-", suffix=".tmp",
+                                         mode="wb", delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(before + sep + tail)
+        if _is_reparse(p) or (p.exists() and p.stat().st_nlink > 1):
+            return False
+        if (p.read_bytes() if p.exists() else b"") != before:
+            return False
+        os.replace(temp, p)
         return True
-    try:
-        text = (cur.rstrip("\n") + "\n\n" if cur.strip() else "") + "\n".join(missing) + "\n"
-        p.write_text(text, encoding="utf-8")
-    except OSError as exc:
-        print("[ERROR] 私有库 .gitignore 写入失败: %s" % exc, file=sys.stderr)
+    except (OSError, UnicodeError) as exc:
+        print("[ERROR] 私有库 .gitignore 写入失败（%s）" % type(exc).__name__, file=sys.stderr)
         return False
-    return True
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _head_exists(root: Path) -> bool:
@@ -782,59 +817,28 @@ def _plan(root: Path, name: str) -> List[str]:
     steps = [
         "确保 %s/.gitignore 忽略运行期状态" % root,
         "git init -b main（若还不是 git 仓库）",
-        "写 %s 与 %s（私有库根目录，不在 memory/ 里）" % (PROJECT_REL, TIMELINE_REL),
-        "git add + git commit（首次提交必须在建远端之前，否则 gh --push 必失败）",
+        "写 %s 与 %s（保留用户维护、已编辑或已暂存的入口文件）" % (PROJECT_REL, TIMELINE_REL),
+        "用独立索引提交审核通过的文件，保留已跟踪排除项与已有暂存内容",
     ]
     if not _sync_enabled():
         steps.insert(3, "提交面排除 memory/（sync.enabled 关闭，与 sync_evolution 同一口径）")
     steps += [
         "gh repo create %s --private --source . --remote origin" % name,
-        "git push -u origin HEAD:main",
+        "逐提交检查未发布变更，向唯一的 origin/main 快进推送",
     ]
     return steps
 
 
-def _commit_scope_args() -> List[str]:
-    """add / diff / commit 三处必须共用的提交范围。
-
-    sync 关闭时排除 memory/。只把这个范围放在 `git add` 上是假守卫：
-    `git commit` 提交的是**索引**，索引里早先被别的路径暂存的 memory/ 改动
-    照样会被提交（codex 第 127 轮复核 + 临时仓库复现：
-    `git add -A -- . :(exclude)memory` 之后 `git commit -m` 仍带进 memory/LEAK.txt）。
-    """
-    return [] if _sync_enabled() else ["--", ".", ":(exclude)memory"]
-
-
-def stage_and_commit(root: Path, message: str) -> Dict[str, object]:
-    """按同一范围暂存、判断有无改动、再提交。
-
-    返回 {"ok": bool, "reason": str, "error": str, "committed": bool}。
-    三步共用 `_commit_scope_args()` 是这条契约的全部意义：范围只在 add 上生效时，
-    别的路径早已暂存的 memory/ 照样会被 commit 带走。
-    """
-    scope = _commit_scope_args()
-    rc, out, err = _run(["git", "add", "-A"] + scope, root)
-    if rc != 0:
-        return {"ok": False, "reason": "git-add-failed",
-                "error": (err or out).strip()[:300]}
-    # 有没有暂存内容用 `git diff --cached --quiet` 判（rc 0=无改动，1=有改动），
-    # 不靠 commit 的英文输出：`nothing to commit` / `nothing added to commit but untracked
-    # files present` 是两种文案，按文案判会把幂等重跑误报成 git-commit-failed（实测踩过）。
-    # 这个判断也必须收窄到同一范围：只看整个索引时，只有 memory/ 有暂存改动就会被判成
-    # 「有改动」，接着 commit 在这个范围内无内容、返回非零，幂等重跑变成假失败。
-    rc_d, out, err = _run(["git", "diff", "--cached", "--quiet"] + scope, root)
-    if rc_d not in (0, 1):
-        # 其它取值是 diff 本身出错（超时 124、命令不存在 127…）：不能当成「有改动」
-        # 继续提交，否则掩盖原始错误（codex 第 127 轮同类问题表）。
-        return {"ok": False, "reason": "git-diff-failed",
-                "error": (err or out).strip()[:300]}
-    if rc_d == 0:
-        return {"ok": True, "reason": "", "error": "", "committed": False}
-    rc, out, err = _run(["git", "commit", "-m", message] + scope, root)
-    if rc != 0:
-        return {"ok": False, "reason": "git-commit-failed",
-                "error": (out + err).strip()[:300]}
-    return {"ok": True, "reason": "", "error": "", "committed": True}
+def stage_and_commit(root: Path, message: str, *, preserve=()) -> Dict[str, object]:
+    """保留用户已有的暂存与手工维护文档，只提交通过审核的变更。"""
+    try:
+        scope = policy.load_scope(root, memory=_sync_enabled())
+        plan = policy.inspect(root, scope, tracked=False)
+        for rel in preserve:
+            plan.selected.pop(rel, None)
+        return policy.commit(root, plan, message)
+    except policy.PolicyError as exc:
+        return {"ok": False, "committed": False, "reason": str(exc), "error": str(exc)}
 
 
 def init(consent: bool = False, repo: Optional[str] = None,
@@ -864,6 +868,10 @@ def init(consent: bool = False, repo: Optional[str] = None,
                 "plan": _plan(root, name)}
     if not consent:
         return {"created": False, "reason": "no-consent", "repo": name}
+    issue = policy.outbound_issue()
+    if issue:
+        return {"created": False, "reason": issue, "repo": name,
+                "error": "当前安装仅限本机，无法在此建立私有远端。请从源码运行部署检查。"}
     if not shutil.which("git"):
         return {"created": False, "reason": "no-git", "repo": name,
                 "error": "找不到 git，无法建立私有库"}
@@ -891,31 +899,75 @@ def init(consent: bool = False, repo: Optional[str] = None,
         return {"created": False, "reason": "not-writable", "repo": name,
                 "error": "私有库目录不可写: %s" % root}
 
-    if not _ensure_gitignore(root):
+    try:
+        with policy.repository_lock(root):
+            return _initialize_locked(root, name)
+    except (policy.PolicyError, OSError) as exc:
+        why = str(exc) if isinstance(exc, policy.PolicyError) else "local-io"
+        return {"created": False, "reason": why, "repo": name, "error": why}
+
+
+def _initialize_locked(root: Path, name: str) -> Dict[str, object]:
+    policy.require_outbound()
+    scope = policy.load_scope(root, memory=_sync_enabled())
+    preserve = set()
+    expected_origin = None
+    if policy._check_root(root):
+        if policy._ongoing_operation(root):
+            raise policy.PolicyError("git-operation-in-progress")
+        status = policy.Plan(scope)
+        pending = policy._status_paths(root, status)
+        if status.branch != "main":
+            raise policy.PolicyError("wrong-branch")
+        if status.conflicts:
+            raise policy.PolicyError("index-conflict")
+        # 同时保护未跟踪的同名文档、暂存、明确删除以及仍在编辑的工作区版本。
+        preserve.update(pending.keys() & {PROJECT_REL, TIMELINE_REL})
+        if ".gitignore" in pending and pending[".gitignore"][0] != "??":
+            preserve.add(".gitignore")
+        rc, _ = policy._git(root, "config", "--local", "--get", "remote.origin.url", allow=(0, 1))
+        if rc == 0:
+            expected_origin = policy._origin(root)
+
+    # 不能以名称推断用户文档属于生成器。新仓库与旧安装都采用相同的归属判据。
+    for rel, title in ((PROJECT_REL, "# PROJECT · 这个项目是什么"),
+                       (TIMELINE_REL, "# TIMELINE · 哪一天做了什么工作")):
+        if not os.path.lexists(root / rel):
+            continue
+        reason, data = policy._disk_bytes(root, rel)
+        if reason:
+            raise policy.PolicyError("unsafe-target")
+        header = data[:512].replace(b"\r\n", b"\n")
+        if not header.startswith((title + "\n\n> 自动生成").encode()):
+            preserve.add(rel)
+
+    if ".gitignore" not in preserve and not _ensure_gitignore(root):
         return {"created": False, "reason": "gitignore-unsafe", "repo": name,
-                "error": "私有库 .gitignore 是链接或写入失败：继续提交会把运行期状态提交上去"}
+                "error": "私有库 .gitignore 无法按原格式安全更新，保留原件"}
     if not (root / ".git").exists():
         rc, out, err = _run(["git", "init", "-b", "main"], root)
         if rc != 0:  # 老 git 不认 -b
             rc, out, err = _run(["git", "init"], root)
         if rc != 0:
             return {"created": False, "reason": "git-init-failed", "repo": name,
-                    "error": (err or out).strip()[:300]}
+                    "error": "Git 初始化失败 (rc=%d)" % rc}
 
-    proj = build_project()
+    proj = root / PROJECT_REL if PROJECT_REL in preserve else build_project()
     if proj is None:
         # 立即中止：成员表为空时写 TIMELINE 毫无意义，而且它会让「写了一半」的仓库
         # 被提交上去（agy 第 68 轮实测：members-empty 仍写出了 TIMELINE.md）。
         _why = _LAST_ERROR or "生成物未生成"
         _reason = "members-empty" if "成员表" in _why else "unsafe-target"
         return {"created": False, "reason": _reason, "repo": name, "error": _why}
-    tl = build_timeline()
+    tl = root / TIMELINE_REL if TIMELINE_REL in preserve else build_timeline(sync_scope=scope)
     if tl is None:
         _why = _LAST_ERROR or "生成物未生成"
         _reason = "members-empty" if "成员表" in _why else "unsafe-target"
         return {"created": False, "reason": _reason, "repo": name, "error": _why}
 
-    _sc = stage_and_commit(root, "chore: init private repo (project + timeline)")
+    if scope != policy.load_scope(root, memory=_sync_enabled()):
+        raise policy.PolicyError("scope-changed")
+    _sc = stage_and_commit(root, "chore: init private repo (project + timeline)", preserve=preserve)
     if not _sc.get("ok"):
         return {"created": False, "reason": _sc.get("reason"), "repo": name,
                 "error": _sc.get("error")}
@@ -925,20 +977,28 @@ def init(consent: bool = False, repo: Optional[str] = None,
                 "error": "仓库没有任何提交（git commit 未生效），不建远端"}
 
     remote = get_remote()
+    if expected_origin is not None and policy._origin(root) != expected_origin:
+        raise policy.PolicyError("target-changed")
     if not remote:
+        # 新建空远端将收到全部历史。先检查再调用建库工具，避免留下无法推送的空仓库。
+        if policy.history(root, scope, policy._reference(root, "HEAD"), "")["history_blocked"]:
+            return {"created": False, "reason": "history-blocked", "repo": name,
+                    "committed": committed, "error": "当前策略无法发布所有历史，未创建远端。请先查看 --plan"}
         if not gh_available():
             return {"created": False, "reason": "no-gh", "repo": name, "committed": committed,
                     "error": "找不到 gh（GitHub CLI）。装好并 `gh auth login` 后重跑，"
                              "或用 `sync_evolution.py --set-remote <url>` 指向已有私有库"}
+        policy.require_outbound()
         rc, out, err = _run(["gh", "repo", "create", name, "--private",
                              "--source", ".", "--remote", "origin"], root)
         if rc != 0:
             return {"created": False, "reason": "gh-create-failed", "repo": name,
-                    "committed": committed, "error": (err or out).strip()[:300]}
+                    "committed": committed, "error": "私有远端未能创建 (rc=%d)" % rc}
         remote = get_remote()
-    push = _push_and_report(root)
-    return {"created": True, "reason": "created", "repo": name, "remote": remote or "",
-            "committed": committed, "pushed": push["pushed"], "error": push["error"]}
+    push = _push_and_report(root, expected_origin=expected_origin)
+    return {"created": True, "reason": "created", "repo": name, "remote": _remote_display(remote),
+            "committed": committed, "pushed": push["pushed"], "error": push["error"],
+            "preserved_documents": len(preserve)}
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -993,4 +1053,7 @@ def _cli(argv: List[str]) -> int:
 
 
 if __name__ == "__main__":
+    json_output = ((sys.argv[1:] or ["status"])[0] in ("status", "notice", "init")) and not any(
+        flag in sys.argv[1:] for flag in ("-h", "--help"))
+    configure_cli_streams(json_output=json_output)
     sys.exit(_cli(sys.argv[1:]))

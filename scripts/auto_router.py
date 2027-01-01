@@ -24,45 +24,166 @@ auto_router.py — auto-skills 智能化自适应工作流调度引擎 (v3.0 旗
 
 from __future__ import annotations
 
+import sys
+
+VERSION = "3.0.0+20270101"
+if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
+    print("auto-skills " + VERSION)
+    raise SystemExit(0)
+
 import argparse
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from contextvars import ContextVar
+from functools import cached_property, lru_cache
 import importlib
 import json
 import os
 import re
-import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-# 两个 reconfigure 必须**各自** try：stdout 若是 io.StringIO（测试里常见），
-# 它没有 .reconfigure，同一个 try 会让后面的 stderr.reconfigure 被整段跳过
-# （agy 第 58 轮 low B9：STDERR_RECONF_CALLED=False）。
-if hasattr(sys.stdout, "reconfigure"):
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
-# stderr 同样要钉：向导整段重定向到 stderr 后 wizard_setup 会再 reconfigure 一次，
-# 中间那段若还是 Windows 默认 gbk，就会写出乱码（agy 第 57 轮 low）。
-if hasattr(sys.stderr, "reconfigure"):
-    try:
-        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+def _route_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="auto-skills 技能路由与多 Agent 协作",
+        epilog="可用命令包括 route / claim / done / release / board / renew / whoami / "
+               "setup / connect-agents / db / experience / sync-private / install-skill / usage。"
+               "kb 和 knowledge 仅支持查询。sync-private --plan 或 --status 可预览私有同步。"
+               "使用 <命令> --help 查看具体用法。")
+    ap.add_argument("query", nargs="*", help="可选 route 前缀及任务描述文本")
+    ap.add_argument("--mode", "-m", choices=["auto", "fast", "full"], default="auto",
+                    help="auto 自动评估复杂度，fast 极速，full 完整流程")
+    ap.add_argument("--list", action="store_true", help="只读列出成员与安装状态")
+    ap.add_argument("--version", action="version", version="auto-skills " + VERSION)
+    ap.add_argument("--dry-run", action="store_true", help="仅预览路由计划，不初始化、记录或同步")
+    return ap
 
-import config_manager
-import skill_catalog
-from runtime_io import log_db_error
-from skill_catalog import (
-    INTERNAL_TOOLS, MEMBERS, SELF_DIR, SKILL_ROOT, USER_HOME, Member,
-    _desc_keywords, discover_skill_roots,
-)
+
+# 独立帮助不需要配置、成员目录或匹配规则。保持与正式入口相同的参数解析和输出。
+if __name__ == "__main__" and sys.argv[1:] in (["-h"], ["--help"], ["route", "-h"], ["route", "--help"]):
+    # 此分支支持未安装其余模块时单独查看帮助。
+    try:
+        encoding = os.environ.get("PYTHONIOENCODING", "").partition(":")[0].strip() or "utf-8"
+        sys.stdout.reconfigure(encoding=encoding, errors="backslashreplace")
+    except Exception:
+        pass
+    _route_parser().parse_intermixed_args(sys.argv[1:])
+
+
+# 只有形态相同的委托放入此表。协同保留命令名，连接和 trace 有独立退出码契约。
+_DELEGATES = {
+    alias: (module, label)
+    for aliases, module, label in (
+        (("setup", "wizard"), "wizard_setup", "配置向导"),
+        (("sync-private", "private-sync"), "sync_evolution", "私有同步模块"),
+        (("pull-private", "private-pull"), "sync_evolution", "私有拉取"),
+        (("journal", "oplog"), "op_journal", "操作日志模块"),
+        (("usage", "skill-usage"), "skill_usage", "技能调用统计"),
+        (("install-skill", "onboard-skill"), "tool_onboarder", "工具纳管模块"),
+        (("db", "database"), "db_sync", "数据库模块"),
+        (("experience", "exp"), "experience_mining", "经验挖掘模块"),
+        (("aoci", "cognition"), "aoci_cognition", "AOCI 认知模块"),
+    )
+    for alias in aliases
+}
+
+
+_COORD_COMMANDS = ("claim", "done", "board", "release", "gc", "renew", "check-file", "whoami", "log")
+_CONNECT_COMMANDS = ("connect-agents", "agent-sync")
+
+
+def _json_output(argv: List[str]) -> bool:
+    """路由计划和声明为 JSON 的子命令保持 UTF-8，文本转发使用调用者的编码。"""
+    head = argv[:argv.index("--")] if "--" in argv else argv
+    if not argv or any(arg in ("--help", "-h", "--version") for arg in head):
+        return False
+    if "--json" in head:
+        return True
+    command = argv[0]
+    if command in ("install-skill", "onboard-skill"):
+        return any(arg in ("--status", "--list", "--dry-run") for arg in head)
+    return (command not in _DELEGATES and command not in _COORD_COMMANDS
+            and command not in _CONNECT_COMMANDS and command not in ("kb", "knowledge"))
+
+
+def _sibling(name: str):
+    """包模式只从当前包加载子模块；直接执行沿用脚本目录。"""
+    if __package__:
+        return importlib.import_module("." + name, __package__)
+    return importlib.import_module(name)
+
+
+def _is_query(command: str, args: List[str]) -> bool:
+    """只对明确的查询跳过引导。混合写参数时沿用子命令的原有处理逻辑。"""
+    opts = args[:args.index("--")] if "--" in args else args
+    if "--help" in opts or "-h" in opts:
+        return True
+    if command in ("whoami", "log", "check-file", "usage", "skill-usage",
+                   "kb", "knowledge", "experience", "exp"):
+        return True
+    if command == "board":
+        return "--refresh" not in opts
+    if command in ("install-skill", "onboard-skill"):
+        return opts in (["--list"], ["--status"]) or "--dry-run" in opts
+    if command in ("db", "database"):
+        # 无参数时 db_sync 展示状态。--strict 仅影响查询失败时的退出码。
+        return (tuple(args) in (("--sync-skills", "--dry-run"), ("--dry-run", "--sync-skills"))
+                or all(arg in ("--status", "--doctor", "--test", "--strict") for arg in opts))
+    if command in ("sync-private", "private-sync"):
+        action = [arg for arg in opts if arg != "--json"]
+        return (action in (["--status"], ["--plan"])
+                or (len(action) == 2 and action[0] == "--explain" and not action[1].startswith("-"))
+                or (len(action) == 1 and action[0].startswith("--explain=")))
+    if command in ("journal", "oplog"):
+        return all(not arg.startswith("-") or arg.partition("=")[0] in (
+            "--path", "--stats", "--tail", "--grep") for arg in opts)
+    if command in ("setup", "wizard"):
+        return "--dry-run" in opts or all(arg in ("--status", "--check-deploy") for arg in opts)
+    if command in ("aoci", "cognition"):
+        return bool(opts) and opts[0] in ("status", "probe", "verify")
+    return False
+
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    if (_is_query(sys.argv[1], sys.argv[2:])
+            or any(arg in ("--list", "--help", "-h", "--version", "--dry-run") for arg in sys.argv[1:])):
+        sys.dont_write_bytecode = True
+
+if __package__:
+    from .runtime_io import configure_cli_streams, log_db_error
+else:
+    _script_dir = Path(__file__).resolve().parent
+    if str(_script_dir) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == _script_dir for entry in sys.path):
+        sys.path.insert(0, str(_script_dir))
+    from runtime_io import configure_cli_streams, log_db_error
+
+if __name__ == "__main__":
+    configure_cli_streams(json_output=_json_output(sys.argv[1:]))
+
+if __package__:
+    from . import config_manager, skill_catalog
+else:
+    import config_manager
+    import skill_catalog
+
+# 保留旧模块供嵌入调用方替换或读取的成员、根路径和辅助函数。
+SELF_DIR = skill_catalog.SELF_DIR
+USER_HOME = skill_catalog.USER_HOME
+SKILL_ROOT = skill_catalog.SKILL_ROOT
+INTERNAL_TOOLS = skill_catalog.INTERNAL_TOOLS
+MEMBERS = skill_catalog.MEMBERS
+Member = skill_catalog.Member
+discover_skill_roots = skill_catalog.discover_skill_roots
+_desc_keywords = skill_catalog._desc_keywords
 
 # 目录状态在导入/重载时由 config_manager 现算，不再从 skill_catalog 抄导入期常量：
 # 常驻调用方 set_value 之后 importlib.reload(auto_router) 就能生效（抄常量时重载
 # 路由不会刷新它，配置读到新值而成员仍按旧目录算）。
-PRIVATE_EVOLUTION_TOOLS = skill_catalog.private_evolution_tools()
-CANDIDATE_ROOTS = skill_catalog.candidate_roots()
+# 导入时不输出配置诊断，实际请求首次读取时照常提示。
+with config_manager.read_only_config(quiet=True):
+    PRIVATE_EVOLUTION_TOOLS = skill_catalog.private_evolution_tools()
+CANDIDATE_ROOTS = skill_catalog.candidate_roots(PRIVATE_EVOLUTION_TOOLS)
 # 导入时的快照，只用来判断「嵌入方有没有替换过上面两个常量」：
 # 没替换过就每次现算（配置改了不 reload 也不该给出重复/漏根），
 # 替换过就以替换值为准（`_test_router_routes` 正是靠改写这两个名字注入临时根）。
@@ -76,26 +197,86 @@ def router_private_root() -> Path:
     return PRIVATE_EVOLUTION_TOOLS
 
 
-def router_candidate_roots() -> List[Path]:
+def router_candidate_roots(private: Optional[Path] = None) -> List[Path]:
     if CANDIDATE_ROOTS == _IMPORT_CANDIDATE_ROOTS:
-        return skill_catalog.candidate_roots()
+        return skill_catalog.candidate_roots(
+            router_private_root() if private is None else private, INTERNAL_TOOLS)
     return list(CANDIDATE_ROOTS)
 
 
 def all_skill_roots() -> List[Path]:
-    """固定根优先，动态根按**这一份**根去重：同一个根只出现一次。
-
-    discover_skill_roots() 在目录模块里按它自己的固定根去重；嵌入方可能只改本模块的
-    CANDIDATE_ROOTS，所以在调用侧再比一次，否则同一个根会出现两次、命中来源也被重复计入。
-    """
+    """固定根优先，动态根用本轮实际固定根去重。"""
     roots = router_candidate_roots()
-    seen = {os.path.normcase(os.path.abspath(str(r))) for r in roots}
-    for root in discover_skill_roots():
-        key = os.path.normcase(os.path.abspath(str(root)))
-        if key not in seen:
-            seen.add(key)
-            roots.append(root)
-    return roots
+    return roots + discover_skill_roots(roots)
+
+
+class _RequestCatalog:
+    """一轮内只读取一次配置和私有目录。常见的内置技能无需遍历用户目录。"""
+
+    def __init__(self):
+        self.private = router_private_root()
+        self.internal = INTERNAL_TOOLS
+        self.fixed = router_candidate_roots(self.private)
+        # 副本可能继承来源机器的绝对私库路径。先判断范围，再决定能否读取登记表。
+        # 合法源码的自定义外部目录和已验证共享快照仍沿用原来的根。
+        registry = self.private / "registry.json"
+        self.private_issue = None
+        if os.path.normcase(SKILL_ROOT.parent.name) == ".dist" or not _copy_path_safe(registry):
+            self.private_issue = self.source_issue
+        if not self.private_issue:
+            try:
+                self._private_tools = skill_catalog.private_registry_tools(self.private)
+            except OSError:
+                self.private_issue = self.source_issue or "UNSAFE_PRIVATE_CATALOG"
+            except ValueError:
+                self.private_issue = "INVALID_PRIVATE_CATALOG"
+        self.private_blocked = self.private_issue is not None
+        if self.private_blocked:
+            self.fixed = [p for p in self.fixed if p != self.private]
+        self._resolved: Dict[str, Tuple[Optional[Path], str]] = {}
+
+    @cached_property
+    def source_issue(self) -> Optional[str]:
+        return _deployment_source_issue()
+
+    @cached_property
+    def discovered(self) -> List[Path]:
+        roots = discover_skill_roots(self.fixed)
+        return [p for p in roots if p != self.private] if self.private_blocked else roots
+
+    def resolve(self, name: str) -> Tuple[Optional[Path], str]:
+        if not isinstance(name, str):
+            return None, "missing"
+        if name not in self._resolved:
+            found = skill_catalog.resolve_member_path(name, self.fixed, self.private, self.internal)
+            if (found[1] == "private_evolution" and not _copy_path_safe(found[0])
+                    and self.source_issue is not None):
+                # 私有目录本身正常时，也不能通过其中的成员链接读到源库内容。
+                found = None, "missing"
+            if found[0] is None:
+                found = skill_catalog.resolve_member_path(name, self.discovered, self.private, self.internal)
+            self._resolved[name] = found
+        return self._resolved[name]
+
+    @cached_property
+    def custom(self) -> List[Member]:
+        if self.private_blocked:
+            return []
+        return skill_catalog.get_custom_private_members(self.private, self.resolve, registry_tools=self._private_tools)
+
+
+# 复合请求中的各子句会重新查询成员。只在当前调用内复用，避免多线程或嵌套调用串用，
+# 也保证常驻调用方下一次派发看得到配置、私有技能和目录变动。没有跨轮缓存用户原文。
+_ACTIVE_CATALOG = ContextVar("auto_skills_active_catalog", default=None)
+
+
+@contextmanager
+def _catalog_scope():
+    token = _ACTIVE_CATALOG.set(_RequestCatalog())
+    try:
+        yield
+    finally:
+        _ACTIVE_CATALOG.reset(token)
 
 
 # ── 匹配前的文本归一 ─────────────────────────────────────────────
@@ -151,10 +332,18 @@ def _search(pat: str, q: str, qm: str):
     team-handoff、playwright 直接丢路由）。
     """
     _best = None
-    for _cand in (_longest(pat, qm), _longest(pat, q), _longest(pat, _compact_text(q))):
+    # 归一前后相同的文本只匹配一次。按首次出现顺序保留同长命中的原有优先级。
+    for _text in dict.fromkeys((qm, q, _compact_text(q))):
+        _cand = _longest(pat, _text)
         if _cand is not None and (_best is None or len(_cand.group(0)) > len(_best.group(0))):
             _best = _cand
     return _best
+
+
+# 否决/救命一律大小写不敏感：`URL编码` 与 `url编码` 是同一件事（AGY 第 31 轮实测
+# 大写 URL 逃过否决，于是「URL编码是什么」被判成 ponytail）。
+def _veto_pattern(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern, re.IGNORECASE)
 
 
 # ── 领域歧义否决（veto）──────────────────────────────────────────────
@@ -164,13 +353,13 @@ def _search(pat: str, q: str, qm: str):
 # 语义：(否决正则, 救命正则)。否决命中且没有救命命中 => 该成员本轮不参选。
 _VETO = {
     "resolving-merge-conflicts": (
-        re.compile(r"需求|日程|时间安排|排期|会议|单元格|表格|档期"),
+        _veto_pattern(r"需求|日程|时间安排|排期|会议|单元格|表格|档期"),
         # 救命正则里不能有裸 `文件`：任何文档/表格冲突只要带「文件」二字就被救活；
         # 英文必须带词界，否则 domain / remain 里的 `main` 也算 git 上下文（AGY 第 31 轮实测）。
         # 救命必须锚 **git 语义**，不能靠裸「分支/代码」：`排查 main 分支上的日程冲突`
         # 仅因出现「main/分支」被救活、`需求冲突怎么办，代码还没合并` 仅因「代码」被救活
         # （agy 第 61 轮第 5 项 6d/6e）。合并侧要求「合并」与「冲突」互相靠近。
-        re.compile(r"\b(?:git|merge|rebase|cherry)\b"
+        _veto_pattern(r"\b(?:git|merge|rebase|cherry)\b"
                    # `合并单元格后冲突怎么处理` 是表格问题，不是 git：中间 6 字里出现
                    # 表格类词就不算救命（既有判据抓到）。
                    r"|(?:合并|拉取|推送|变基)(?:(?!单元格|表格|sheet)[^，,；;。！!？?\n]){0,6}冲突"
@@ -178,7 +367,7 @@ _VETO = {
                    r"|冲突文件"),
     ),
     "ponytail": (
-        re.compile(r"字符编码|视频编码|音频编码|图像编码|编码规范|编码风格|编码格式"
+        _veto_pattern(r"字符编码|视频编码|音频编码|图像编码|编码规范|编码风格|编码格式"
                    r"|编码转换|重新编码|重编码|编码表|base64|base32|url\s*编码|uri\s*编码"
                    r"|utf-?8|utf-?16|ascii|unicode|hex|二进制|解码|转码|邮政编码"
      r"|文案|润色|这段文字的?逻辑|文字的逻辑|文字说明|汇报材料|写汇报"
@@ -253,7 +442,7 @@ _VETO = {
         # 只收「创造」类动词——修复/改/优化 仍归排障（那是在修一个已经坏掉的界面）。
         # `.{0,10}` 跨逗号会把「打开这个页面，接口直接报500了」整句否决成空 pipeline
         # （agy 第 46 轮第 3 项）——接口报 5xx 是排障，不是「造一个会报错的页面」。
-        re.compile(r"报\s*[45]\d\d[^，,。；;！!？?\n]{0,8}(页面|原型|交互|界面)|(页面|原型)[^，,；;。！!？?\n]{0,4}报\s*[45]\d\d"
+        _veto_pattern(r"报\s*[45]\d\d[^，,。；;！!？?\n]{0,8}(页面|原型|交互|界面)|(页面|原型)[^，,；;。！!？?\n]{0,4}报\s*[45]\d\d"
          r"|起不来床|起床刷|摔了一跤|(?:避免|防止)[^，,；;。！!？?\n]{0,8}(无响应|卡死|超时|报错)"
          r"|(?:审|评审|评估|\breview\b)[^，,；;。！!？?\n]{0,12}(?:兜底|容错|空指针|异常处理)"
          r"|(?:设计|搭建|开发|实现|新增|添加|做个|做一?个|写个|写一?个|画个|出一?个|加个|加一?个)"
@@ -275,7 +464,7 @@ _VETO = {
     ),
     # 「找一下为什么这个技能没触发」是诊断技能，不是找技能（实测被 find-skills 抢走）
     "test-driven-development": (
-        re.compile(r"别跑|不要跑|先不跑|别执行|不要执行|先别跑|别运行|不要运行|先别运行|先不运行|不用跑|不用运行|不用执行|先别执行"
+        _veto_pattern(r"别跑|不要跑|先不跑|别执行|不要执行|先别跑|别运行|不要运行|先别运行|先不运行|不用跑|不用运行|不用执行|先别执行"
                    r"|不必跑|不必运行|不必执行|无需跑|无需运行|无需执行|没必要跑|没必要运行|没必要执行|不用再跑|不用再运行|不用再执行"
                    # 穷举漏了 不需要/别再/跳过/省掉/免了/免去/勿（agy 第 47 轮第 2 项），补一条通用支兜住。
                    r"|(?:别|不要|不用|不需要|不必|无需|没必要|勿|跳过|省掉|免了|免去|先别|先不|别再|不用再|不想|不打算|没打算)(?:再|去)?(?:跑|运行|执行)"
@@ -298,13 +487,13 @@ _VETO = {
         # 单字后顾 `(?<![别要用不])` 挡不住「不必/无需/没必要」——`不必写单元测试` 里
         # 「写」前一个字是「必」，仍被救活；`先写测试`/`\btdd\b` 此前完全没有否定后顾
         # （agy 第 45 轮 A8 ①②）。改为逐个否定词定长后顾。
-        re.compile(r"(?<!别)(?<!不要)(?<!不用)(?<!不必)(?<!无需)(?<!先别)(?<!先不)先写测试"
+        _veto_pattern(r"(?<!别)(?<!不要)(?<!不用)(?<!不必)(?<!无需)(?<!先别)(?<!先不)先写测试"
                    r"|(?<!别)(?<!不要)(?<!不用)(?<!不必)(?<!无需)(?<!先别)(?<!先不)用\s*TDD"
                    r"|(?<!别)(?<!不要)(?<!不用)(?<!不必)(?<!无需)(?<!先别)(?<!先不)\btdd\b"
                    r"|(?<!别)(?<!不要)(?<!不用)(?<!不必)(?<!无需)(?<!先别)(?<!先不)写[^，,；;。！!？?\n]{0,4}(单元测试|单测)")),
 
     "find-skills": (
-        re.compile(
+        _veto_pattern(
                    # 指名 skillnet 时找技能的是 skillnet 本身（agy 可达性普查：25/31 → 31/31）
                    # 否定前缀必须挡住：`别用 skillnet` 的 `用 skillnet` 曾把
                    # find-skills 自己也否决掉，用户明否 skillnet 后流水线变空
@@ -367,7 +556,7 @@ _VETO = {
     ),
     # 查日志/报错是排障，不是查资料（实测「查日志里的api报错」被 research 抢走）
     "research": (
-        re.compile(r"^(?!.*(?:官方文档|文档里|用法|怎么配|配置项)).*(?:日志|\blog\b|报错|异常|崩溃|堆栈|traceback)"
+        _veto_pattern(r"^(?!.*(?:官方文档|文档里|用法|怎么配|配置项)).*(?:日志|\blog\b|报错|异常|崩溃|堆栈|traceback)"
                    # 显式否定「查资料/查文档」时不该派检索（agy 第 45 轮 A6）
                    r"|(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:查|搜|找|看|翻)[^，,；;。！!？?\n]{0,8}(?:资料|文档|官方|说法|教程|手册)"),
@@ -377,7 +566,7 @@ _VETO = {
     "brainstorming": (
         # 用户**明确否掉**设计探索时不能反手派它：「别头脑风暴了，直接修bug」曾命中
         # 「头脑风暴」并与 ponytail 的「修bug」等长、靠索引更靠前抢走整条极速派发（agy 第 43 轮）。
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|不想|没打算|不打算)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|不想|没打算|不打算)"
                    r"[^，,；;。！!？?\n]{0,8}(?:头脑风暴|脑暴|brainstorm)"
                    r"|(?:不用|别|不要|无需|不需要|不必|没必要|跳过|省掉|免了|免去)"
                    r"[^，,；;。！!？?\n]{0,8}(?:设计门禁|方案设计|先设计|先讨论方案"
@@ -399,7 +588,7 @@ _VETO = {
     "security-best-practices": (
         # 裸「哪里」+ `.{0,6}` 跨逗号会把「看看日志，哪里有安全漏洞」整句否决
         # （agy 第 46 轮第 3 项）——那是明确的漏洞排查请求，不是问日志位置。
-        re.compile(r"逆向|漏洞挖掘|渗透|红队|破解|脱壳|\bctf\b"
+        _veto_pattern(r"逆向|漏洞挖掘|渗透|红队|破解|脱壳|\bctf\b"
                    r"|^(?!.*(?:安全审计|安全审查|安全评估)).*(?:线程安全|并发安全|数据竞争|竞态)"
                    r"|(?:日志|\blog\b)[^，,；;。！!？?\n]{0,4}(?:在哪|在哪儿|在哪看|怎么看|怎么查)"
                    # 显式否定「做安全检查/审计」时 full 档也不该再叠安全层（agy 第 45 轮 A11-2）
@@ -411,7 +600,7 @@ _VETO = {
     # 否则 `看下…代码` 会把根因排查抢成 code-review。具体安全结论词（漏洞/注入…）
     # 要留给 security-best-practices；非代码产物（设计文档/方案）也不归代码评审。
     "code-review": (
-        re.compile(r"(?:不想|不愿|不打算|没打算|不能|别|不要|不再|不用|不需要|不必|无需|没必要|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:不想|不愿|不打算|没打算|不能|别|不要|不再|不用|不需要|不必|无需|没必要|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,4}(?:用|做|跑|搞|走|再)?\s*(?:review|评审|代码审查|代码评审|看[^，,；;。！!？?\n]{0,6}代码|审[^，,；;。！!？?\n]{0,3}代码)"
                    r"|发起[^，,；;。！!？?\n]{0,6}(?:代码|code)?\s*(?:评审|review)"
                    # `修复报错的 PR`/`修漏洞的 PR`/`去掉硬编码密码的提交`：否决词是**被评审对象的定语**，
@@ -431,12 +620,12 @@ _VETO = {
          # 不是「为什么报错」的排障；裸 `报错` 否决会把它降成极速档排障
          # （agy 第 60 轮第 1 项 1.2）。救命只认「审/review + 代码 + 有没有/是否/会不会/可能」，
          # 因此 `看下这段代码，为什么报错` 仍是排障（动词是看、疑问词是为什么）。
-         re.compile(r"(?:审|review|评审)[^，,；;。！!？?\n]{0,10}代码"
+         _veto_pattern(r"(?:审|review|评审)[^，,；;。！!？?\n]{0,10}代码"
                     r"[^，,；;。！!？?\n]{0,10}(?:有没有|是否有|会不会|可能)")),
     # 明确否定写/改文档时不能反手派「写给 agent 看的文档」：「别改SKILL.md了，直接修bug」
     # 曾因「改SKILL.md」(10 字) 压过「修bug」(3 字) 而抢走整条极速派发（agy 第 44 轮第 2 项）。
     "writing-for-agents": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去)"
                    # 窗口不许跨「请求副词」：`不用 Python 直接写个能审代码的 skill` 里
                    # 「不用」否定的是 Python，`直接写…skill` 才是本轮的造技能请求；
                    # 跨越匹配会把 writing-for-agents 自己否掉、流水线只剩基座（agy 第 60 轮 3f）。
@@ -446,20 +635,37 @@ _VETO = {
                    # `找个能做PPT的skill` / `推荐一个做 PPT 的 skill` 里的「做X的skill」
                    # 是**被找对象的定语**，不是本轮要造技能；句子里出现找技能引导词
                    # 就不派本成员（agy 第 61 轮第 2 项，三条复现）。
-                   r"|(?:找|搜|查找|搜索|有没有|有没|求|推荐|想找|弄一?个|搞一?个|装一?个)"
+                   # 这一支只该否掉「本轮是在找技能」；句子里同时有**造技能动词**时，
+                   # `帮我搜索日志并写一个能分析日志的 skill` 被误判成找技能、
+                   # writing-for-agents 整条消失（agy 第 34 轮 R7）。
+                   # 前瞻只收造技能动词，**不收「做」**：`找个做PPT的skill` 里的「做」
+                   # 是被找对象的定语，收进来会把该否的句子放过。
+                   r"|(?![^，,；;。！!？?\n]{0,40}(?:写|造|搭|建|编)"
+                   # 窗口必须容得下「一个能分析日志的 」（9 字含空格）：{0,8} 时前瞻
+                   # 永远失败，该支照旧否决 writing-for-agents，整句掉成空流水线
+                   # （agy 第 34 轮 R7 实证）。
+                   # 造技能动词到「skill」之间必须「紧接」或「以量词/能力词起头」：
+                   #   `写一个能分析日志的skill`（量词「一个」）、`写skill`（紧接）、
+                   #   `写个skill`（量词「个」）→ 是造技能，本支不该否决；
+                   # 而 `找个写单测的skill` 里 `写单测的` 是**被找对象的定语**
+                   # （写的是单测，不是 skill），若让任意 ≤12 字通过，该支会被它
+                   # 绕开、writing-for-agents 泄漏进「找技能」请求（agy 第 37 轮 B）。
+                   r"(?:(?:一个|一段|一条|一份|一套|一款|个|条|份|套|能|可|用于)"
+                   r"[^，,；;。！!？?\n]{0,12}|)(?:skill|技能))"
+                   r"(?:找|搜|查找|搜索|有没有|有没|求|推荐|想找|弄一?个|搞一?个|装一?个)"
                    r"[^，,；;。！!？?\n]{0,30}?(?:skill|技能)"),
         None,
     ),
     # baseline 同样走 _vetoed（build_smart_plan 的 FULL_SDLC 循环），所以显式否定必须在这里表达，
     # 否则「不用 using-superpowers」仍旧被强制注入（agy 第 44 轮第 4 项）。
     "using-superpowers": (
-        re.compile(r"(?:不用|不要|别|跳过|省掉|无需|不需要|不必)"
+        _veto_pattern(r"(?:不用|不要|别|跳过|省掉|无需|不需要|不必)"
                    r"[^，,；;。！!？?\n]{0,10}"
                    r"(?:using-superpowers|扫描技能|扫技能|先扫|技能扫描|全盘扫描可用技能)"),
         None,
     ),
     "wizard": (
-        re.compile(r"^(?!.*(?:向导|带我|wizard)).*(?:数据库|\bdb\b|sql|schema|建表|迁移文件|migration)"
+        _veto_pattern(r"^(?!.*(?:向导|带我|wizard)).*(?:数据库|\bdb\b|sql|schema|建表|迁移文件|migration)"
                    # 显式否定「配置向导/带我配置」时不该派向导（agy 第 45 轮 A7）
                    # 两支都**不跨逗号**，且第二支只认「向导/wizard」本身：
                    #   ① 否定「带我/帮我 配置」——`不用带我配置了，直接修ci` 该否决；
@@ -479,7 +685,7 @@ _VETO = {
     ),
     # 问「有没有能 X 的技能/skillnet 上有没有 X」是在找技能，不是要做 X。
     "ppt-skill": (
-        re.compile(r"(?:skillnet|\bskill\b|技能)[^，,；;。！!？?\n]{0,12}(?:有没有|有吗|找|搜|推荐)"
+        _veto_pattern(r"(?:skillnet|\bskill\b|技能)[^，,；;。！!？?\n]{0,12}(?:有没有|有吗|找|搜|推荐)"
                    r"|(?:有没有|找|搜)[^，,；;。！!？?\n]{0,10}(?:技能|\bskill\b)"
                    # 英文是「动词在前」的语序，上面两支队都只认中文：
                    # `find a skill for PPT and resolve this merge conflict` 里的 PPT
@@ -500,52 +706,62 @@ _VETO = {
     ),
     # 「judge 一下…能不能上线」是让第二个模型评审，不是再造一个原型（agy 可达性普查）。
     "100x": (
-        re.compile(r"\bjudge\b|ready to ship|第二模型|另一个模型\s*(?:评审|看)|换个模型\s*(?:看|评)"
+        _veto_pattern(r"\bjudge\b|ready to ship|第二模型|另一个模型\s*(?:评审|看)|换个模型\s*(?:看|评)"
                    r"|能(?:不能|否)?上线|可(?:以上线|以发)吗"),
         None,
     ),
     # 「别在交付物里回显我否掉的方案」是消除痕迹，不是项目收尾（agy 可达性普查）。
     "codex-project-closeout": (
-        re.compile(r"回显|否(?:掉|了)[^，,；;。！!？?\n]{0,3}的?(?:方案|提议|改法|选项)|此地无银|合并|merge|worktree|分支做完"),
+        _veto_pattern(r"回显|否(?:掉|了)[^，,；;。！!？?\n]{0,3}的?(?:方案|提议|改法|选项)|此地无银|合并|merge|worktree|分支做完"),
         None,
     ),
     # ↓ 五条由 agy 第 45 轮 A1–A5 检出：这些成员此前**完全没有** _VETO，
     # 用户说「不用 X，做 Y」时 X 靠「最长命中」抢走整条极速派发。
+    # 讨论程序的并行能力、调度器或运行故障，不是在分派本轮工作。
+    "dispatching-parallel-agents": (
+        _veto_pattern(
+            r"(?:并发|并行|互不依赖的)[^，,；;。！!？?\n]{0,10}任务(?:时|后|的){0,2}"
+            r"(?:队列|调度器?|执行器|池|页面|框架|模块|系统|模型|并发数|错误|异常|失败|崩溃|超时|死锁|竞态)"
+            r"|(?:编写|写|实现|开发|设计|生成)(?:一?[段个份])?(?:脚本|程序|函数|工具|代码)[^，,；;。！!？?\n]{0,6}(?:并发|并行)"
+            r"|(?:什么是|解释|说明|如何理解)[^，,；;。！!？?\n]{0,8}(?:并发|并行|互不依赖的任务|parallel.?agents?)"
+            r"|\b(?:explain|what (?:is|are)|describe)\b.{0,12}parallel.?agents?"
+            r"|\bparallel.?agents?\s+(?:failed|crash(?:ed)?|error|timed out)\b"),
+        None,
+    ),
+    "verification-before-completion": (
+        _veto_pattern(r"(?:不要|不用|先别|不需要|不必|无需|跳过|省掉|解释|介绍|什么是)"
+                      r"[^，,；;。！!？?\n]{0,14}(?:最终|最后一次|交付前|完成前)(?:检查|核验|验证)"),
+        None,
+    ),
     "gh-fix-ci": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:管|处理|看|修|查|弄|动)"
                    r"[^，,；;。！!？?\n]{0,8}(?:actions?|工作流|workflow|\bci\b|流水线|构建)"),
         None,
     ),
     "investigation-first": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:先|做|搞|弄|来)?\s*"
                    r"(?:调查|调研|摸清|弄清楚|搞清|了解清楚|先看|先查)"),
         None,
     ),
     "team-handoff": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:team-handoff|交接|递给?下一个|给下一个|换会话|换个会话|handoff)"),
         None,
     ),
     "playwright": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:浏览器|playwright|ui\s*自动化|端到端|\be2e\b|自动化测试|点页面)"),
         None,
     ),
     "nm-skills": (
-        re.compile(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
+        _veto_pattern(r"(?:别|不要|不用|不需要|不必|勿|没必要|无需|跳过|省掉|免了|免去|先别|先不)"
                    r"[^，,；;。！!？?\n]{0,10}(?:nm-skills|nm\s*skills|台账|认领|排他锁|工作登记|协同门禁)"),
         None,
     ),
 }
 
-
-# 否决/救命一律大小写不敏感：`URL编码` 与 `url编码` 是同一件事（AGY 第 31 轮实测
-# 大写 URL 逃过否决，于是「URL编码是什么」被判成 ponytail）。
-_VETO = {_k: tuple(re.compile(_rx.pattern, _rx.flags | re.IGNORECASE) if _rx is not None else None
-                   for _rx in _v)
-         for _k, _v in _VETO.items()}
 
 # 安全类提问要让位给 security-best-practices，但**不得另抄一份安全词表**：
 # 抄一份必然与安全成员的词表对不齐（`SQL 注入`/`数据泄露`/`合规`/`硬编码配置`
@@ -771,12 +987,19 @@ _URL_IN_TEXT = re.compile(
     r"|(?:[A-Za-z0-9_.\-\u4e00-\u9fff]+/){2,}[A-Za-z0-9_.\-\u4e00-\u9fff]+", re.I)
 
 
+def _unchanged(text: str) -> str:
+    return text
+
+
 def _mask_urls(text: str):
     """把 URL 换成占位符，返回 (掩码文本, 还原函数)。
 
     URL 里的 `?`/`&` 会被 `_CLAUSE_SPLIT` 当子句分隔符、被 `_WORKC` 当工作动词，
     于是 `...?q=code-review 的 skill` 会漏出 code-review（agy 第 49 轮 M-6-1）。
     """
+    # 所有可掩码对象至少有一个分隔符。短中文请求常在 50 多个成员上复用。
+    if not text or ("@" not in text and "/" not in text and "\\" not in text and "." not in text):
+        return text or "", _unchanged
     stash = []
 
     # URL 末尾紧跟的中文是**句子正文**，不是 URL 的一部分：
@@ -834,10 +1057,13 @@ def _mask_urls(text: str):
                 # 「带 ASCII 就回吐」只看**第一段**：`项目/退出女友?a=1` 里的 ASCII
                 # 属于后面的路径段与查询串，不能当成「中文词后面粘了成员名」
                 # （agy 第 54 轮缺陷 #2 第五例：人格被 URL 误杀）。
-                _first_seg = re.split(r"[/?#]", _tail_all)[0]
+                # 反斜杠同属路径分隔符：`D:\project\报错\a.py` 的首段曾切不出来、
+                # 把「报错」当正文回吐，误否决 code-review / 误触发人格退出
+                # （agy 第 34 轮 R3）。
+                _first_seg = re.split(r"[/\\?#]", _tail_all)[0]
                 # 首段的 ASCII 必须是 ≥2 个纯字母：`的skill`/`做个ppt` 算正文，
                 # `退出女友1`/`报错v2` 不算（agy 第 55 轮 High #2）
-                if _pre != "/" or re.search(r"[A-Za-z]{2,}", _first_seg):
+                if _pre not in ("/", "\\") or re.search(r"[A-Za-z]{2,}", _first_seg):
                     _tail = _tail_all
                     _s = _s[:_cpos]
         stash.append(_s)
@@ -941,7 +1167,11 @@ _SKILL_META = frozenset({
     "skillnet", "skills-manager-cli", "diagnosing-skills",
 })
 # 「做一个技能」还要过设计门禁，并落到「写给 agent 看的文档」「极简实现」两处
-_SKILL_MAKE_OK = _SKILL_META | {"brainstorming", "ponytail", "writing-for-agents"}
+# 造技能模式下「找技能」的两个出口不该入选：用户要的是**写一个 skill**，不是
+# 「去搜一个/去评估一个」——`用搜索结果写个skill` 曾被派成 find-skills 独占，
+# writing-for-agents 整条消失（agy 第 34 轮 R7）。其余元成员（流程基座、协同、人格）照旧放行。
+_SKILL_MAKE_OK = ((_SKILL_META - {"find-skills", "skill-discovery"})
+                  | {"brainstorming", "ponytail", "writing-for-agents"})
 
 
 def _best_in(text: str, q: str, qm: str):
@@ -959,7 +1189,10 @@ def _best_in(text: str, q: str, qm: str):
         # 否决必须按**本子句**判：用整句视野会把另一子句的否决词搬过来，
         # `审一下这段代码，再查接口报错` 的「报错」曾把前半句的 code-review 杀掉，
         # 甚至两个子句互相否决到空流水线（agy 第 48 轮第 1 项）。
-        if _vetoed(_n, text, _t):
+        # 用户按名否决（`这次先别用 /retro`）必须在这里生效：_vetoed 只管词表否决，
+        # 按名否决在别处处理；漏了它，被否掉的成员会被 _clause_lost_member 当成
+        # 「被丢弃的实事」把整句升档（agy 第 34 轮 R9）。
+        if _vetoed(_n, text, _t) or _name_vetoed(_n, text, _t):
             continue
         _mm = _search(_p, text, _t)
         if _mm and (_b is None or len(_mm.group(0)) > _b[0]):
@@ -1040,7 +1273,7 @@ def _all_in(text: str):
     for _n, _l, _c, _m, _p, _s in get_all_members():
         if _m == "baseline" or not _p:
             continue
-        if _vetoed(_n, text, _t):
+        if _vetoed(_n, text, _t) or _name_vetoed(_n, text, _t):
             continue
         if _search(_p, text, _t):
             _out.add(_n)
@@ -1083,7 +1316,24 @@ def _vetoed_in_composite(name: str, q: str, qm: str) -> bool:
                                     _tail_find.group(0), re.I):
             _tail_find = None
         if _tail_find or _SKILL_MAKE.search(_tail_q):
-            return True
+            # 造技能情形：`顺手写一个能分析日志的 skill` 的整句重心就是造技能，
+            # 主句成员不许被救活（既有 r64 / agy 第 54 轮约定，判据 r64 守着）。
+            # 「找个做 PPT 的 skill」同时命中造技能词表（「做…skill」），但它其实是
+            # **找技能**请求，能力定语里的造动词不算整句重心——按 find 继续走恢复。
+            if _SKILL_MAKE.search(_tail_q) and not _tail_find:
+                return True
+            # 找技能情形相反：主句**自己干净命中**时那句话仍是用户要的活
+            # （`帮我审一下这段代码，顺手找个做 PPT 的 skill`），旧实现无条件
+            # return True 把 code-review 一起丢掉（agy 第 34 轮 R5）。
+            _head_q = q[:_hand.start()]
+            _hpat = None
+            for _n, _l, _c, _m, _p, _s in get_all_members():
+                if _n == name:
+                    _hpat = _p
+                    break
+            _hm = _search(_hpat, _head_q, _match_text(_head_q)) if _hpat else None
+            if not (_hm and not _vetoed(name, _head_q, _match_text(_head_q))):
+                return True
     _pat = None
     for _n, _l, _c, _m, _p, _s in get_all_members():
         if _n == name:
@@ -1157,7 +1407,11 @@ def _clause_lost_member(q: str, qm: str = "") -> bool:
     # （否则会多派 systematic-debugging）。
     # `不需要` 曾漏在表外、`不用` 重复两次（agy 第 47 轮第 6 项②）。
     _NEG_LEAD = re.compile(
-        r"^(?:请|麻烦|帮忙|劳驾)?(?:你|您)?(?:别|不要|不用|不需要|不必|无需|没必要|跳过|省掉|免了|免去|先别|先不|勿|别再|不必再|无需再)")
+        # `这次/本次/这轮/暂时` 这类状语不被剥时会漏认：`这次先别用 /retro，直接修bug`
+        # 的前半句被当成「另一件要干的活」，把极速档硬升成完整流程
+        # （agy 第 34 轮 R9）。
+        r"^(?:这次|本次|这轮|这回|暂时|现在)?\s*"
+        r"(?:请|麻烦|帮忙|劳驾)?(?:你|您)?(?:别|不要|不用|不需要|不必|无需|没必要|跳过|省掉|免了|免去|先别|先不|勿|别再|不必再|无需再)")
     # `不用再写测试了` 会被 `再` 切成「不用」+「再写测试了」：前者只是个否定前缀，
     # 它后面那个子句是被否掉的做法，不是另一件要干的活（agy 第 47 轮第 6 项②）。
     # 第 48 轮曾因「整句 veto」覆盖而判它冗余，改回子句级否决后它重新成为必要。
@@ -1451,6 +1705,18 @@ def _skill_object_mode(q: str, qm: str = "") -> str:
 
     def _scan(text: str) -> str:
         """在一段文本上跑完整的 find/make 判定（整句与「剥否定后」共用同一套）。"""
+        # 造技能动词**直接**修饰技能名词时，动词前面那一截可能只是方式状语
+        # （`搜索日志并写一个能分析日志的 skill` / `用搜索结果写个skill`）。
+        # 这类整句按 find 判会让 find-skills 与领域成员一起入选，按 '' 判则两者都不受
+        # 白名单约束（agy 第 34 轮 R7）。造动词前紧跟能力情态（`找个能做PPT的 skill`）
+        # 是被找对象的定语，不在此列。
+        for _mm in _SKILL_MAKE.finditer(text):
+            _before = text[:_mm.start()]
+            if re.search(r"(?:能|会|可以|可)\s*$", _before):
+                continue
+            if re.search(r"(?:搜|找|查)(?:索|查)?\s*"
+                         r"(?:结果|日志|资料|文档|记录|缓存|源码|代码|文件|数据)", _before):
+                return "make"
         for _mode, _pat in (("find", _SKILL_FIND), ("make", _SKILL_MAKE)):
             for _m in _pat.finditer(text):
                 if not _only_request_prefix(text[:_m.start()]):
@@ -1492,6 +1758,9 @@ def _skill_object_mode(q: str, qm: str = "") -> str:
         _m = _SKILL_FIND_EN.search(text)
         if _m and _only_request_prefix(text[:_m.start()]):
             _tail_en = _m.groupdict().get("tail") or ""
+            # tail 里若还接了第二件事，`_clauses` 已先把它切开（逗号/句号/then 都在
+            # `_CLAUSE_SPLIT` 里），所以这里拿到的就是子句内的能力定语。再按「第一段」
+            # 切一次的写法经变异 M152-8a 证实冗余（删掉不改变任何用例结果）。
             if not _EN_WORK.search(_EN_ABILITY.sub(" ", _tail_en)):
                 return "find"
         return ""
@@ -1537,6 +1806,10 @@ def _skill_object_mode(q: str, qm: str = "") -> str:
         if not _rest:
             continue
         _mf, _mk = _SKILL_FIND.search(_rest), _SKILL_MAKE.search(_rest)
+        # 英文找技能句在整句判定里已支持，逐子句兜底却只认中文词表，技能子句右移后
+        # 就整段落空（agy 第 34 轮 R8）。
+        if not _mf:
+            _mf = _SKILL_FIND_EN.search(_rest)
         if not _mf and not _mk:
             if _SKILL_WORK.search(_rest):
                 return ""
@@ -1550,6 +1823,13 @@ def _skill_object_mode(q: str, qm: str = "") -> str:
         # 和整句一样要过 tail：`找个 debug skill 修报错` 的尾巴是真活，不能算纯找技能，
         # 否则极速档只留 find-skills，排障那半句整段消失（既有判据）。
         _tail0 = (_m0.groupdict().get("tail") or "").strip()
+        # 英文能力定语（`find a skill for code review`）不是语气词尾巴，`_FILLER_TAIL`
+        # 必然判失败 → 整个技能子句落空、领域成员泄漏进流水线（agy 第 34 轮 R8
+        # 的句号变体：`find a skill for code review。顺便帮我建个 worktree`）。
+        # 子句内 tail 不需要再切第二件事（`_clauses` 已切，变异 M152-8b 证实冗余）。
+        if _mode0 == "find" and re.match(r"(?i)^\s*(?:for|to|that|which)\b", _tail0):
+            if not _EN_WORK.search(_EN_ABILITY.sub(" ", _tail0)):
+                return _mode0
         if _tail0 and not _FILLER_TAIL.match(_tail0):
             return ""
         return _mode0
@@ -1605,6 +1885,13 @@ _MAKE_VERB_TAIL = re.compile(
     r"(?:写|做|造|创建|编写|生成|搭|搞|弄)[^，,；;。！!？?\n]{0,8}$")
 _MAKE_EXTRA_DEMO = re.compile(
     r"(?:这段|这个|这份|这篇|此处|上述|刚才|上面|该(?:文件|代码|模块|函数|函数))")
+# 造技能句里的「另一件事」也可以只**指向具体工程对象**（`写个 skill，顺便帮我建个
+# git worktree` / `顺便排查一下线上500报错`），这类没有指示词却有明确宾语与工作动词。
+# 只收具体工程名词：`顺便优化一下` 这种无对象的收尾请求仍被挡在外面，避免把泛泛的
+# 请求拉成第二件活（agy 第 34 轮 R4）。
+_MAKE_EXTRA_NOUN = re.compile(
+    r"worktree|分支|线上|报错|日志|接口|数据库|部署|合并|提交|单测|测试|重构|性能|复杂度"
+    r"|依赖|配置|迁移|回归|用例|prompt|schema|sql", re.I)
 
 def _make_extra_members(q: str, qm: str = "") -> frozenset:
     """make 模式下，**技能子句之外**那些实干子句命中的成员。
@@ -1642,7 +1929,10 @@ def _make_extra_members(q: str, qm: str = "") -> frozenset:
                 continue
             if _NOT_A_TASK.match(_squash_ph(_s)):
                 continue
-            if not _MAKE_EXTRA_DEMO.search(_s):
+            if not _MAKE_EXTRA_DEMO.search(_s) and not (
+                    _MAKE_EXTRA_NOUN.search(_s)
+                    and re.search(r"(?:建|创建|搭|加|开|起|跑|执行|排查|调试|审|改|修|重构"
+                                  r"|测试|部署|合并|提交|写|补|迁移|优化|看|查|读|分析)", _s)):
                 continue
             _out |= (_all_in(_s) or set())
     return frozenset(_out)
@@ -1684,7 +1974,7 @@ def _vetoed(name: str, q: str, qm: str = "") -> bool:
     # 先做**子串预筛**：_vetoed 会被每个成员的每个子句调用，直接跑 _name_hit/_name_vetoed
     # 会把整套判据拖慢数倍（本轮实测）。子串是点名的超集，预筛不改变语义。
     _ex_txt = ((q or "") + "\x00" + (qm or ""))
-    if (("/" + name) in _ex_txt or ("@" + name) in _ex_txt):
+    if "/" in _ex_txt or "@" in _ex_txt:
         if (_name_hit(name, q or "", qm or "", bare=False) is not None
                 and not _name_vetoed(name, q or "", qm or "")):
             return False
@@ -1692,7 +1982,12 @@ def _vetoed(name: str, q: str, qm: str = "") -> bool:
     # 自己已被按名否决（`不用 /skillnet 找个做PPT的skill`），这条否决就没有前提了，
     # 继续否定只会让整句落空（agy 第 55 轮 High #3 自否）。
     if name == "find-skills" and _name_vetoed("skillnet", q, qm):
-        return False
+        # 该成员的否决前提是「用户要用 skillnet」。skillnet 自己被按名否决后，依赖
+        # 「skillnet」的两支不该再命中；但**独立的「别找 skill 了」仍须生效**——旧实现
+        # 整条放行，`不用 skillnet，也别找 skill 了` 照样派出 find-skills 并抢占头条
+        # （agy 第 34 轮 R2）。因此只把 skillnet 这个词中性化，再照常跑否决判定。
+        q = re.sub(r"\bskillnet\b", "skilltool", q or "", flags=re.I)
+        qm = re.sub(r"\bskillnet\b", "skilltool", qm or "", flags=re.I) if qm else qm
     non, req = rule
     # 救命不得救**开头就显式否定**的句子：`不要 review，直接帮我审一下这段代码有没有
     # 可能报错` 里救命片段属于后半句，开头的否定仍然有效（agy 第 61 轮第 6 项 6b）。
@@ -1713,8 +2008,17 @@ def _vetoed(name: str, q: str, qm: str = "") -> bool:
     # 直接掉成空流水线（agy 第 63 轮必须修项 2）。同一个理由也保住了「`修注入的PR`」
     # 这类定语豁免：定语句子里安全成员不命中，救命照旧生效。
     if name == "code-review" and req is not None and _SEC_HINT.search(_ex_txt):
+        # `审一下这段代码有没有可能信息泄露` 是**代码评审问隐患**，不是安全审计委托：
+        # 让位会把用户要的评审整段拿掉（r64 六句护栏，agy 第 63 轮必须修项 2）。
+        # 只在句子不是这种评审形态时才让位。
+        _review_form = re.search(r"(?:审|review|评审)[^，,；;。！!？?\n]{0,10}代码", _q_m)
+        # 只有「审代码 + 泄露类弱词」才不让位（r64 六句护栏要 code-review）；
+        # 「审代码 + 漏洞/注入」是货真价实的安全审计委托，仍让给安全成员（r63 安全优先）。
+        _weak_sec = re.search(r"(?:信息|数据|内存|凭据|密码)?泄露", _q_m)
+        _review_form = _review_form if _weak_sec else None
         _sp = _member_pat("security-best-practices")
-        if _sp is not None and any(_search(_sp, t, _match_text(t)) for t in texts):
+        if (not _review_form) and _sp is not None and any(
+                _search(_sp, t, _match_text(t)) for t in texts):
             req = None
     if not any(non.search(t) for t in texts):
         return False
@@ -1848,6 +2152,13 @@ def classify_task_tier(query: str, explicit_mode: str = "auto") -> Tuple[str, st
     # 同一句话带不带链接被判成两个档位（agy 第 54 轮缺陷 #4 前两例）。
     q_strip = _strip_lead_filler(
         re.sub(r"\x00U\d+\x00", "", _mask_urls(query or "")[0]).strip())
+    # 计长前先剔除「否定 + 点名成员」片段：`这次先别用 /retro，直接修bug` 与
+    # `不用 /retro，直接修bug` 是同一件事，只因为多了状语就跨过 18 字阈值、从极速档
+    # 升到完整流程（agy 第 34 轮 R9 报的现象；真正的原因在字数，不在否决顺序）。
+    q_strip = re.sub(
+        r"(?:最好|这次|本次|这轮|这回|暂时|先|再|也|就)?"
+        r"(?:别|不要|不用|不需要|不必|无需|没必要|跳过|省掉|先别|先不|勿)"
+        r"[^，,；;。！!？?\n]{0,8}[/@][A-Za-z][A-Za-z0-9_-]{1,}", "", q_strip)
     # 规则 0: 中大型工程特征词优先于「短 = 轻量」的字数判定。
     # 实测反例：`新建一个worktree并在里面重构整个认证系统、搭建新架构和全流程测试`
     # 因命中 worktree 微任务模式被截断成 FAST_PATH，只派 using-git-worktrees 一个成员。
@@ -1875,16 +2186,26 @@ def classify_task_tier(query: str, explicit_mode: str = "auto") -> Tuple[str, st
 
 
 def resolve_member_path(name: str) -> Tuple[Optional[Path], str]:
-    return skill_catalog.resolve_member_path(
-        name, all_skill_roots(), router_private_root(), INTERNAL_TOOLS)
+    return (_ACTIVE_CATALOG.get() or _RequestCatalog()).resolve(name)
 
 
 def get_custom_private_members() -> List[Member]:
-    return skill_catalog.get_custom_private_members(router_private_root(), resolve_member_path)
+    return list((_ACTIVE_CATALOG.get() or _RequestCatalog()).custom)
 
 
 def get_all_members() -> List[Member]:
     return list(MEMBERS) + get_custom_private_members()
+
+
+@lru_cache(maxsize=512)
+def _literal_name(name: str):
+    """只缓存成员名，按与点名相同的 Unicode 忽略大小写规则预筛。"""
+    return re.compile(re.escape(name), re.I)
+
+
+def _mentions(name: str, q: str, qm: str) -> bool:
+    pat = _literal_name(name)
+    return bool(pat.search(q or "") or (qm and qm != q and pat.search(qm)))
 
 
 def _name_hit(name: str, q: str, qm: str, bare: bool = True):
@@ -1905,6 +2226,8 @@ def _name_hit(name: str, q: str, qm: str, bare: bool = True):
         以及紧跟汉字或中文标点（`用/retro`、`/retro：帮我复盘`）。
     名字都是 [a-z0-9-]，可直接进正则。
     """
+    if not _mentions(name, q, qm):
+        return None
     wordish = r"A-Za-z0-9_"
     # `@` 也放进 left：裸名分支若允许 `@` 前缀，`user@code-review` 会把邮箱域名读成点单
     # （agy 第 48 轮 2.1-B）。`@name` 形态不受影响——它的 `@` 前通常是空白/句首。
@@ -1959,6 +2282,8 @@ def _distinct_named(q: str, names) -> List[str]:
     _q = re.sub(r"(?<![A-Za-z0-9_\-])[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,5}(?![A-Za-z0-9])",
                 "\x02", _q)
     for _n in sorted(set(names), key=len, reverse=True):
+        if not _literal_name(_n).search(_q):
+            continue
         _hit_this = False
         # 同一成员必须扫完所有出现；内层 `break` 是**冗余**的（变异 M4 证实：
         # 左边界 `(?<![A-Za-z0-9_-])` 已独立挡住长名内部的子串名），
@@ -1975,6 +2300,19 @@ def _distinct_named(q: str, names) -> List[str]:
     return out
 
 
+# 用户明确要求单人或串行处理时，后面描述的“并行任务”只是任务内容。
+# 这类意图只用于筛选推荐，不授权创建代理。
+_PARALLEL_OFF = re.compile(
+    r"(?:不用|不使用|不要|不必|不需要|不许|不准|无需|先别|先不|禁止|请勿|停止|取消|(?<![分特识])别)"
+    r"\s*(?:(?:再|帮我|给我|用|开|让|派|其他|启用|使用|采用|启动|安排|拆成|分成|派出)\s*){0,4}"
+    r"(?:[二两三四五六七八九十几多0-9]+\s*(?:个|路|组)?\s*)?(?:并行|并发|子?代理|agents?|parallel\b)"
+    r"|(?:单人|独自|单独|你自己|一个人|一个代理|单个代理|单代理|串行|按顺序|只由你|仅由你)"
+    r"\s*(?:来|独立)?\s*(?:做|完成|执行|处理|推进|模式)"
+    r"|(?<!\d)(?:1|一|单)\s*路\s*(?:并发|并行)"
+    r"|\b(?:do\s+not|don['’]t|avoid|without|no)\b(?:\s+[a-z]+){0,3}\s+"
+    r"[/@]?(?:parallel|dispatching-parallel-agents|agents?)\b", re.I)
+
+
 def _name_vetoed(name: str, q: str, qm: str) -> bool:
     """「不用 <name>」「别用 /<name>」这类显式否定必须能压住按名点单。
 
@@ -1988,6 +2326,10 @@ def _name_vetoed(name: str, q: str, qm: str) -> bool:
         agy 第 47 轮第 2 项给了这三条实测误杀。
     因此中间只允许一小撮「连接成分」（用/再/给我/帮我/派给/继续…），不许用 `.{0,N}`。
     """
+    if name == "dispatching-parallel-agents" and _PARALLEL_OFF.search(qm or _mask_urls(q)[0]):
+        return True
+    if not _mentions(name, q, qm):
+        return False
     # 否定词分两档（agy 第 48 轮 2.2）：
     #   · strong = 本身不含歧义的多字否定，前面是什么字都不影响语义（先不用 / 不再用）；
     #   · weak   = `别`/`停止`/`禁止`/`勿`/`不许`，它们常常是别的词的尾字
@@ -1996,7 +2338,7 @@ def _name_vetoed(name: str, q: str, qm: str) -> bool:
     # `我不想用 skillnet 找技能` 曾仍派 skillnet）。
     # 跨行拼接必须留在括号里：`x = r"a"\n r"b"` 的第二行是一个新的表达式语句，
     # 会被判 unexpected indent（本项目实测）。
-    strong = (r"(?:不用|不要|不必|无需|不需要|没必要|跳过|省掉|免了|免去|不再|不想|不愿|不打算|没打算"
+    strong = (r"(?:不使用|不用|不要|不必|无需|不需要|没必要|跳过|省掉|免了|免去|不再|不想|不愿|不打算|没打算"
               r"|不能|不可|无法|没法)")
     # `别` 与 `停止` 的复合词边界不同，必须**分开守卫**：合成一条共享单字后顾会同时
     # 废掉「就别用/都别用/全别用/已禁止」并放过「没停止/临别」（agy 第 50 轮 #3）。
@@ -2019,7 +2361,9 @@ def _name_vetoed(name: str, q: str, qm: str) -> bool:
     # 逐个判名字时 retro 前面隔着 ponytail，pat 永远匹配不到它（agy 第 61 轮第 4 项 2）。
     # 中段限定拉丁 token：只收成员名形状，不吃中文宾语。
     pat_join = (neg + r"[ \t\u3000]*" + mid + filler + r"[ \t\u3000]*"
-                + r"[A-Za-z0-9_.\-]{2,40}[ \t\u3000]*(?:和|与|及|跟|、)\s*"
+                # 首个并列对象也必须允许 `/` `@` 前缀：`不要用 /ponytail 和 /retro` 里
+                # 前一项带斜杠时旧写法整条失配，第二个显式否定的成员照样入选（agy 第 34 轮 R1）。
+                + r"[/@]?[A-Za-z0-9_.\-]{2,40}[ \t\u3000]*(?:和|与|及|跟|、)\s*"
                 + r"[/@]?" + re.escape(name) + r"(?![A-Za-z0-9_-])")
 
     def _hit(t: str) -> bool:
@@ -2120,6 +2464,16 @@ def _add_skill_fallback(req: _RouteInput, selected: List[Dict[str, Any]]) -> Non
             selected.append(_fb)
 
 
+def _optional_notice(plan: Dict[str, Any], names: List[str]) -> Dict[str, Any]:
+    """仅在可选成员原本会被派发时提示，保留其余实际可执行的步骤。"""
+    if names:
+        plan["missing_optional"] = names
+        plan["advisory_notes"].append(
+            "未找到可选技能 " + "、".join(names) + " 的 SKILL.md，已跳过，不会自动下载。"
+            "请检查已配置的技能目录，再运行 python scripts/auto_router.py --list 核对 installed。")
+    return plan
+
+
 def _fast_plan(req: _RouteInput, tier_reason: str) -> Dict[str, Any]:
     """点名优先，其次是显式口令与最长命中；极速计划最多派发一项。"""
     q, qm = req.query, req.normalized
@@ -2130,6 +2484,7 @@ def _fast_plan(req: _RouteInput, tier_reason: str) -> Dict[str, Any]:
     # 「这个分支做完了，准备合并收尾」被 codex-project-closeout 的「收尾」抢走，
     # 而不是更贴切的 finishing-a-development-branch 的「准备合并」）。
     _best = None
+    unavailable = []
     for _idx, (_name, _label, _cat, _mode, _pat, _stage) in enumerate(req.members):
         # 点名的成员即使没有词表（baseline / pat 为空）也要能被派到（按名字可调用）
         _nh = _name_hit(_name, req.masked, qm)
@@ -2170,6 +2525,9 @@ def _fast_plan(req: _RouteInput, tier_reason: str) -> Dict[str, Any]:
         #   `快速看下 /retro 的代码评审` → 保留派 retro；删掉则被 code-review 抢走。
         _rank = (3 if _nh is not None else (2 if _mode == "explicit" else 1),
                  len((_nh or _m).group(0)), -_idx)
+        if _name in skill_catalog.OPTIONAL_MEMBERS and resolve_member_path(_name)[0] is None:
+            unavailable.append((_rank, _name))
+            continue
         if _best is None or _rank > _best[0]:
             _best = (_rank, _name, _label, _cat, _mode, _stage, _nh or _m)
     if _best is not None:
@@ -2179,19 +2537,23 @@ def _fast_plan(req: _RouteInput, tier_reason: str) -> Dict[str, Any]:
     else:
         _add_skill_fallback(req, selected)
 
-    return {
+    # 多个显式点名只派一个，用户指定但缺少的可选成员仍应可见。
+    missing = [name for rank, name in unavailable if _best is None or rank > _best[0]
+               or _name_hit(name, req.masked, qm, bare=False) is not None]
+    return _optional_notice({
         "query": q,
         "task_tier": "FAST_PATH",
         "tier_reason": tier_reason,
         "token_saving_mode": True,
         "pipeline": _pipeline(selected),
         "primary_focus": selected[0]["skill"] if selected else "direct_reply",
-        "pipeline_empty_reason": None if selected else "no_member_matched",
+        "pipeline_empty_reason": None if selected else (
+            "optional_member_unavailable" if missing else "no_member_matched"),
         "advisory_notes": [
             "⚡ 已启用极速模式 (Fast Path)：跳过 using-superpowers 前置扫描与设计门禁，直达实施或回答，节省 90%+ Token！"
         ],
         "execution_rule": "直接完成用户所需小任务，无需复杂的流程报告与形式化卡片。"
-    }
+    }, missing)
 
 
 def _full_selection(req: _RouteInput) -> List[Dict[str, Any]]:
@@ -2311,6 +2673,10 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
     """加入协同门禁，按阶段排序，再计算焦点和提示。"""
     q, qm = req.query, req.normalized
     selected = _full_selection(req)
+    unavailable = [s["skill"] for s in selected
+                   if not s["installed"] and s["skill"] in skill_catalog.OPTIONAL_MEMBERS]
+    if unavailable:
+        selected = [s for s in selected if s["skill"] not in unavailable]
     # 检查是否永远默认启用 nm-skills 协同排他台账 (Flagship Priority)
     always_nm = config_manager.get_value("nm_skills.always_enable_project_ledger", True)
     # 强制注入也必须尊重显式否决：「不用nm-skills，直接重构这个认证模块」此前会把
@@ -2319,12 +2685,14 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
         if not any(s["skill"] == "nm-skills" for s in selected):
             selected.append(_selection(
                 "nm-skills", "【旗舰协同门禁】多 Agent 原子任务认领、租约排他防撞与项目台账 (agent_word/)",
-                "handoff", "coordination", "baseline",
+                "coordination", "coordination", "baseline",
                 "协同铁律：修改代码前必须通过 auto_router.py claim 抢占排他锁，杜绝多 Agent 任务冲突与同号覆盖"))
 
     selected.sort(key=_stage_priority)
     non_base = [s for s in selected if s["stage"] not in ("pre-flight", "coordination")]
-    primary = non_base[0]["skill"] if non_base else "using-superpowers"
+    # 尊重用户跳过前置扫描和协同的选择，焦点只能指向实际步骤或直接应答。
+    focus = non_base or selected
+    primary = focus[0]["skill"] if focus else "direct_reply"
     primary = _primary_focus(req, selected, primary)
 
     notes = []
@@ -2338,7 +2706,7 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
 
     # AOCI-CODE 全局认知地图状态感知 (非阻塞，纯只读)
     try:
-        import aoci_cognition
+        aoci_cognition = _sibling("aoci_cognition")
         cog_need = aoci_cognition.check_project_cognition_need(Path.cwd())
         if cog_need and not cog_need.get("has_cognition"):
             m = cog_need.get("metrics", {})
@@ -2356,12 +2724,15 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
     # 误以为已进入实现阶段。
     pipeline_complete = bool(non_base)
     if not pipeline_complete:
-        tier_reason = (
-            f"{tier_reason.rstrip('。；')}；但本次未命中任何实现类成员，"
-            "pipeline 仅含流程基座与协同门禁，请按 pipeline 实际内容执行"
-        )
+        if not selected:
+            summary = "pipeline 为空，请按用户要求直接处理"
+        elif len(selected) == 1:
+            summary = f"pipeline 仅含 {selected[0]['skill']}，请按实际内容执行"
+        else:
+            summary = "pipeline 仅含流程基座与协同门禁，请按 pipeline 实际内容执行"
+        tier_reason = f"{tier_reason.rstrip('。；')}；但本次未命中任何实现类成员，{summary}"
 
-    return {
+    plan = {
         "query": q,
         "task_tier": "FULL_SDLC",
         "tier_reason": tier_reason,
@@ -2372,13 +2743,14 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
             "always_enabled": always_nm,
             "board_file": "agent_word/任务认领表.md",
             "ledger_file": "agent_word/工作登记表.md",
-            "rule": "【原子互斥保障】任何 Agent 动手写代码前必须运行 claim 获得排他锁；任务完成后运行 done 释放锁并归档日志",
+            "rule": "修改前用 claim 认领并保存 lease_id。用 --lease 传回该值，renew 续期，done 完成归档，release 放弃。",
             "quick_commands": {
                 "claim": "python scripts/auto_router.py claim --task-id <ID> --task <NAME> --files <FILES>",
                 "board": "python scripts/auto_router.py board",
                 "check_file": "python scripts/auto_router.py check-file --files <FILES>",
-                "renew": "python scripts/auto_router.py renew --task-id <ID> --extend 30",
-                "done": "python scripts/auto_router.py done --task-id <ID> --changes <CHANGES> --files <FILES>"
+                "renew": "python scripts/auto_router.py renew --task-id <ID> --lease <LEASE_ID> --extend 30",
+                "done": "python scripts/auto_router.py done --task-id <ID> --lease <LEASE_ID> --changes <CHANGES> --files <FILES>",
+                "release": "python scripts/auto_router.py release --task-id <ID> --lease <LEASE_ID> --reason <REASON>"
             }
         },
         "pipeline": _pipeline(selected),
@@ -2388,14 +2760,18 @@ def _full_plan(req: _RouteInput, tier_reason: str, persona_off: bool) -> Dict[st
         "advisory_notes": notes,
         "execution_rule": "严格按照 pipeline 顺序依序执行各成员技能规范，各成员 SKILL.md 为单一事实源。"
     }
+    if not selected:
+        plan["pipeline_empty_reason"] = ("optional_member_unavailable" if unavailable else "no_member_matched")
+        plan["execution_rule"] = "本次没有成员步骤，请按用户要求直接处理。"
+    return _optional_notice(plan, unavailable)
 
 
 def _record_plan(plan: Dict[str, Any], mode: str, started: float) -> None:
     """审计与执行轨迹共用失败边界，调用统计独立于数据库。"""
     q = plan["query"]
     try:
-        import db_sync
-        db_sync.record_router_audit_db(q, plan)
+        db_sync = _sibling("db_sync")
+        db_sync.record_router_audit_db(q, plan, automatic=True)
         db_sync.record_tool_trace_db(
             "auto-skills", "auto_router", action="route_dispatch",
             user_query=q, stage="pre-flight", input_params={"mode": mode},
@@ -2408,17 +2784,28 @@ def _record_plan(plan: Dict[str, Any], mode: str, started: float) -> None:
     _bump_usage(plan, mode, q)
 
 
-def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
-    """生成路由计划并记录一次派发；mode 决定是否允许自动升级为完整模式。"""
+def build_smart_plan(query: str, mode: str = "auto", *, dry_run: bool = False) -> Dict[str, Any]:
+    """生成路由计划。预览复用相同的决策逻辑，不初始化配置或记录派发。"""
+    started = time.time()
+    with (config_manager.read_only_config() if dry_run else nullcontext()), _catalog_scope():
+        plan = _route_plan(query, mode)
+        _catalog_notice(plan, _ACTIVE_CATALOG.get())
+    if not dry_run:
+        _record_plan(plan, mode, started)
+    return plan
+
+
+def _route_plan(query: str, mode: str) -> Dict[str, Any]:
     # 用户输入若自带 `\x00U<k>\x00` 形态，先清掉：否则与 _mask_urls 的占位符撞车，
     # restore 会越界（agy 第 50 轮 #6 复现 IndexError）。
     q = re.sub(r"\x00U\d+\x00", " ", str(query or ""))
-    # 两个档位共用同一个计时起点。
-    _t0 = time.time()
     # 字段必须与「人格成员是否真被剔除」同口径：URL 里的 `/退出女友`
     # 会报 persona_off=True 却仍派 talk-like-girlfriend（agy 第 54 轮缺陷 #4 第三例）。
-    persona_off = bool(PERSONA_OFF.search(_mask_urls(q)[0]))
     persona_off_names = _persona_off_members(q)
+    # 字段必须与「人格成员是否真被剔除」同口径，并且覆盖成员侧已支持的扩展说法
+    # （`关闭女友模式` / `退出极简模式` / `stop caveman`）：只查 PERSONA_OFF 会报 False
+    # 却仍把人格成员剔除（agy 第 34 轮 R10）。
+    persona_off = bool(PERSONA_OFF.search(_mask_urls(q)[0]) or persona_off_names)
     tier, tier_reason = classify_task_tier(q, explicit_mode=mode)
 
     all_members = get_all_members()
@@ -2463,7 +2850,6 @@ def build_smart_plan(query: str, mode: str = "auto") -> Dict[str, Any]:
         plan = _fast_plan(req, tier_reason)
     else:
         plan = _full_plan(req, tier_reason, persona_off)
-    _record_plan(plan, mode, _t0)
     return plan
 
 
@@ -2495,7 +2881,7 @@ def _bump_usage(plan: Dict[str, Any], mode: str = "", query: str = "") -> None:
     永不外抛：统计是旁路，不能因为它打断 route 的 stdout JSON 契约。
     """
     try:
-        import skill_usage
+        skill_usage = _sibling("skill_usage")
         steps = plan.get("pipeline") or []
         names = [s.get("skill") for s in steps if isinstance(s, dict)]
         recorded = skill_usage.record_route(
@@ -2544,7 +2930,7 @@ def cmd_trace(argv: List[str]) -> int:
     ap.add_argument("--client", default="CODE")
     a = ap.parse_args(argv)
     try:
-        import db_sync
+        db_sync = _sibling("db_sync")
         ok = db_sync.record_tool_trace_db(
             a.skill, a.tool_name, action=a.action, user_query=a.query, stage=a.stage,
             output_summary=a.summary, status=a.status, error_message=a.error,
@@ -2559,15 +2945,32 @@ def cmd_trace(argv: List[str]) -> int:
         return 3
 
 
+def _catalog_notice(report: Dict[str, Any], catalog: _RequestCatalog) -> None:
+    if catalog.private_issue:
+        report["warning_code"] = catalog.private_issue
+        report["recovery_hint"] = _RECOVERY.get(catalog.private_issue, _RECOVERY["CONFIG_UNAVAILABLE"])
+
+
+@config_manager.read_only_config()
+@_catalog_scope()
 def cmd_list():
     all_members = get_all_members()
+    catalog = _ACTIVE_CATALOG.get()
+    declared = {m[0] for m in MEMBERS}
+    optional = declared.intersection(skill_catalog.OPTIONAL_MEMBERS)
     report = {
         "auto_skills_root": str(SKILL_ROOT),
         "internal_tools_root": str(INTERNAL_TOOLS),
-        "private_evolution_root": str(router_private_root()),
+        "private_evolution_root": None if catalog.private_blocked else str(catalog.private),
+        # 兼容已有消费者：旧字段一直包含可选项和私有扩展。
         "total_bundled_members": len(all_members),
+        "declared_count": len(declared),
+        "bundled_count": len(declared - optional),
+        "optional_count": len(optional),
+        "custom_count": len(all_members) - len(MEMBERS),
         "members": []
     }
+    _catalog_notice(report, catalog)
     for name, label, cat, mode, _, stage in all_members:
         path_obj, origin = resolve_member_path(name)
         report["members"].append({
@@ -2576,17 +2979,24 @@ def cmd_list():
             "category": cat,
             "stage": stage,
             "activation": mode,
+            "optional": name in optional,
             "installed": path_obj is not None,
             "origin": origin,
             "resolved_path": str(path_obj) if path_obj else None
         })
+    report["installed_count"] = sum(item["installed"] for item in report["members"])
+    report["missing_optional"] = [item["skill"] for item in report["members"]
+                                   if item["optional"] and not item["installed"]]
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 
 
 def _cli_connect_agents() -> int:
     """`connect-agents` / `agent-sync` 子命令：连接 + 凭据清理，失败必须非零。"""
-    import wizard_setup
+    issue = _deployment_source_issue()
+    if issue:
+        return _write_error("connect-agents", issue)
+    wizard_setup = _sibling("wizard_setup")
     wizard_setup.CONNECT_FAILURES.clear()
     wizard_setup.connect_agents()
     _fails = list(wizard_setup.CONNECT_FAILURES)
@@ -2605,29 +3015,11 @@ def _cli_connect_agents() -> int:
     return 1 if (_fails or _pf) else 0
 
 
-# 只有形态相同的委托放入此表。协同保留命令名，连接和 trace 有独立退出码契约。
-_DELEGATES = {
-    alias: (module, label)
-    for aliases, module, label in (
-        (("setup", "wizard"), "wizard_setup", "配置向导"),
-        (("sync-private", "private-sync"), "sync_evolution", "私有同步模块"),
-        (("pull-private", "private-pull"), "sync_evolution", "私有拉取"),
-        (("journal", "oplog"), "op_journal", "操作日志模块"),
-        (("usage", "skill-usage"), "skill_usage", "技能调用统计"),
-        (("install-skill", "onboard-skill"), "tool_onboarder", "工具纳管模块"),
-        (("db", "database"), "db_sync", "数据库模块"),
-        (("experience", "exp"), "experience_mining", "经验挖掘模块"),
-        (("aoci", "cognition"), "aoci_cognition", "AOCI 认知模块"),
-    )
-    for alias in aliases
-}
-
-
 def _delegate(command: str) -> Optional[int]:
     """只加载选中的子命令。原样传回 main 返回值，不捕获 argparse 的 SystemExit。"""
     module, label = _DELEGATES[command]
     try:
-        target = importlib.import_module(module)
+        target = _sibling(module)
         sys.argv.pop(1)
         if command in ("pull-private", "private-pull"):
             sys.argv.insert(1, "--pull")
@@ -2635,49 +3027,85 @@ def _delegate(command: str) -> Optional[int]:
             return target.main(sys.argv[1:])
         return target.main()
     except Exception as exc:
-        print(f"[ERROR] 调用{label}失败: {exc}")
+        print(f"[ERROR] 调用{label}（{module}）失败（{type(exc).__name__}）。", file=sys.stderr)
         sys.exit(1)
 
 
-def main():
-    """优先处理首次配置和子命令，仅在真正的路由分支生成计划。"""
-    # 私有库提醒**不在这里**：本函数在 `--list` / `--help` / claim / db / sync 等十几条
-    # 子命令分支之前就会跑，写在这等于「看一眼帮助就把状态文件写了」。提醒挪到真派发处
-    # （build_smart_plan 之前），见下面 "私有库是可选能力" 那段。
-    # 0. 首次启动前置引导检查：确保任意 Agent 首次调用时辅助用户完成基础配置
-    if not config_manager.is_configured():
-        # 与「配置好之后」的分支（下面的 ("setup", "wizard") 那支）保持一致：先 pop
-        # 掉子命令，否则 wizard_setup 的 argparse 会看到多出来的 `setup`，直接
-        # `unrecognized arguments: setup` 退出 rc=2（agy 第 57 轮 high）。
-        if len(sys.argv) > 1 and sys.argv[1] in ("setup", "wizard", "--help", "-h"):
-            import wizard_setup
-            if sys.argv[1] in ("setup", "wizard"):
-                sys.argv.pop(1)
-            return wizard_setup.main()
-        else:
-            # 必须整段重定向到 stderr：`route` 的 stdout 就是 JSON 计划本身，
-            # 向导 banner 与它内部的大量 print 会把 JSON 挤掉（agy 第 56 轮 #7a：
-            # 缺 pyyaml 时 load_config 回落默认值 -> is_configured() 为假 -> 向导开跑）。
-            # 重定向而不是「禁止运行」，是为了保留首次使用的人可见引导。
-            import contextlib as _ctxl
-            with _ctxl.redirect_stdout(sys.stderr):
-                print("\n" + "=" * 72)
-                print("⚡ 【首次调用向导】检测到 auto-skills 尚未完成初始配置！")
-                print("   为确保多 Agent 协同防撞与个人私有资产隔离，系统正自动启动首次配置向导...")
-                print("=" * 72)
-                import wizard_setup
-                wizard_setup.run_auto_setup(
-                    always_nm=True,
-                    girlfriend_mode=False,
-                    kb_sync_gf=True,
-                    private_git="",
-                    connect_all_agents=True
-                )
+_RECOVERY = {
+    "MISSING_PYYAML": "请用当前 Python 安装 requirements.txt 中的依赖后重试。",
+    "UNTRUSTED_ROOT": "请恢复原有技能根目录，或从正确的源码目录重启进程。",
+    "UNSAFE_OVERRIDE": "请检查 .evolution 的目录链接和 config.yaml 的文件链接，恢复普通配置文件。",
+    "INVALID_OVERRIDE": "请修复 .evolution/config.yaml 的格式或访问权限。",
+    "INVALID_BASE": "请检查 config/config.yaml 的文件类型、访问权限及 YAML 格式。",
+    "CONFIG_UNAVAILABLE": "请检查配置目录与文件的访问权限。",
+    "SETUP_FAILED": "请用 setup --status 检查配置和客户端状态，再重试 setup --auto。",
+    "DEPLOYED_COPY": "请回到源码目录运行 python scripts/wizard_setup.py --check-deploy。"
+                     "如需独立使用，请在副本自己的 .evolution/config.yaml 中设置 is_configured: true，"
+                     "并关闭外部数据库或使用副本内的 SQLite 文件。",
+    "INVALID_SNAPSHOT": "请回到源码目录运行 python scripts/wizard_setup.py --check-deploy，"
+                        "检查 .dist/snapshot 和 .evolution 链接。",
+    "SOURCE_UNAVAILABLE": "请检查 scripts/wizard_setup.py 是否完整且与路由器版本一致。",
+    "INVALID_PRIVATE_CATALOG": "已跳过私有技能目录。请先备份并修复其中的 registry.json，"
+                               "检查重复字段、无效数值和 tools 结构后重试。",
+    "UNSAFE_PRIVATE_CATALOG": "请检查 .evolution/custom_skills 目录与 registry.json 是否为普通目录和文件。",
+    "UNSAFE_COPY_STORAGE": "请检查副本的私有目录和本机配置，关闭数据库或使用副本内的 SQLite 文件。",
+}
 
-    # 1. 优先检测是否为 nm-skills 多 Agent 协同排他子命令
-    if len(sys.argv) > 1 and sys.argv[1] in ("claim", "done", "board", "release", "gc", "renew", "check-file", "whoami", "log"):
+
+def _deployment_source_issue() -> Optional[str]:
+    return config_manager.deployment_source_issue()
+
+
+def _copy_path_safe(path: Path, *, directory: bool = False) -> bool:
+    return config_manager.copy_path_safe(path, directory=directory)
+
+
+def _copy_route_issue() -> Optional[str]:
+    """嵌入调用方可显式设置私有技能根，其余入口共用同一部署检查。"""
+    private = None if PRIVATE_EVOLUTION_TOOLS == _IMPORT_PRIVATE_ROOT else PRIVATE_EVOLUTION_TOOLS
+    return config_manager.copy_storage_issue(private)
+
+
+def _ensure_setup() -> Optional[str]:
+    """只在正式派发任务时运行首次引导，失败时让调用方返回可识别的预览。"""
+    configured, issue = config_manager.setup_status()
+    if issue and SKILL_ROOT.parent.name != ".dist":
+        return issue
+    source_issue = _deployment_source_issue()
+    if source_issue or issue or configured:
+        return source_issue or issue
+    with redirect_stdout(sys.stderr):
+        print("\n" + "=" * 72)
+        print("⚡ 【首次调用向导】检测到 auto-skills 尚未完成初始配置！")
+        print("   正在按默认值初始化配置和本机客户端连接。")
+        print("=" * 72)
         try:
-            import nm_register
+            wizard_setup = _sibling("wizard_setup")
+            ok = wizard_setup.run_auto_setup(
+                always_nm=True, girlfriend_mode=False, kb_sync_gf=True,
+                private_git="", connect_all_agents=True)
+        except (Exception, SystemExit) as exc:
+            print(f"[WARN] 首次引导中止（{type(exc).__name__}）。", file=sys.stderr)
+            return "SETUP_FAILED"
+        return None if ok is True else "SETUP_FAILED"
+
+
+def _write_error(command: str, issue: str) -> int:
+    hint = _RECOVERY.get(issue, _RECOVERY["CONFIG_UNAVAILABLE"])
+    if issue == "DEPLOYED_COPY":
+        hint = "连接客户端需要回到源码目录，请先运行 python scripts/wizard_setup.py --check-deploy。"
+    print(f"[ERROR] {issue}：已停止写入。{hint}", file=sys.stderr)
+    if command == "trace":
+        print(json.dumps({"ok": False, "error_code": issue, "recovery_hint": hint}, ensure_ascii=False))
+        return 3
+    return 1
+
+
+def _subcommand(command: str) -> int:
+    # 1. 优先检测是否为 nm-skills 多 Agent 协同排他子命令
+    if command in _COORD_COMMANDS:
+        try:
+            nm_register = _sibling("nm_register")
             return nm_register.main()
         except ImportError:
             try:
@@ -2687,11 +3115,13 @@ def main():
                 print(f"[ERROR] 调用 nm-skills 协同模块失败: {e}")
                 sys.exit(1)
 
-    command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command in _DELEGATES:
         return _delegate(command)
 
-    if command in ("connect-agents", "agent-sync"):
+    if command in _CONNECT_COMMANDS:
+        # 该入口没有参数。先让 argparse 处理帮助或拒绝额外参数，避免只问用法就开始部署。
+        argparse.ArgumentParser(prog="auto_router.py " + command,
+                                description="连接本机已配置的 Agent 技能目录").parse_args(sys.argv[2:])
         # 必须与 `wizard_setup.py --connect-agents` 同口径：清空上一轮残留 →
         # 连接 → 检查失败 → 清凭据并检查 → 才能 exit 0。旧实现无条件 exit 0，
         # 于是 robocopy 返回 16 时进程仍报成功、也不清理已部署副本里的凭据
@@ -2702,83 +3132,126 @@ def main():
             print(f"[ERROR] 跨 Agent 连接失败: {e}")
             sys.exit(1)
 
-    if command == "trace":
-        return cmd_trace(sys.argv[2:])
+    return cmd_trace(sys.argv[2:])
 
-    # 显式路由子命令 (route)：剥离子命令名后再交给 build_smart_plan。
-    #
-    # 不加这一段会有一个隐蔽的**档位误判**：`route` 会落进兜底的
-    # `" ".join(args.query)`，于是 `auto_router.py route 更新 README 的安装说明`
-    # 传给判定函数的其实是「route 更新 README 的安装说明」——多了 6 个字符，
-    # 让原本 15 字（<=18 阈值，应走 FAST_PATH）的任务变成 21 字，落到
-    # 「默认走向完整流程」规则，把省 Token 的极速模式误升成完整 SDLC。
-    # 实测确认：函数直调判 FAST_PATH，CLI 判 FULL_SDLC。
-    if command == "route":
-        sys.argv.pop(1)
-    else:
-        # 选项写在前面时（`--mode fast route "…"`）route 不在 argv[1]，上面的精确判断
-        # 会漏剥，6 个字符被算进查询长度（agy 第 45 轮 E3 后半）。
-        # 必须跳过选项的**取值**：先前实现在遇到 `fast`/`auto` 这类不以 `-` 开头的
-        # 值时直接 break，循环根本走不到后面的 route，于是 `--mode fast route "…"`
-        # 的查询文本里仍带着 "route "（agy 第 46 轮第 1 项）。
-        _VALUED_OPTS = ("--mode", "-m")
-        _i = 1
-        while _i < len(sys.argv):
-            _a = sys.argv[_i]
-            if _a in _VALUED_OPTS:      # 跳过选项本身与其值
-                _i += 2
-                continue
-            if _a.startswith("-"):      # --list 这类开关没有值
-                _i += 1
-                continue
-            if _a == "route":
-                sys.argv.pop(_i)
-            break
 
-    ap = argparse.ArgumentParser(description="auto-skills 智能化自适应工作流调度引擎 (v3.0 旗舰双轨版，深度融合 nm-skills 协同排他锁、MySQL 自动落库与私有 Git 同步)")
-    ap.add_argument("query", nargs="*", help="任务描述文本，或协同/数据库子命令 (claim/done/board/renew/whoami/setup/connect-agents/db/experience/sync-private/install-skill/usage)")
-    ap.add_argument("--mode", choices=["auto", "fast", "full"], default="auto", help="路由模式：auto 自动评估复杂度，fast 极速省Token，full 完整SDLC")
-    ap.add_argument("--list", action="store_true", help="列出所有收编成员与其自适应解析状态")
-    args = ap.parse_args()
+_KNOWLEDGE_READ = ("list", "status", "files", "search", "review", "audit", "vector-status", "--help", "-h")
 
+
+@config_manager.read_only_config()
+def _knowledge_query() -> int:
+    """只允许查询。旧模块可能在首次加载时写入注册表，不能退回无参数调用。"""
+    import inspect
+    sys.argv.pop(1)
+    if len(sys.argv) == 1:
+        sys.argv.append("--help")
+    if sys.argv[1] not in _KNOWLEDGE_READ:
+        print("[ERROR] kb 只支持查询。若需更改知识库，请显式调用 scripts/knowledge_base.py。",
+              file=sys.stderr)
+        return 2
+    try:
+        kb = _sibling("knowledge_base")
+        inspect.signature(kb.main).bind(read_only=True)
+    except (ImportError, AttributeError, ValueError, TypeError):
+        print("[ERROR] 当前知识库模块未安装或缺少只读接口，请更新 scripts/knowledge_base.py。",
+              file=sys.stderr)
+        return 2
+    return kb.main(read_only=True)
+
+
+def _preview_route(query: str, mode: str, warning_code: Optional[str] = None) -> int:
+    """在进入正式派发前返回计划，所有提醒和记录都留在正式分支。"""
+    preview = build_smart_plan(query, mode=mode, dry_run=True)
+    if warning_code:
+        preview["preview"] = True
+        preview["warning_code"] = warning_code
+        preview["recovery_hint"] = _RECOVERY.get(warning_code, _RECOVERY["CONFIG_UNAVAILABLE"])
+        print(f"[WARN] {warning_code}：本次仅返回预览，未记录或同步派发。{preview['recovery_hint']}",
+              file=sys.stderr)
+    print(json.dumps(preview, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main():
+    """路由、预览和子命令共用入口。只读命令绕过首次配置与记录钩子。"""
+    argv = sys.argv[1:]
+    command = argv[0] if argv else ""
+    if command in ("kb", "knowledge"):
+        return _knowledge_query()
+    if (command in _DELEGATES or command in _COORD_COMMANDS
+            or command in _CONNECT_COMMANDS or command == "trace"):
+        if _is_query(command, argv[1:]):
+            with config_manager.read_only_config():
+                return _subcommand(command)
+        # 显式本地操作、配置修复和私库命令按各自入口执行，不依赖首次引导。
+        # 连库写入及连接客户端必须先确认配置可读，尤其不能带着默认值覆盖私有层。
+        if command in _CONNECT_COMMANDS or command in ("db", "database", "trace"):
+            _, issue = config_manager.setup_status()
+            if issue:
+                return _write_error(command, issue)
+        return _subcommand(command)
+
+    ap = _route_parser()
+    args = ap.parse_intermixed_args(argv)
+    # 前缀不参与复杂度计算。-- 之后的文本按字面量保留。
+    before_sep = argv[:argv.index("--")] if "--" in argv else argv
+    if args.query[:1] == ["route"] and "route" in before_sep:
+        args.query.pop(0)
     if args.list:
         sys.exit(cmd_list())
-
-    if not args.query or not " ".join(args.query).strip():
+    query = " ".join(args.query)
+    if not query.strip():
         ap.error("请提供任务描述，或传入 --list 查看支持的成员技能，或使用 claim/done/board 协同子命令")
+    if args.dry_run:
+        sys.exit(_preview_route(query, args.mode))
 
-    # 私有库是**可选**能力：只在真的派发任务时提醒一次（同机同一天一次），只走 stderr。
-    # 三条边界：① `--list`/`--help`/子命令都不提醒、不写状态文件；② 隔离环境
-    # （AUTO_SKILLS_* 任一存在）不提醒也不写盘，测试才不会污染真实目录；
-    # ③ 提醒失败绝不拖垮路由，整段吞异常。
-    try:
-        import private_repo as _pr_notice
-        _pr_notice.notice_if_unconfigured()
-    except Exception as exc:
-        _warn_optional("私有库提醒", exc)
+    issue = _ensure_setup()
+    if issue == "DEPLOYED_COPY":
+        with config_manager.read_only_config():
+            issue = _copy_route_issue()
+            if issue is None:
+                sys.exit(_dispatch_route(query, args.mode, local_only=True))
+    if isinstance(issue, str):
+        sys.exit(_preview_route(query, args.mode, issue))
+    sys.exit(_dispatch_route(query, args.mode))
 
-    plan = build_smart_plan(" ".join(args.query), mode=args.mode)
+
+def _dispatch_route(query: str, mode: str, *, local_only: bool = False) -> int:
+    """独立副本只做本地登记，不提醒、同步私库或初始化配置。"""
+    if not local_only:
+        # 私有库是**可选**能力：只在真的派发任务时提醒一次（同机同一天一次），只走 stderr。
+        # 三条边界：① `--list`/`--help`/子命令都不提醒、不写状态文件；② 隔离环境
+        # （AUTO_SKILLS_* 任一存在）不提醒也不写盘，测试才不会污染真实目录；
+        # ③ 提醒失败只报告异常类型，不影响路由。
+        try:
+            _pr_notice = _sibling("private_repo")
+            _pr_notice.notice_if_unconfigured()
+        except Exception as exc:
+            _warn_optional("私有库提醒", exc)
+
+    plan = build_smart_plan(query, mode=mode)
 
     # 项目登记（stage=route）：把「这个项目上次被怎么路由、用哪档流程」留给下一个
     # Agent / 下一台机器。必须完全静默且不外抛 —— 这里往 stdout 多打一个字节，
     # 调用方的 json.loads 就崩（stdout 是 route 的 JSON 契约通道）。
     try:
-        import project_registry
-        project_registry.hook_route(" ".join(args.query), plan,
-                                    actor="auto_router/%s" % (args.mode or "auto"))
+        project_registry = _sibling("project_registry")
+        project_registry.hook_route(query, plan,
+                                    actor="auto_router/%s" % (mode or "auto"))
     except Exception as exc:
         _warn_optional("项目登记", exc)
 
-    # 每轮调用都上传私有库。必须排在 hook_route 之后：本轮的账本行与登记事件
-    # 才会落在同一个提交里，一次调用只推一次。失败静默，绝不影响下面的 JSON 输出。
-    try:
-        import skill_usage
-        skill_usage.maybe_auto_sync("auto_router")
-    except Exception as exc:
-        _warn_optional("自动同步调度", exc)
+    if not local_only:
+        # 登记结束后再按私库设置调度一次检查，让账本与本轮登记事件一起接受审核。
+        # 未启用或隔离环境跳过。调度失败仅写 stderr，保持路由 JSON 可解析。
+        try:
+            skill_usage = _sibling("skill_usage")
+            skill_usage.maybe_auto_sync("auto_router")
+        except Exception as exc:
+            _warn_optional("自动同步调度", exc)
 
     print(json.dumps(plan, ensure_ascii=False, indent=2))
-    sys.exit(0)
+    return 0
 
 
 if __name__ == "__main__":

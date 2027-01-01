@@ -32,6 +32,7 @@ notify_push.py — 多渠道消息同步与任务自动化推送总控中心 (Mu
 """
 
 import os
+import tempfile
 import sys
 import decimal
 import json
@@ -42,24 +43,24 @@ import base64
 import argparse
 import urllib.request
 import urllib.parse
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import masked_display
+    from .runtime_io import checked_jsonl_opener, configure_cli_streams, file_lock, masked_display, print_text
+    from . import private_sync_policy as _policy
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
+    if _here not in _sys.path and not any(
+            _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
+            for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import masked_display
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+    from runtime_io import checked_jsonl_opener, configure_cli_streams, file_lock, masked_display, print_text
+    import private_sync_policy as _policy
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -72,13 +73,26 @@ CONFIG_LOCATIONS = [
 ]
 
 DEFAULT_SERVERCHAN_KEY = ""
+# --channel 只覆盖本次发送的渠道筛选，不能影响其他线程或绕过总开关。
+_EXPLICIT_CHANNEL = ContextVar("notify_explicit_channel", default=None)
+
+
+def _channel_storage() -> Tuple[Path, bool]:
+    """确认私有目录身份后再访问渠道文件。独立副本不继承其他安装的渠道。"""
+    root = _policy.validate_evolution_root(SKILL_ROOT / ".evolution")
+    local, problem = _policy.deployment_scope()
+    if problem:
+        raise _policy.PolicyError(problem)
+    folder = root / "secrets"
+    if _policy._root_link(folder):
+        raise _policy.PolicyError("channel-directory")
+    return folder / "notify_channels.json", local
 
 
 def get_active_config_path() -> Path:
-    """获取主要写入的配置文件路径（优先放在 .evolution/secrets 中）"""
-    primary = SKILL_ROOT / ".evolution" / "secrets" / "notify_channels.json"
-    if not primary.parent.exists():
-        primary.parent.mkdir(parents=True, exist_ok=True)
+    """返回经校验的实际写入位置，查询命令不会触发建目录。"""
+    primary, _ = _channel_storage()
+    primary.parent.mkdir(parents=True, exist_ok=True)
     return primary
 
 
@@ -86,43 +100,70 @@ def resolve_sendkey(explicit_key: Optional[str] = None) -> str:
     """解析有效的 Server酱 SendKey (兼容旧调用)"""
     if explicit_key and explicit_key.strip():
         return explicit_key.strip()
-    cfg = load_channels_config()
+    cfg = load_channels_config(create=False)
     sc = cfg.get("channels", {}).get("serverchan", {})
     k = sc.get("sendkey", "").strip()
     return k or DEFAULT_SERVERCHAN_KEY
 
 
-def load_channels_config(create: bool = True) -> Dict[str, Any]:
-    """读取所有渠道配置，包含智能回退与默认值"""
-    # 查找已有配置
-    for p in CONFIG_LOCATIONS:
-        if p.exists() and p.is_file():
-            try:
-                if p.name.endswith(".json"):
-                    data = json.loads(p.read_text(encoding="utf-8"))
-                    if "channels" in data:
-                        return data
-                elif p.name == ".sendkey":
-                    k = p.read_text(encoding="utf-8").strip()
-                    if k:
-                        return create_default_config(serverchan_key=k)
-            except Exception as e:
-                # 不能静默（2026-10-01 修）：读不到通道配置就静默回落到
-                # DEFAULT_SERVERCHAN_KEY，使用者会以为告警发给了自己，
-                # 实际发去了内置默认 key —— 「功能没生效但没有任何信号」。
-                # 打到 stderr，让人看到是哪份配置、什么错。
-                print("[!] 读取推送渠道配置失败（%s）：%s: %s"
-                      % (p, type(e).__name__, e), file=sys.stderr)
-    default_cfg = create_default_config(serverchan_key=DEFAULT_SERVERCHAN_KEY)
-    # create=False 用于「只读探测」：通知已关闭时不该为了看一眼配置就在磁盘上
-    # 造出一份默认配置文件（那会让「什么都没发」看起来像「配置被改过」）。
-    if create:
+def _validate_channel_config(data):
+    if not isinstance(data, dict) or not isinstance(data.get("channels"), dict):
+        raise ValueError("channel-format")
+    for channel in data["channels"].values():
+        if not isinstance(channel, dict) or not isinstance(channel.get("enabled", False), bool):
+            raise ValueError("channel-format")
+        if "chat_id" in channel and type(channel["chat_id"]) not in (str, int):
+            raise ValueError("channel-format")
+        if "headers" in channel and (not isinstance(channel["headers"], dict) or
+                not all(isinstance(v, str) for v in channel["headers"].values())):
+            raise ValueError("channel-format")
+        for key in ("name", "sendkey", "webhook_url", "secret", "token", "bot_token",
+                    "device_key", "server_url", "url"):
+            if key in channel and not isinstance(channel[key], str):
+                raise ValueError("channel-format")
+
+
+def _read_channel_file(primary: Path, local: bool) -> Optional[Dict[str, Any]]:
+    candidates = (primary,) if local else (primary, *CONFIG_LOCATIONS[1:])
+    for path in candidates:
         try:
-            cfg_path = get_active_config_path()
-            cfg_path.write_text(json.dumps(default_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-    return default_cfg
+            if _policy._root_link(path.parent):
+                raise OSError("不支持链接目录")
+            with open(path, "r", encoding="utf-8-sig", opener=checked_jsonl_opener) as stream:
+                text = stream.read()
+        except FileNotFoundError:
+            continue
+        if path.name == ".sendkey":
+            if text.strip():
+                return create_default_config(serverchan_key=text.strip())
+            continue
+        data = _policy._parse_row(text)
+        _validate_channel_config(data)
+        return data
+    return None
+
+
+def load_channels_config(create: bool = True) -> Dict[str, Any]:
+    """缺配置时兼容旧位置。坏文件、部署异常和目录异常均不回退或重写。"""
+    try:
+        primary, local = _channel_storage()
+        existing = _read_channel_file(primary, local)
+        if existing is not None:
+            return existing
+        default = create_default_config(serverchan_key=DEFAULT_SERVERCHAN_KEY)
+        if not create:
+            return default
+        with file_lock(primary):
+            existing = _read_channel_file(primary, local)
+            if existing is not None:
+                return existing
+            if not save_channels_config(default):
+                return {"channels": {}, "config_error": "save-failed"}
+            return default
+    except (OSError, ValueError, RecursionError, _policy.PolicyError) as exc:
+        print_text("[!] 读取推送渠道配置失败（%s），未改用其他渠道或写入默认值"
+              % type(exc).__name__, file=sys.stderr)
+        return {"channels": {}, "config_error": "invalid"}
 
 
 def create_default_config(serverchan_key: str = DEFAULT_SERVERCHAN_KEY) -> Dict[str, Any]:
@@ -183,14 +224,35 @@ def create_default_config(serverchan_key: str = DEFAULT_SERVERCHAN_KEY) -> Dict[
 
 def save_channels_config(cfg: Dict[str, Any]) -> bool:
     """保存配置到安全的私有进化区"""
+    tmp = None
     try:
-        cfg["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _validate_channel_config(cfg)
+        if cfg.get("config_error"):
+            return False
         target = get_active_config_path()
-        target.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        with file_lock(target):
+            if _channel_storage()[0] != target:
+                raise OSError("配置位置已变化")
+            # 仅复核本次写入的目标，旧位置不会成为损坏文件的替代来源。
+            _read_channel_file(target, local=True)
+            updated = dict(cfg, updated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", mode="w",
+                                             encoding="utf-8", delete=False) as f:
+                tmp = Path(f.name)
+                json.dump(updated, f, ensure_ascii=False, indent=2, allow_nan=False)
+            if _channel_storage()[0] != target:
+                raise OSError("配置位置已变化")
+            os.replace(tmp, target)
         return True
-    except Exception as e:
-        print(f"[ERROR] 保存多渠道配置失败: {e}")
+    except (OSError, ValueError, TypeError, RecursionError, _policy.PolicyError) as exc:
+        print_text("[ERROR] 保存多渠道配置失败（%s）" % type(exc).__name__, file=sys.stderr)
         return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def mask_secret(val: str) -> str:
@@ -205,7 +267,8 @@ def mask_secret(val: str) -> str:
 def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int = 15,
                    strict_200: bool = False, no_redirect: bool = False,
                    strict_2xx_post: bool = False,
-                   want_body: bool = True, form: bool = False) -> Tuple[bool, str]:
+                   want_body: bool = True, form: bool = False, *,
+                   channel: Optional[str] = None) -> Tuple[bool, str]:
     """标准 HTTP POST JSON 请求。
 
     三个判据相互独立（审计第 11 轮：混用会把「重定向后的 GET 200」记成发送成功）：
@@ -213,6 +276,11 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
       · strict_2xx_post  —— 只接受原 POST 的 2xx，且拒绝重定向（自定义 Webhook）；
       · want_body=False  —— 成功不要求正文可解码（自定义 Webhook 只关心是否被接收）。
     """
+    # 逐次提交前重新读取开关及部署状态，防止广播期间切换配置后仍发送。
+    allow, channels = resolve_notify_policy()
+    explicit = channel is not None and channel == _EXPLICIT_CHANNEL.get()
+    if not allow or (channels and not explicit and channel not in channels):
+        return False, "当前配置或部署不允许发送该通知"
     req_headers = {
         "Content-Type": "application/json; charset=utf-8",
         "User-Agent": "AutoSkills-MultiChannelHub/2.0"
@@ -259,7 +327,7 @@ def http_post_json(url: str, payload: dict, headers: dict = None, timeout: int =
             pass
         return False, "HTTP 状态 %s（未跟随重定向）" % getattr(_he, "code", "?")
     except Exception as e:
-        return False, str(e)
+        return False, "通知请求未完成（%s）" % type(e).__name__
 
 
 def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
@@ -291,9 +359,9 @@ def _parse_confirm(res: str, channel: str) -> Tuple[Optional[dict], str]:
         r = json.loads(res, parse_constant=_no_constants,
                        object_pairs_hook=_no_dup, parse_float=decimal.Decimal)
     except Exception:
-        return None, "%s返回非 JSON，未能确认是否送达: %s" % (channel, str(res)[:200])
+        return None, "%s返回非 JSON，未能确认是否送达" % channel
     if not isinstance(r, dict):
-        return None, "%s返回非对象，未能确认是否送达: %s" % (channel, str(res)[:200])
+        return None, "%s返回非对象，未能确认是否送达" % channel
     return r, ""
 
 
@@ -305,7 +373,7 @@ def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通�
     payload = {"title": title[:100], "desp": desp, "tags": tags}
     # 与其它内置渠道同口径：拒绝重定向（否则 302→GET 200 会被记成送达）、
     # 只认原请求的 200、正文严格 UTF-8 解码（坏字节不能「修补」成成功）。
-    ok, raw = http_post_json(url, payload, strict_200=True, no_redirect=True, form=True)
+    ok, raw = http_post_json(url, payload, channel="serverchan", strict_200=True, no_redirect=True, form=True)
     if not ok:
         return False, raw
     r, why = _parse_confirm(raw, "Server酱")
@@ -313,10 +381,10 @@ def send_to_serverchan(cfg: dict, title: str, desp: str, tags: str = "任务通�
         return False, why
     _code = r.get("code")
     if isinstance(_code, bool) or not isinstance(_code, int):
-        return False, "Server酱响应 code 缺失或类型非法，未能确认是否送达: %s" % raw[:200]
+        return False, "Server酱响应 code 缺失或类型非法，未能确认是否送达"
     if _code == 0:
         return True, "推送成功 (Server酱)"
-    return False, f"Server酱返回错误: {r.get('message', r)}"
+    return False, "Server酱服务拒绝了通知"
 
 
 def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -328,7 +396,7 @@ def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "msgtype": "markdown",
         "markdown": {"content": markdown_content}
     }
-    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(url, payload, channel="wecom", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "企业微信")
@@ -337,10 +405,10 @@ def send_to_wecom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     _ec = r.get("errcode")
     if isinstance(_ec, bool) or not isinstance(_ec, int):
         # bool 是 int 的子类：`errcode: false` 会因为 False == 0 被判成功。
-        return False, "企业微信响应 errcode 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+        return False, "企业微信响应 errcode 缺失或类型非法，未能确认是否送达"
     if _ec == 0:
         return True, "企业微信机器人推送成功"
-    return False, f"企业微信错误: {r.get('errmsg')}"
+    return False, "企业微信服务拒绝了通知"
 
 
 def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -353,7 +421,7 @@ def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
             "text": f"【{title}】\n\n{desp}"
         }
     }
-    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(url, payload, channel="feishu", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "飞书")
@@ -364,19 +432,18 @@ def send_to_feishu(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     if "code" in r:
         _code = r.get("code")
         if isinstance(_code, bool) or not isinstance(_code, int):
-            return False, "飞书响应 code 类型非法，未能确认是否送达: %s" % str(res)[:200]
+            return False, "飞书响应 code 类型非法，未能确认是否送达"
         if _code == 0:
             return True, "飞书群机器人推送成功"
-        return False, f"飞书返回错误: {r.get('msg', res)}"
+        return False, "飞书服务拒绝了通知"
     if "StatusCode" in r:
         _sc = r.get("StatusCode")
         if isinstance(_sc, bool) or not isinstance(_sc, int):
-            return False, "飞书响应 StatusCode 类型非法，未能确认是否送达: %s" % str(res)[:200]
+            return False, "飞书响应 StatusCode 类型非法，未能确认是否送达"
         if _sc == 0:
             return True, "飞书群机器人推送成功"
-        return False, f"飞书返回错误: {r.get('StatusMessage', r.get('msg', res))}"
-    return False, "飞书响应缺少 code/StatusCode，未能确认是否送达: %s" % str(res)[:200]
-    return False, f"飞书返回错误: {r.get('msg', res)}"
+        return False, "飞书服务拒绝了通知"
+    return False, "飞书响应缺少 code/StatusCode，未能确认是否送达"
 
 
 def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -403,7 +470,7 @@ def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
             "text": f"### {title}\n\n{desp}"
         }
     }
-    ok, res = http_post_json(target_url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(target_url, payload, channel="dingtalk", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "钉钉")
@@ -411,24 +478,24 @@ def send_to_dingtalk(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         return False, why
     _ec = r.get("errcode")
     if isinstance(_ec, bool) or not isinstance(_ec, int):
-        return False, "钉钉响应 errcode 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+        return False, "钉钉响应 errcode 缺失或类型非法，未能确认是否送达"
     if _ec == 0:
         return True, "钉钉机器人推送成功"
-    return False, f"钉钉返回错误: {r.get('errmsg')}"
+    return False, "钉钉服务拒绝了通知"
 
 
 def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     token = cfg.get("token", "").strip()
     if not token:
         return False, "未配置 PushPlus Token"
-    url = "http://www.pushplus.plus/send"
+    url = "https://www.pushplus.plus/send"
     payload = {
         "token": token,
         "title": title,
         "content": desp,
         "template": "markdown"
     }
-    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(url, payload, channel="pushplus", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "PushPlus")
@@ -436,15 +503,16 @@ def send_to_pushplus(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         return False, why
     _code = r.get("code")
     if isinstance(_code, bool) or not isinstance(_code, int):
-        return False, "PushPlus 响应 code 缺失或类型非法，未能确认是否送达: %s" % str(res)[:200]
+        return False, "PushPlus 响应 code 缺失或类型非法，未能确认是否送达"
     if _code == 200:
         return True, "PushPlus 推送成功"
-    return False, f"PushPlus 返回: {r.get('msg')}"
+    return False, "PushPlus 服务拒绝了通知"
 
 
 def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     bot_token = cfg.get("bot_token", "").strip()
-    chat_id = cfg.get("chat_id", "").strip()
+    user = cfg.get("chat_id", "")
+    chat_id = str(user).strip() if type(user) in (str, int) else ""
     if not bot_token or not chat_id:
         return False, "未配置 Telegram bot_token 或 chat_id"
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -453,7 +521,7 @@ def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "text": f"*{title}*\n\n{desp}",
         "parse_mode": "Markdown"
     }
-    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(url, payload, channel="telegram", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "Telegram")
@@ -463,9 +531,9 @@ def send_to_telegram(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     if _ok_flag is True:
         return True, "Telegram 推送成功"
     if _ok_flag is False:
-        return False, f"TG 错误: {r.get('description')}"
+        return False, "Telegram 服务拒绝了通知"
     # ok 缺失或为 null/非布尔：协议既没确认成功、也没确认失败，只能记「未确认」。
-    return False, "Telegram 响应 ok 非布尔或缺失，未能确认是否送达: %s" % str(res)[:200]
+    return False, "Telegram 响应 ok 非布尔或缺失，未能确认是否送达"
 
 
 def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -481,7 +549,7 @@ def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "icon": "https://img.icons8.com/fluency/96/rocket.png"
     }
     # Bark 需要业务确认：必须是原请求的 200（拒绝重定向），且业务码为 200。
-    ok, res = http_post_json(url, payload, strict_200=True, no_redirect=True)
+    ok, res = http_post_json(url, payload, channel="bark", strict_200=True, no_redirect=True)
     if not ok:
         return False, res
     r, why = _parse_confirm(res, "Bark")
@@ -490,10 +558,10 @@ def send_to_bark(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
     _code = r.get("code")
     # Bark 官方的成功业务码是 **200**（不是 0）：按 0 判会把每次成功投递记成失败。
     if isinstance(_code, bool) or not isinstance(_code, (int, decimal.Decimal)):
-        return False, "Bark 响应 code 缺失或类型非法，未能确认是否送达: %s" % res[:200]
+        return False, "Bark 响应 code 缺失或类型非法，未能确认是否送达"
     if _code == 200:
         return True, "Bark 推送成功"
-    return False, "Bark 返回错误: %s" % (r.get("message") or r)
+    return False, "Bark 服务拒绝了通知"
 
 
 def send_to_custom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
@@ -507,7 +575,7 @@ def send_to_custom(cfg: dict, title: str, desp: str) -> Tuple[bool, str]:
         "content": desp
     }
     headers = cfg.get("headers", {})
-    ok, res = http_post_json(url, payload, headers=headers,
+    ok, res = http_post_json(url, payload, channel="custom", headers=headers,
                              strict_2xx_post=True, no_redirect=True, want_body=False)
     if ok:
         return True, "自定义 Webhook 触发成功"
@@ -531,53 +599,60 @@ DISPATCH_MAP = {
 # 多渠道聚合广播调度器
 # ==============================================================================
 
-def resolve_notify_policy() -> Tuple[bool, Optional[List[str]]]:
-    """从配置文件读取「是否通知」与「只通知哪些渠道」。
-
-    读 `.evolution/config.yaml`（覆盖层）的 notifications 段，两项都**缺省即放行**，
-    以保持对既有配置的零影响：
-
-        notifications:
-          enabled: true          # false = 全局静默（显式关掉才会静默）
-          channels: [serverchan] # 只通知这些渠道；留空/不写 = 用各渠道自己的 enabled
-
-    ⚠️ enabled 的语义刻意是「显式 false 才静默」而不是「必须显式 true」：
-    此前这个键从来没被读过（默认值是 None），若改成「默认关」，
-    所有既有安装会在升级后**突然一条通知都收不到**，而且毫无报错——
-    那正是本项目反复要杜绝的「功能看起来在、实际不生效」。
-
-    channels 只在**没显式指定 target_channel** 时作为默认过滤；命令行
-    `--channel X` 永远优先于它。
-    """
+def _notification_policy():
+    """返回总开关、渠道筛选和失败类别。异常、部署副本、无效设置均不允许外发。"""
     try:
-        # 惰性导入：notify_push 是独立 CLI，可能被以各种 sys.path 方式加载；
-        # 放模块级会在某些加载顺序下引发循环导入。失败按「照常通知」处理。
-        import config_manager
-        cfg = config_manager.get_value("notifications", {}) or {}
-    except Exception as e:
-        print(f"[!] 读取通知策略失败，按「照常通知」处理：（{type(e).__name__}: {e}）",
-              file=sys.stderr)
-        return True, None
+        _policy.validate_evolution_root(SKILL_ROOT / ".evolution")
+        issue = _policy.outbound_issue()
+        if issue:
+            return False, None, issue
+        config = _policy._module("config_manager")
+        cfg, issue = config.read_value_status("notifications", {})
+        if issue or not isinstance(cfg, dict):
+            return False, None, "notification-policy"
+        enabled = cfg.get("enabled")
+        if enabled is False:
+            return False, None, ""
+        if enabled is not None and enabled is not True:
+            return False, None, "notification-enabled"
+        raw = cfg.get("channels")
+        if isinstance(raw, str):
+            raw = raw.split(",") if raw.strip() else []
+        if raw is None:
+            return True, None, ""
+        if not isinstance(raw, (tuple, list)) or not all(isinstance(c, str) for c in raw):
+            return False, None, "notification-channels"
+        channels = list(dict.fromkeys(c.strip() for c in raw if c.strip()))
+        if (raw and not channels) or any(channel not in DISPATCH_MAP for channel in channels):
+            return False, None, "notification-channels"
+        return True, channels or None, ""
+    except (Exception, SystemExit):
+        return False, None, "notification-policy"
 
-    enabled = cfg.get("enabled")
-    if enabled is False:
-        return False, None
 
-    raw = cfg.get("channels")
-    chans: Optional[List[str]] = None
-    if isinstance(raw, str):
-        chans = [c.strip() for c in raw.split(",") if c.strip()] or None
-    elif isinstance(raw, (list, tuple)):
-        chans = [str(c).strip() for c in raw if str(c).strip()] or None
-    return True, chans
+def resolve_notify_policy() -> Tuple[bool, Optional[List[str]]]:
+    """仅读取现有配置。返回是否允许发送以及可选的渠道筛选列表。"""
+    allow, channels, _ = _notification_policy()
+    return allow, channels
+
+
+def _delivery_failure(title, reason):
+    return {"title": title, "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "total_active_channels": 0, "success_count": 0, "failed_count": 1,
+            "skipped": True, "skip_reason": reason, "details": {}}
 
 
 def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", target_channel: Optional[str] = None) -> Dict[str, Any]:
     """
     向所有启用的渠道（或指定渠道）并发/聚合广播消息
     """
-    allow, cfg_channels = resolve_notify_policy()
-    _cfg_probe = load_channels_config(create=False)
+    allow, cfg_channels, issue = _notification_policy()
+    if issue:
+        print_text("[!] 通知未发送（%s）。请核对安装来源、配置格式和依赖。" % issue, file=sys.stderr)
+        return _delivery_failure(title, issue)
+    _cfg_probe = load_channels_config(create=False) if allow or target_channel else {}
+    if _cfg_probe.get("config_error"):
+        return _delivery_failure(title, "channel-config-error")
     _probe_channels = _cfg_probe.get("channels") or {}
     if not isinstance(_probe_channels, dict):
         _probe_channels = {}
@@ -587,8 +662,8 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
         # 否则调用方读到「成功 0 / 失败 0」——一次都没发却像是检查通过。
         _t_reason = ("渠道未配置（配置里没有该渠道）" if target_channel not in _probe_channels
                      else "不支持的渠道类型")
-        print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")
-        print("  [-] 【%s】%s，未发送" % (target_channel, _t_reason), file=sys.stderr)
+        print_text("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。", file=sys.stderr)
+        print_text("  [-] %s，未发送" % _t_reason, file=sys.stderr)
         return {
             "title": title,
             "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -600,7 +675,7 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
             "details": {target_channel: {"success": False, "message": _t_reason}},
         }
     if not allow:
-        print("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。")
+        print_text("[*] 通知已在配置中关闭（notifications.enabled=false），本次不发送。", file=sys.stderr)
         return {
             "title": title,
             "broadcast_time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -630,7 +705,7 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
     elif cfg_channels:
         # 配置里指定了「只通知这些渠道」——命令行未显式指定时才生效
         targets = [c for c in channels.keys() if c in cfg_channels]
-        print(f"[*] 配置限定通知渠道: {', '.join(targets) or '（无匹配渠道）'}")
+        print_text(f"[*] 通知渠道筛选匹配 {len(targets)} 项", file=sys.stderr)
     else:
         targets = list(channels.keys())
 
@@ -642,7 +717,7 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
             report["details"][ch_name] = {
                 "success": False, "message": "渠道未配置（配置里没有该渠道）"}
             report["failed_count"] += 1
-            print(f"  [-] 【{ch_name}】渠道未配置，未发送", file=sys.stderr)
+            print_text("  [-] 指定渠道未配置，未发送", file=sys.stderr)
             continue
         if not target_channel and not ch_cfg.get("enabled", False):
             continue
@@ -655,22 +730,28 @@ def broadcast_message(title: str, desp: str, tags: str = "任务完成|报告", 
             continue
 
         try:
-            if ch_name == "serverchan":
-                ok, msg = fn(ch_cfg, title, desp, tags=tags)
-            else:
-                ok, msg = fn(ch_cfg, title, desp)
+            _policy.require_outbound()
+            context = _EXPLICIT_CHANNEL.set(target_channel)
+            try:
+                if ch_name == "serverchan":
+                    ok, msg = fn(ch_cfg, title, desp, tags=tags)
+                else:
+                    ok, msg = fn(ch_cfg, title, desp)
+            finally:
+                _EXPLICIT_CHANNEL.reset(context)
 
-            report["details"][ch_name] = {"success": ok, "message": msg, "name": ch_cfg.get("name", ch_name)}
+            report["details"][ch_name] = {"success": ok, "message": msg, "name": ch_name}
             if ok:
                 report["success_count"] += 1
-                print(f"  [+] 【{ch_cfg.get('name', ch_name)}】同步成功")
+                print_text(f"  [+] 【{ch_name}】同步成功", file=sys.stderr)
             else:
                 report["failed_count"] += 1
-                print(f"  [-] 【{ch_cfg.get('name', ch_name)}】同步失败: {msg}")
+                print_text(f"  [-] 【{ch_name}】未确认送达，请检查本机配置与服务状态", file=sys.stderr)
         except Exception as e:
-            report["details"][ch_name] = {"success": False, "message": str(e), "name": ch_cfg.get("name", ch_name)}
+            detail = "通知渠道异常（%s）" % type(e).__name__
+            report["details"][ch_name] = {"success": False, "message": detail, "name": ch_name}
             report["failed_count"] += 1
-            print(f"  [!] 【{ch_cfg.get('name', ch_name)}】发生异常: {e}")
+            print_text(f"  [!] 【{ch_name}】{detail}", file=sys.stderr)
 
     return report
 
@@ -715,51 +796,55 @@ def notify_task_complete(
     # 超出时截断并给出**去哪看详情**的指针，而不是把详情塞进来。
     MAX_CHARS = 280
     if len(desp) > MAX_CHARS:
-        desp = desp[:MAX_CHARS].rstrip() + "\n…（详情见提交信息）"
+        footer = "\n…（详情见提交信息）"
+        desp = desp[:MAX_CHARS - len(footer)].rstrip() + footer
 
     # 用传入的 key 覆盖 Server酱配置（注意：会落盘，见 apply_sendkey_override）
-    if sendkey:
-        apply_sendkey_override(sendkey)
+    if sendkey and not apply_sendkey_override(sendkey):
+        print_text("[ERROR] 指定的通知配置未能保存，本次不发送", file=sys.stderr)
+        return _delivery_failure(title, "sendkey-update-failed")
 
-    print(f"[*] 正在为项目【{project_name}】执行多渠道消息聚合广播...")
+    print_text("[*] 正在核对通知渠道", file=sys.stderr)
     return broadcast_message(title=title, desp=desp, tags=tags)
 
 
-def apply_sendkey_override(sendkey: Optional[str]) -> bool:
-    """用传入的 key 覆盖 Server酱配置。
-
-    ⚠️ 这是**写入配置**，不是「只在本次生效」—— 函数名与 CLI 帮助原先都写作
-    「临时」，读起来像只有本次调用受影响，实际会落盘。保留落盘行为（配置一次
-    即可复用是它的用处），但把说法改成与实现一致，避免使用者以为自己只是
-    做了一次性覆盖、事后发现配置被改了。
-    """
-    if not sendkey:
+def _update_channel(channel, modifier) -> bool:
+    """从最新配置增量更新该渠道，整个读改写使用同一把可重入的文件锁。"""
+    if channel not in DISPATCH_MAP:
+        print_text("[ERROR] 未知渠道。请用 --config-list 查看可用渠道。", file=sys.stderr)
         return False
     try:
-        cfg = load_channels_config()
-        if "serverchan" in cfg.get("channels", {}):
-            cfg["channels"]["serverchan"]["sendkey"] = sendkey
-            save_channels_config(cfg)
-            return True
-    except Exception as e:
-        print(f"[!] 覆盖 Server酱 SendKey 失败：（{type(e).__name__}: {e}）",
-              file=sys.stderr)
-    return False
+        target = get_active_config_path()
+        with file_lock(target):
+            cfg = load_channels_config(create=False)
+            entry = cfg.get("channels", {}).get(channel)
+            if cfg.get("config_error") or not isinstance(entry, dict):
+                return False
+            modifier(entry)
+            return _channel_storage()[0] == target and save_channels_config(cfg)
+    except (OSError, ValueError, TypeError, RecursionError, _policy.PolicyError) as exc:
+        print_text("[ERROR] 未更新渠道配置（%s）" % type(exc).__name__, file=sys.stderr)
+        return False
 
 
-# ==============================================================================
-# CLI 配置与管理功能
-# ==============================================================================
+def apply_sendkey_override(sendkey: Optional[str]) -> bool:
+    """保留旧接口的持久化语义，配置失败时上层停止发送。"""
+    if not sendkey:
+        return False
+    return _update_channel("serverchan", lambda item: item.update(sendkey=sendkey))
+
 
 def print_config_list():
-    cfg = load_channels_config()
+    cfg = load_channels_config(create=False)
+    if cfg.get("config_error"):
+        return False
     channels = cfg.get("channels", {})
-    print("\n" + "=" * 70)
-    print("📡 auto-skills 多渠道消息同步配置一览表")
-    print(f"   配置文件路径: {get_active_config_path()}")
-    print("=" * 70)
-    print(f"{'渠道标识':<12} | {'渠道显示名':<22} | {'状态':<8} | {'主要凭据/地址'}")
-    print("-" * 70)
+    print_text("\n" + "=" * 70)
+    print_text("📡 auto-skills 多渠道消息同步配置一览表")
+    print_text("   凭据存储在本机，具体地址和密钥已隐藏。")
+    print_text("=" * 70)
+    print_text(f"{'渠道标识':<12} | {'渠道显示名':<22} | {'状态':<8} | {'主要凭据/地址'}")
+    print_text("-" * 70)
 
     for cid, cinfo in channels.items():
         state = "🟢 启用" if cinfo.get("enabled", False) else "⚪ 禁用"
@@ -775,63 +860,42 @@ def print_config_list():
         elif cid == "pushplus":
             param = mask_secret(cinfo.get("token", ""))
         elif cid == "telegram":
-            param = f"bot:{mask_secret(cinfo.get('bot_token', ''))} | chat:{cinfo.get('chat_id', '')}"
+            param = f"bot:{mask_secret(cinfo.get('bot_token', ''))} | chat:{mask_secret(str(cinfo.get('chat_id', '')))}"
         elif cid == "bark":
             param = f"key:{mask_secret(cinfo.get('device_key', ''))}"
         elif cid == "custom":
-            param = cinfo.get("url", "<未配置>")
+            param = mask_secret(cinfo.get("url", ""))
 
-        print(f"{cid:<12} | {name:<20} | {state:<6} | {param}")
-    print("=" * 70)
-    print("💡 快捷命令指南：")
-    print("  - 启停渠道: python scripts/notify_push.py --enable wecom / --disable serverchan")
-    print("  - 配置参数: python scripts/notify_push.py --config-set wecom 'https://qyapi.weixin.qq.com/...'")
-    print("  - 联通测试: python scripts/notify_push.py --test [渠道名]\n")
+        print_text(f"{cid:<12} | {name:<20} | {state:<6} | {param}")
+    print_text("=" * 70)
+    print_text("💡 快捷命令指南：")
+    print_text("  - 启停渠道: python scripts/notify_push.py --enable wecom / --disable serverchan")
+    print_text("  - 配置参数: python scripts/notify_push.py --config-set wecom 'https://qyapi.weixin.qq.com/...'")
+    print_text("  - 联通测试: python scripts/notify_push.py --test [渠道名]\n")
+    return True
 
 
 def set_channel_config(channel: str, val: str, extra: Optional[str] = None):
-    cfg = load_channels_config()
-    channels = cfg.get("channels", {})
-    if channel not in channels:
-        print(f"[ERROR] 不支持的渠道标识: {channel} (支持: {list(channels.keys())})")
+    def update(entry):
+        key = {"serverchan": "sendkey", "wecom": "webhook_url", "feishu": "webhook_url",
+               "dingtalk": "webhook_url", "pushplus": "token", "telegram": "bot_token",
+               "bark": "device_key", "custom": "url"}[channel]
+        entry[key] = val
+        if extra and channel in ("dingtalk", "telegram"):
+            entry["secret" if channel == "dingtalk" else "chat_id"] = extra
+        entry["enabled"] = True
+
+    if not _update_channel(channel, update):
         return False
-
-    c = channels[channel]
-    if channel == "serverchan":
-        c["sendkey"] = val
-    elif channel in ("wecom", "feishu"):
-        c["webhook_url"] = val
-    elif channel == "dingtalk":
-        c["webhook_url"] = val
-        if extra:
-            c["secret"] = extra
-    elif channel == "pushplus":
-        c["token"] = val
-    elif channel == "telegram":
-        c["bot_token"] = val
-        if extra:
-            c["chat_id"] = extra
-    elif channel == "bark":
-        c["device_key"] = val
-    elif channel == "custom":
-        c["url"] = val
-
-    c["enabled"] = True  # 配置后自动启用
-    save_channels_config(cfg)
-    print(f"[OK] 渠道【{channel}】配置已更新并已自动启用！")
+    print_text(f"[OK] 渠道【{channel}】配置已更新并已自动启用！")
     return True
 
 
 def toggle_channel(channel: str, enable: bool):
-    cfg = load_channels_config()
-    channels = cfg.get("channels", {})
-    if channel not in channels:
-        print(f"[ERROR] 未知渠道标识: {channel}")
+    if not _update_channel(channel, lambda item: item.update(enabled=enable)):
         return False
-    channels[channel]["enabled"] = enable
-    save_channels_config(cfg)
     status_str = "启用" if enable else "禁用"
-    print(f"[OK] 渠道【{channel}】已切换为: {status_str}")
+    print_text(f"[OK] 渠道【{channel}】已切换为: {status_str}")
     return True
 
 
@@ -870,27 +934,25 @@ def main():
     args = parser.parse_args()
 
     if args.config_list:
-        print_config_list()
-        sys.exit(0)
+        sys.exit(0 if print_config_list() else 1)
 
     if args.config_set:
+        if len(args.config_set) not in (2, 3):
+            parser.error("--config-set 需要渠道名称与配置值，可选一个附加参数")
         ch = args.config_set[0]
-        val = args.config_set[1] if len(args.config_set) > 1 else ""
+        val = args.config_set[1]
         extra = args.config_set[2] if len(args.config_set) > 2 else None
-        set_channel_config(ch, val, extra)
-        sys.exit(0)
+        sys.exit(0 if set_channel_config(ch, val, extra) else 1)
 
     if args.enable:
-        toggle_channel(args.enable, True)
-        sys.exit(0)
+        sys.exit(0 if toggle_channel(args.enable, True) else 1)
 
     if args.disable:
-        toggle_channel(args.disable, False)
-        sys.exit(0)
+        sys.exit(0 if toggle_channel(args.disable, False) else 1)
 
     if args.test:
         target = None if args.test == "all" else args.test
-        print(f"[*] 正在发起消息同步联通性自检测试 (目标: {target or '全部已启用渠道'})...")
+        print("[*] 正在核对通知渠道并执行联通性测试")
         res = broadcast_message(
             title="【自检】auto-skills 多渠道消息同步测试",
             desp=f"这是一条来自 auto-skills 消息同步中心的广播自检消息。\n\n- 时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n- 状态：Normal",
@@ -902,13 +964,14 @@ def main():
 
     # 普通推送
     if not args.desp:
-        args.desp = f"任务【{args.title}】自动化流水线已执行完毕，各项指标检查通过。"
+        args.desp = args.title
 
     # 这两个开关此前是**死的**：main 直接调 broadcast_message，绕过了
     # 接收它们的 notify_task_complete，于是 `-p` / `-k` 被静默忽略 ——
     # `-k` 尤其危险：使用者以为发去自己指定的 key，实际发去配置里那个。
-    if args.sendkey:
-        apply_sendkey_override(args.sendkey)
+    if args.sendkey and not apply_sendkey_override(args.sendkey):
+        print("[ERROR] 指定的通知配置未能保存，本次不发送", file=sys.stderr)
+        sys.exit(1)
     title = f"【{args.project}】{args.title}" if args.project else args.title
 
     report = broadcast_message(title=title, desp=args.desp, tags=args.tags,
@@ -923,4 +986,5 @@ def main():
 
 
 if __name__ == "__main__":
+    configure_cli_streams()
     main()

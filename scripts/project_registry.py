@@ -96,14 +96,18 @@ nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与�
 from __future__ import annotations
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import note_optional_failure
+    from .runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure
+    from . import private_sync_policy as _policy
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
+    if _here not in _sys.path and not any(
+            _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
+            for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import note_optional_failure
+    from runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure
+    import private_sync_policy as _policy
 from functools import lru_cache
 
 import argparse
@@ -117,17 +121,11 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import unquote
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -727,6 +725,9 @@ def _tracked_replace(text: str, prot: str, old: str, new: str,
 
 def _decode_round_tracked(s: str, prot: str):
     """`_decode_round` 的带保护位版本：文本逐字符一致，保护位标出转义来源。"""
+    # 普通标题、时间和正文中没有任何可变换的起始字符时，位置标记也保持原样。
+    if len(prot) == len(s) and "%" not in s and "&" not in s and "\\" not in s and "\r" not in s:
+        return s, prot
     out = []
     pout = []
     i, n = 0, len(s)
@@ -788,24 +789,20 @@ def _flatten_tracked(s: str, prot: str):
     r"""`re.sub(r"\r?\n\s*", "", s)` 的带保护位版本（删字符时同步删保护位）。"""
     if len(prot) != len(s):
         raise ValueError("prot length mismatch")
-    out = []
-    pout = []
-    i, n = 0, len(s)
-    while i < n:
-        m = _FLATTEN_RE.match(s, i)
-        if m and m.end() > i:
-            i = m.end()
-            continue
-        out.append(s[i])
-        pout.append(prot[i] if i < len(prot) else "0")
-        i += 1
-    return "".join(out), "".join(pout)
+    if "\n" not in s:
+        return s, prot
+    # 按连续片段同步复制正文和标记，避免对未匹配字符重复调用正则。
+    return _tracked_re_sub(s, prot, _FLATTEN_RE, lambda _m: "")
 
 
 def _flatten_bs_tracked(s: str, prot: str):
     """先吃掉「续行反斜杠 + 换行」，再走普通拼行（带保护位）。"""
     if len(prot) != len(s):
         raise ValueError("prot length mismatch")
+    if "\n" not in s:
+        return s, prot
+    if "\\" not in s:
+        return _flatten_tracked(s, prot)
     out = []
     pout = []
     i, n = 0, len(s)
@@ -1274,7 +1271,7 @@ def _second_segment(tail: str, vprot: str = "") -> str:
 
 
 def _value_run(s: str, pos: int):
-    """分隔符之后**整段**值（可跨空白分隔的多个词元）与段末偏移。
+    r"""分隔符之后**整段**值（可跨空白分隔的多个词元）与段末偏移。
 
     只取首个词元会让一个普通词替整段凭据开路：`dbpassword=alpha K9mP2xQ8` 里真正像
     凭据的是第二段（agy 第二十二轮阻断 2）。空白口径与 `_ENC_SEP_ASSIGN_RE` 一致：
@@ -1813,6 +1810,14 @@ def _redact(text: Any, limit: int = 0) -> str:
         """
         conf = s.translate(_CONFUSABLE)
         flat, flat_prot = _flat_checked(s, prot)
+        # 普通单行字段仍做完整的拼行对照检查。所有变换都没有改动时，
+        # 才复用已经验证的文本与保护标记。
+        if (s == dec and prot == prot_t and conf == s
+                and (flat, flat_prot) == (s, prot)
+                and _flat_bs_checked(s, prot) == (s, prot)
+                and _strip_invisible_tracked(s, prot) == (s, prot)
+                and _mask_url_fragments(s, prot) == s):
+            return [(s, prot)]
         conf_flat, conf_flat_prot = _flat_checked(conf, prot)
         # 拼行会把下一行的折行强键粘进前一行 URL 的 `#fragment`，片段掩码随后把凭据
         # 一起抹掉（第十八轮 agy 阻断）。先按行掩码再拼行，片段就跨不过行边界。
@@ -1907,13 +1912,16 @@ def _redact(text: Any, limit: int = 0) -> str:
                 (bs, bs_prot), (dec_flat, dec_flat_prot), (dec_bs, dec_bs_prot)] + chain
 
     try:
-        variants = []
-        variants.extend(_variants(raw, "0" * len(raw)))
-        variants.extend(_variants(dec, prot_t))
+        # 绝大多数普通字段无需变换。仅当文本和逐字符保护标记都相同
+        # 才复用检查，保留各变换的校验以及不同保护标记的全部分支。
+        raw_prot = "0" * len(raw)
+        variants = _variants(raw, raw_prot)
+        if dec != raw or prot_t != raw_prot:
+            variants.extend(_variants(dec, prot_t))
     except ValueError:
         # 拼行/掩码与普通实现对不上 ⇒ 边界不可判，按契约整条隐去。
         return _trim_placeholder(limit)
-    if any(_has_candidate(v, vp) for v, vp in variants):
+    if any(_has_candidate(v, vp) for v, vp in dict.fromkeys(variants)):
         return _trim_placeholder(limit)
     if not limit or limit <= 0 or len(raw) <= limit:
         return raw
@@ -2005,11 +2013,23 @@ def registry_dir() -> Path:
     env = os.environ.get(REGISTRY_DIR_ENV, "").strip()
     if env:
         return Path(env).expanduser().resolve()
-    return EVOLUTION_DIR / "registry"
+    try:
+        _policy.validate_evolution_root(EVOLUTION_DIR)
+    except _policy.PolicyError as exc:
+        raise OSError("私有目录不可用（%s）" % exc) from None
+    root = EVOLUTION_DIR / "registry"
+    if _is_link_like(root):
+        raise OSError("默认登记目录不可通过链接指向其他位置")
+    return root
 
 
 def now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _parse_timestamp(value: str) -> datetime:
+    # Python 3.10 的 fromisoformat 不接受 UTC 末尾 Z。
+    return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
 
 
 def _ts_key(at: Any) -> float:
@@ -2020,7 +2040,7 @@ def _ts_key(at: Any) -> float:
     倒挂、`flush_push` 的水位漏记回执。解析失败按 0 处理（不抛，这是热路径）。
     """
     try:
-        return datetime.fromisoformat(str(at or "")).timestamp()
+        return _parse_timestamp(str(at or "")).timestamp()
     except Exception:
         return 0.0
 
@@ -2365,8 +2385,35 @@ def _any_secret_shaped(obj: Any) -> bool:
     return False
 
 
+def _event_text(text: str, limit: int, seen: Optional[set]) -> str:
+    """同一批读取的重复短文本只检查一次。仅记住原样返回的文本，不缓存原始敏感值。"""
+    if seen is None or len(text) > 512:
+        return _redact(text, limit)
+    key = (text, limit)
+    if key in seen:
+        return text
+    clean = _redact(text, limit)
+    if clean == text and len(seen) < 1024:
+        seen.add(key)
+    return clean
+
+
+def _bare_event_key(key: Any, seen: Optional[set]) -> bool:
+    """只在本批内记住无须检查值形态的普通字段名，字段值始终另行处理。"""
+    if seen is None or not isinstance(key, str) or len(key) > 512:
+        return _is_bare_pass_key_name(key)
+    # _event_text 只有原样通过校验时才留下 (key, 200)。
+    ordinary = (key, 200, "ordinary")
+    if ordinary in seen:
+        return False
+    bare = _is_bare_pass_key_name(key)
+    if not bare and len(seen) < 1024 and (key, 200) in seen:
+        seen.add(ordinary)
+    return bare
+
+
 def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
-                 _key: str = "") -> Any:
+                 _key: str = "", _seen: Optional[set] = None) -> Any:
     """递归遮蔽所有字符串叶子。只遮几个具名字段是不够的：`hook_claim` 会把任务原话
     同时写进 `nm.task_name`，`route`/`verify`/`key_points` 也都是自由文本入口。"""
     limits = limits or {}
@@ -2377,7 +2424,7 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
         # 替换后可能撞键（两把不同的 key 都变成 `***`），加 `#2` 后缀保证确定性。
         out: Dict[str, Any] = {}
         for k, v in obj.items():
-            nk = _redact(str(k), 200) if isinstance(k, str) else k
+            nk = _event_text(str(k), 200, _seen) if isinstance(k, str) else k
             if nk == _WHOLE_HIDE:
                 nk = "[键名含凭据，已隐去]"
             base, i = nk, 2
@@ -2386,49 +2433,55 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
                 i += 1
             if _is_sensitive_key_name(k):
                 out[nk] = _WHOLE_HIDE
-            elif _is_bare_pass_key_name(k) and _any_secret_shaped(v):
+            elif _bare_event_key(k, _seen) and _any_secret_shaped(v):
                 # 裸 `pass` 字段名按值形态判（与自由文本 `_PASS_KEY_RE` 同口径）：
                 # `verify.pass` / `tests_pass` / `pass_rate` 是统计字段，不能按名字销毁。
                 out[nk] = _WHOLE_HIDE
             else:
-                out[nk] = _redact_tree(v, limits, str(nk))
+                out[nk] = _redact_tree(v, limits, str(nk), _seen)
         return out
     if isinstance(obj, (list, tuple)):
         # 元组也要递归：JSON 序列化会把元组写成数组，不处理就等于明文直达事件文件。
-        return [_redact_tree(v, limits, _key) for v in obj]
+        return [_redact_tree(v, limits, _key, _seen) for v in obj]
     if isinstance(obj, str):
-        return _redact(obj, limits.get(_key, 0))
+        return _event_text(obj, limits.get(_key, 0), _seen)
     return obj
 
 
 def _atomic_write(path: Path, text: str) -> bool:
-    """先写临时文件再 os.replace —— 崩溃时不会留下半截 JSON。
-
-    失败要留痕：磁盘满 / 只读挂载 / ACL 拒绝都会走这里，静默返回 False 就等于
-    「事实源写失败了但没人知道」，与本模块开头承诺的「不做静默黑洞」直接矛盾。
-    """
+    """仅替换登记目录中的普通文件。内容不变时保留时间戳，失败时清理本次临时文件。"""
+    tmp = None
     try:
+        if not _inside_root(path.parent):
+            raise OSError("registry-directory")
+        raw = text.encode("utf-8")
+        if os.path.lexists(path):
+            with open(path, "rb", opener=checked_jsonl_opener) as stream:
+                if os.fstat(stream.fileno()).st_size == len(raw) and stream.read() == raw:
+                    return True
         path.parent.mkdir(parents=True, exist_ok=True)
-        # 唯一临时名：并发写同一目标时，固定 `.tmp` 会互相截断（Windows 上还可能让
-        # os.replace 抛共享冲突，视图更新被静默丢弃 —— 那就等于事实在、视图不更新）。
-        tmp = path.with_name("%s.%d.%s.tmp" % (path.name, os.getpid(),
-                                               uuid.uuid4().hex[:8]))
-        # 目标被别的进程/杀软打开时，Windows 的 MoveFileExW 需要删除权，会抛
-        # PermissionError —— 尤其在并发 route 时。重试两次即可吃掉绝大多数瞬时占用。
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".registry-", suffix=".tmp",
+                                         delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(raw)
         for attempt in range(3):
             try:
-                with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(text)
-                os.replace(str(tmp), str(path))
+                os.replace(tmp, path)
                 return True
-            except Exception:
+            except OSError:
                 if attempt == 2:
                     raise
                 time.sleep(0.05)
         return False
-    except Exception as e:
-        _note_error("atomic_write(%s)" % path.name, e)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _note_error("atomic_write", OSError(type(exc).__name__))
         return False
+    finally:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                _note_error("atomic_cleanup", OSError(type(exc).__name__))
 
 
 def _registry_lock() -> "_FileLock":
@@ -2442,57 +2495,82 @@ def _registry_lock() -> "_FileLock":
 
 
 def _lock_path(path: Path) -> Path:
-    """锁文件放系统临时目录（按目标路径哈希命名），不往私有库里塞 `.lock`。"""
+    """兼容旧进程的临时目录锁，保持原命名算法。"""
     h = hashlib.sha1(str(Path(path).resolve()).lower().encode("utf-8")).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / ("autoskills-reg-%s.lock" % h)
 
 
+def _shared_lock_target(path: Path) -> Path:
+    """同库使用相同的相对锁名，入口别名、客户端临时目录差异不影响互斥。"""
+    root = registry_dir()
+    relative = path.relative_to(root)
+    folder = root / ".local/locks"
+    if not relative.parts or ".." in relative.parts or not _inside_root(folder):
+        raise OSError("registry-lock-directory")
+    if not folder.is_dir():
+        root.mkdir(parents=True, exist_ok=True)
+        _prepare_local(root, area="locks")
+    name = os.path.normcase(relative.as_posix()).replace("\\", "/")
+    key = hashlib.sha256(name.encode("utf-8")).hexdigest()[:32]
+    return folder / key
+
+
 class _FileLock:
-    """跨进程互斥（Windows `msvcrt` / POSIX `fcntl`），用于事件文件读—改—写。"""
+    """同时与使用不同临时目录的新客户端、使用相同临时目录的旧客户端互斥。
+
+    需要两级业务锁时先项目再登记库。每一级都先取库内共享锁再取旧锁，
+    逆序关句柄释放。两道锁共享一次超时预算，旧锁仍保持不可重入语义。
+    """
 
     def __init__(self, path: Path, timeout: float = 5.0) -> None:
-        self.path = _lock_path(path)
+        self.target = Path(path)
+        self.path = _lock_path(self.target)
         self.timeout = timeout
-        self._fh = None
+        self._held = None
 
     def __enter__(self) -> "_FileLock":
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self._fh = open(self.path, "a+b")
-        deadline = time.time() + self.timeout
-        while True:
+        if self._held is not None:
+            raise TimeoutError("登记锁不可重复获取")
+        deadline = time.monotonic() + self.timeout
+        target = _shared_lock_target(self.target)
+        with ExitStack() as stack:
             try:
-                self._fh.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return self
-            except OSError:
-                if time.time() >= deadline:
-                    self._fh.close()
-                    self._fh = None
-                    raise TimeoutError("registry lock busy: %s" % self.path)
-                time.sleep(0.02)
+                stack.enter_context(file_lock(target, timeout=max(0.0, deadline - time.monotonic())))
+            except TimeoutError:
+                raise TimeoutError("登记锁繁忙，请稍后重试") from None
+            if not _inside_root(target.parent):
+                raise OSError("registry-lock-directory")
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                handle = open(self.path, "a+b", opener=checked_jsonl_opener)
+            except FileExistsError:
+                # 同一临时目录里的旧版本恰好首次创建了锁。
+                handle = open(self.path, "r+b", opener=checked_jsonl_opener)
+            fh = stack.enter_context(handle)
+            while True:
+                try:
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self._held = stack.pop_all()
+                    return self
+                except OSError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("兼容登记锁繁忙，请稍后重试") from None
+                    time.sleep(min(0.02, remaining))
 
     def __exit__(self, *exc: Any) -> None:
-        try:
-            if self._fh is not None:
-                self._fh.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            if self._fh is not None:
-                self._fh.close()
-            self._fh = None
+        held, self._held = self._held, None
+        if held is not None:
+            held.close()
 
 
-def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
+def _append_jsonl(path: Path, obj: Dict[str, Any], *, rotate=False) -> bool:
     """单行追加：与历史清洗共用同一把跨进程锁。
 
     为什么要锁：`_scrub_event_files` 是「读全文件 → 改 → 整文件替换」。追加若不同锁，
@@ -2500,9 +2578,13 @@ def _append_jsonl(path: Path, obj: Dict[str, Any]) -> bool:
     O_APPEND 只保证单行不撕裂，不保证与替换互斥。
     """
     try:
+        if not _inside_root(path.parent):
+            raise OSError("registry-directory")
         path.parent.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(obj, ensure_ascii=False, sort_keys=False) + "\n"
+        line = json.dumps(obj, ensure_ascii=False, sort_keys=False, allow_nan=False) + "\n"
         with _registry_lock():
+            if rotate:
+                _rotate_events_if_needed(path.parent, path)
             return _append_line_locked(path, line)
     except Exception as e:
         _note_error("append_jsonl(%s)" % path.name, e)
@@ -2514,20 +2596,15 @@ def _append_line_locked(path: Path, line: str) -> bool:
     try:
         # 上一次崩溃/外部工具可能把文件截成半行。若不管，这一条会**粘在残片后面**，
         # `json.loads` 失败 → 新写入的这条真实事件也一起被跳过：事实源静默丢两条。
-        need_nl = False
-        try:
-            if path.exists() and path.stat().st_size > 0:
-                with open(path, "rb") as rf:
-                    rf.seek(-1, os.SEEK_END)
-                    need_nl = rf.read(1) != b"\n"
-        except Exception:
+        # 文件的身份检查、旧末行分隔符与追加使用同一文件句柄。
+        with open(path, "a+b", opener=checked_jsonl_opener) as f:
             need_nl = False
-        with open(path, "a", encoding="utf-8", newline="\n") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                need_nl = f.read(1) != b"\n"
             if need_nl:
-                f.write("\n")
-                _note_error("append_jsonl(%s)" % path.name,
-                            ValueError("事件流尾部是半行，已补换行后追加"))
-            f.write(line)
+                line = "\n" + line
+            f.write(line.encode("utf-8"))
             f.flush()
             try:
                 os.fsync(f.fileno())
@@ -2556,9 +2633,9 @@ def _tail_lines(path: Path, limit: int, max_bytes: int = 96 * 1024) -> List[str]
         if size <= 0:
             return []
         block = min(size, max_bytes)
-        with open(path, "rb") as f:
+        with open(path, "rb", opener=checked_jsonl_opener) as f:
             f.seek(size - block)
-            data = f.read().decode("utf-8", "replace")
+            data = f.read().decode("utf-8" if block < size else "utf-8-sig", "replace")
         lines = _split_lf(data)
         if block < size and lines:
             lines = lines[1:]  # 首行可能是被截断的半个 JSON，丢掉
@@ -2590,55 +2667,70 @@ def _rotate_events_if_needed(pdir: Path, ep: Path) -> None:
     `history/` 一起读进来，所以轮转对「时间线」与「重建」是透明的。
     """
     try:
+        # 持有登记锁时再检查大小，轮转和追加之间不再插入其他写入。
         limit = _rotate_bytes()
-        if limit <= 0 or not ep.exists() or ep.stat().st_size < limit:
+        if limit <= 0 or not os.path.lexists(ep):
+            return
+        st = ep.lstat()
+        if _policy._link(st) or not ep.is_file() or st.st_nlink != 1:
+            raise OSError("registry-stream")
+        if st.st_size < limit:
             return
         stamp = datetime.now().strftime("%Y%m")
         hist = pdir / "history" / host_key()
-        dst = hist / ("events-%s.jsonl" % stamp)
+        if not _inside_root(hist):
+            raise OSError("registry-history")
+        hist.mkdir(parents=True, exist_ok=True)
         n = 1
-        while dst.exists():          # 同月重复轮转：加序号，绝不覆盖
-            n += 1
-            dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        # 用 link 而不是 replace：两个进程同时轮转时，replace 会**无条件覆写**目标，
-        # 把先归档的那整份历史吃掉；link 遇已存在会抛 FileExistsError，换序号再来。
-        # link+unlink 必须与清洗/追加互斥：否则清洗刚替换完的文件会被搬进 history，
-        # 未清洗的旧副本留在那里，原路径被重建——凭据仍在磁盘上。
-        with _registry_lock():
-            linked = False
-            for _ in range(50):
-                try:
-                    os.link(str(ep), str(dst))
-                    linked = True
-                    break
-                except FileExistsError:
-                    n += 1
-                    dst = hist / ("events-%s-%d.jsonl" % (stamp, n))
-            if linked:
+        while True:
+            suffix = "" if n == 1 else "-%d" % n
+            dst = hist / ("events-%s%s.jsonl" % (stamp, suffix))
+            try:
+                os.link(ep, dst)
+            except FileExistsError:
+                n += 1
+            else:
                 ep.unlink()
+                break
     except Exception as e:
         _note_error("rotate_events", e)
 
 
-def _event_files(pdir: Path) -> List[Path]:
-    """本项目的全部事件文件：根目录还在写的 + `history/` 里已轮转的。"""
+def _stream_order(path: Path):
+    """同一秒内的多次轮转按实际生成次序读取，新流放在旧流后。"""
+    if path.parent.parent.name != "history":
+        return (1, int(path.name.startswith("events-v2+")), 0, path.name)
+    m = re.fullmatch(r"events-(\d{6})(?:-(\d+))?\.jsonl", path.name)
+    return (0, int(m[1]), int(m[2] or 1), path.parent.name) if m else (0, 0, 0, path.name)
+
+
+def _event_files(pdir: Path, *, strict=False) -> List[Path]:
+    """本项目可直接读取的事件文件。轮转文件与主文件按时间和追加顺序合并。"""
     out: List[Path] = []
     try:
-        out.extend(sorted(pdir.glob("events-*.jsonl")))
+        out.extend(p for p in pdir.iterdir() if p.match("events-*.jsonl"))
         hist = pdir / "history"
+        if _is_link_like(hist):
+            raise OSError("registry-history")
         if hist.is_dir():
-            out.extend(sorted(hist.glob("*/events-*.jsonl")))
-    except Exception:
-        pass
-    return out
+            for folder in hist.iterdir():
+                if _is_link_like(folder):
+                    if strict:
+                        raise OSError("registry-history")
+                    continue
+                if folder.is_dir():
+                    out.extend(p for p in folder.iterdir() if p.match("events-*.jsonl"))
+    except OSError:
+        if strict:
+            raise
+    return sorted(out, key=_stream_order)
 
 
 def _host_of_event_file(p: Path) -> str:
     """事件文件属于哪台机器。轮转后的形状是 `history/<host>/events-<stamp>.jsonl`。"""
     if p.parent.parent.name == "history":
         return p.parent.name
-    return p.name[len("events-"):-len(".jsonl")]
+    return p.name[len("events-"):-len(".jsonl")].removeprefix("v2+")
 
 
 def _note_error(where: str, exc: BaseException) -> None:
@@ -2646,7 +2738,7 @@ def _note_error(where: str, exc: BaseException) -> None:
     try:
         p = registry_dir() / (".errors-%s.log" % host_key())
         p.parent.mkdir(parents=True, exist_ok=True)
-        with open(p, "a", encoding="utf-8", newline="\n") as f:
+        with open(p, "a", encoding="utf-8", newline="\n", opener=checked_jsonl_opener) as f:
             # 异常文本里常带路径（甚至带令牌的目录名），留痕同样要过脱敏。
             f.write("%s\t%s\t%s: %s\n" % (
                 now_iso(), _redact(str(where), 200), type(exc).__name__,
@@ -2673,6 +2765,10 @@ def _cfg_registry_enabled() -> Optional[bool]:
         from .config_manager import registry_enabled_override
     else:
         from config_manager import registry_enabled_override
+    try:
+        _policy.validate_evolution_root(EVOLUTION_DIR)
+    except _policy.PolicyError:
+        return False
     return registry_enabled_override(EVOLUTION_DIR / "config.yaml")
 
 
@@ -2793,6 +2889,16 @@ def _git_probe(path: Path) -> Dict[str, str]:
     分裂成两个项目。
     """
     out = {"top": "", "branch": "", "head": ""}
+    # 普通目录占项目登记的大多数。没有 Git 标记时，省掉两个必然失败的子进程。
+    # 工作树的 .git 可以是文件，裸库则直接含 HEAD 和 objects。
+    if path.is_absolute() and not (os.environ.get("GIT_DIR") or os.environ.get("GIT_WORK_TREE")):
+        try:
+            if not any((p / ".git").exists() or
+                       ((p / "HEAD").is_file() and (p / "objects").is_dir())
+                       for p in (path, *path.parents)):
+                return out
+        except OSError:
+            pass  # 目录元数据不可见时，让 Git 自己判断。
     try:
         p = subprocess.run(["git", "-C", str(path), "rev-parse", "--show-toplevel"],
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -2851,9 +2957,7 @@ def _guess_from_readme(top: Path) -> Tuple[str, str, List[str]]:
         text = _read_text_head(f)
         if not text:
             continue
-        lines = text.splitlines()
-        buf: List[str] = []
-        for ln in lines:
+        for ln in text.splitlines():
             s = ln.strip()
             if s.startswith("#"):
                 title = s.lstrip("#").strip()
@@ -2861,7 +2965,6 @@ def _guess_from_readme(top: Path) -> Tuple[str, str, List[str]]:
                     name = title
                 elif title and len(points) < 5 and len(title) <= 60:
                     points.append(title)
-                buf = []
                 continue
             if s and not s.startswith(("![", "[!", "<", "|", "```", "---", "===", ">")):
                 if not purpose and len(s) > 8:
@@ -2982,6 +3085,181 @@ def project_dir_of(pid: str, shard: str) -> Path:
 # 核心写入
 # --------------------------------------------------------------------------- #
 
+def _portable_machine() -> Dict[str, str]:
+    """登记流只携带分片所需的主机短名和操作系统，避免采集地址与账户名。"""
+    return {"host": host_key(), "os": platform.system()}
+
+
+def _portable_origin(info: Dict[str, Any]) -> Dict[str, str]:
+    raw = str(info.get("remote") or "")
+    norm = str(info.get("remote_normalized") or info.get("normalized") or "")
+    if _policy.local_locator(raw) or _policy.local_locator(norm):
+        raw = norm = ""
+    return {"remote": _redact(_scrub_url(raw), 400), "normalized": _redact(norm, 400)}
+
+
+def _portable_name(value: Any) -> str:
+    name = str(value or "").strip()
+    if _policy.local_locator(name):
+        name = name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    return _redact(name, 120)
+
+
+def _portable_files(files, top):
+    """台账中项目内的文件保留相对路径，项目外的文件只保留末级文件名。"""
+    if not isinstance(files, (list, tuple)):
+        return files
+    folder = str(top or "").replace("\\", "/").rstrip("/")
+    result = []
+    for value in files:
+        if not _policy.local_locator(value):
+            result.append(value)
+            continue
+        path = value.replace("\\", "/").rstrip("/")
+        if folder and path.casefold().startswith(folder.casefold() + "/"):
+            path = path[len(folder) + 1:]
+        if _policy.local_locator(path) or ".." in path.split("/"):
+            path = path.rsplit("/", 1)[-1]
+        result.append(path)
+    return result
+
+
+def _binding_file(pid: str) -> Path:
+    if not re.fullmatch("[a-f0-9]{10}", pid):
+        raise ValueError("invalid-pid")
+    return registry_dir() / ".local" / "projects" / (pid + ".json")
+
+
+def _doc(path: Path) -> Optional[dict]:
+    """本地映射与迁移输入只接受单个普通 JSON 对象，不用空值掩盖读失败。"""
+    root = registry_dir()
+    rel = path.relative_to(root).as_posix()
+    reason, raw = _policy._disk_bytes(root, rel)
+    if reason == "missing":
+        return None
+    if reason:
+        raise ValueError("source-" + reason)
+    data = _policy._parse_row(raw.decode("utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid-record")
+    return data
+
+
+def _read_binding(pid: str) -> dict:
+    data = _doc(_binding_file(pid))
+    if data is None:
+        return {}
+    if (data.get("v") != 1 or data.get("pid") != pid
+            or any(not isinstance(data.get(k), list)
+                   or not all(isinstance(x, str) for x in data[k]) for k in ("paths", "tops"))):
+        raise ValueError("invalid-binding")
+    return data
+
+
+def _local_binding(pid: str) -> dict:
+    try:
+        data = _read_binding(pid)
+        return _sanitize_project_fields(data)
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _binding_record(pid, info, previous=None):
+    result = dict(previous or {"v": 1, "pid": pid})
+    for source, dest in (("path", "paths"), ("top", "tops")):
+        raw = str(info.get(source) or "")
+        # 已包含凭据的定位不能拿来自动打开，也不保留未脱敏的本地副本。
+        first = [raw] if raw and _redact(raw) == raw else []
+        result[dest] = list(dict.fromkeys(first + list(result.get(dest, []))))
+    return result
+
+
+def _prepare_local(root: Path, *, area="projects") -> None:
+    if area not in ("locks", "projects"):
+        raise ValueError("unknown-local-storage")
+    for folder in (root / ".local", root / ".local" / area):
+        if _is_link_like(folder):
+            raise ValueError("binding-link")
+        folder.mkdir(exist_ok=True)
+    # 兼容旧仓库根 .gitignore 尚未认识 .local/ 的情况。原来有规则就原样保留。
+    ignore = root / ".local/.gitignore"
+    if _is_link_like(ignore):
+        raise ValueError("binding-link")
+    try:
+        with ignore.open("x", encoding="utf-8", newline="\n") as fh:
+            fh.write("*\n")
+    except FileExistsError:
+        pass
+
+
+def _remember_binding(pid, info):
+    if not info.get("path") and not info.get("top"):
+        return
+    with _registry_lock():
+        before = _read_binding(pid)
+        after = _binding_record(pid, info, before)
+        if after == before or not (after["paths"] or after["tops"]):
+            return
+        _prepare_local(registry_dir())
+        if not _atomic_write(_binding_file(pid), json.dumps(after, ensure_ascii=False, indent=2) + "\n"):
+            raise OSError("binding-write")
+
+
+def _legacy_stream(path: Path) -> bool:
+    """只读流首部判别旧格式，不在每次登记时遍历大文件。"""
+    if _is_link_like(path):
+        raise ValueError("stream-link")
+    if path.is_dir():
+        return False
+    try:
+        with open(path, "rb", opener=checked_jsonl_opener) as stream:
+            line = stream.readline(32768)
+        if len(line) == 32768 and not line.endswith(b"\n"):
+            return True
+        row = _policy._parse_row(line.decode("utf-8-sig"))
+        return isinstance(row, dict) and _policy.legacy_registry_record(row)
+    except (FileNotFoundError, ValueError):
+        return False
+    except (OSError, RecursionError):
+        raise ValueError("stream-unreadable") from None
+
+
+def receipt_event_path(pdir: Path, legacy=False) -> Path:
+    primary = pdir / ("events-%s.jsonl" % host_key())
+    next_stream = pdir / ("events-v2+%s.jsonl" % host_key())
+    if legacy or next_stream.exists() or _legacy_stream(primary):
+        return next_stream
+    return primary
+
+
+def _index_paths(root: Path, host: str) -> Tuple[Path, Path]:
+    folder = root / "index"
+    if _is_link_like(folder):
+        raise OSError("registry-index")
+    primary = folder / ("projects-%s.jsonl" % host)
+    next_stream = folder / ("projects-v2+%s.jsonl" % host)
+    if next_stream.exists() or _legacy_stream(primary):
+        return next_stream, folder / ("aliases-v2+%s.jsonl" % host)
+    return primary, folder / ("aliases-%s.jsonl" % host)
+
+
+def _legacy_view(path: Path, *, strict=False) -> bool:
+    """保护旧版含路径的派生视图。原文件保留，CLI 可随时按当前事件重新渲染。"""
+    if _is_link_like(path):
+        if strict:
+            raise OSError("registry-view")
+        return True
+    try:
+        with open(path, "rb", opener=checked_jsonl_opener) as fh:
+            return _policy.legacy_registry_markdown(fh.read(8192).decode("utf-8", "replace"))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        if strict:
+            raise
+        return True
+
+
 def _project_json_for(pid: str, identity: str, slug: str, info: Dict[str, Any],
                       name: str, purpose: str, purpose_source: str,
                       points: List[str], aliases: List[str],
@@ -2989,22 +3267,15 @@ def _project_json_for(pid: str, identity: str, slug: str, info: Dict[str, Any],
     return {
         "v": SCHEMA_VERSION,
         "pid": pid,
-        "identity": _redact(identity, 400),
+        "identity": "project:" + pid,
         "slug": _redact(slug, 120),
         "names": [name] if name else [],
         "aliases": aliases,
         "purpose": purpose,
         "purpose_source": purpose_source,
         "key_points": points,
-        "paths": [_redact(str(info.get("path") or ""), 400)],
-        "tops": [_redact(str(info.get("top") or ""), 400)],
         "hosts": [host_key()],
-        "repo": {
-            # 调用方直接传 project= 时这两个字段是自由文本入口，必须在这里洗
-            # （PR#9 第三轮：`remote_normalized` 带 `?token=` 时原样进了快照）。
-            "remote": _redact(str(info.get("remote") or ""), 400),
-            "normalized": _redact(str(info.get("remote_normalized") or ""), 400),
-        },
+        "repo": _portable_origin(info),
         "created_at": now_iso(),
         "created_by": {"host": host_key(), "stage": stage},
     }
@@ -3022,20 +3293,18 @@ def _merge_fill_project_json(path: Path, info: Dict[str, Any], name: str,
       2. 语义：事件流才是事实，project.json 只是首次见到时的快照——没有新事实就不该变。
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with open(path, "r", encoding="utf-8-sig", opener=checked_jsonl_opener) as stream:
+            data = _policy._parse_row(stream.read())
         if not isinstance(data, dict):
             raise ValueError("project.json 不是对象")
     except Exception as e:
-        # 解析失败最常见的来源是**多机 git 合并冲突**（project.json 是唯一被多机同写的
-        # 文件）。留着它只会让后续每次事件都静默 return False，而 profile.md 仍从事件流
-        # 正常渲染 → 看起来一切正常。改名让下一次事件重建，同时把坏档留作证据。
-        try:
-            path.rename(path.with_name(path.name + ".broken-%s" % host_key()))
-        except Exception:
-            pass
+        # 既有快照解析失败时保留原件，禁止把旧备份当成自动改名目标。
+        # 新事实仍可追加到事件流，修复派生视图由显式 rebuild 完成。
         _note_error("merge_fill(%s)" % path.name, e)
         return False
 
+    if _policy.legacy_registry_record(data):
+        return False
     changed = {"hit": False}
     # 读入的历史快照可能仍是旧版明文：先按同一规则清洗，清洗本身有变化就算「有改动」，
     # 否则这次合并会静默把旧明文原样写回去（PR#9 第二轮第 5 条）。
@@ -3076,16 +3345,12 @@ def _merge_fill_project_json(path: Path, info: Dict[str, Any], name: str,
     if points:
         _union("key_points", points)
         data["key_points"] = _dedupe_points(data.get("key_points") or [])
-    _union("paths", [_redact(str(info.get("path") or ""), 400)])
-    _union("tops", [_redact(str(info.get("top") or ""), 400)])
     _union("hosts", [host_key()])
     repo = data.get("repo") if isinstance(data.get("repo"), dict) else {}
-    if info.get("remote") and not repo.get("remote"):
-        repo["remote"] = _redact(str(info["remote"]), 400)
-        changed["hit"] = True
-    if info.get("remote_normalized") and not repo.get("normalized"):
-        repo["normalized"] = _redact(str(info["remote_normalized"]), 400)
-        changed["hit"] = True
+    for key, value in _portable_origin(info).items():
+        if value and not repo.get(key):
+            repo[key] = value
+            changed["hit"] = True
     if repo:
         data["repo"] = repo
     if not changed["hit"]:
@@ -3157,7 +3422,7 @@ def register_event(
         if info.get("key_points"):
             info["key_points"] = [_redact(str(x), 2000)
                                   for x in info["key_points"] if str(x).strip()][:12]
-        display_name = _redact((name or info.get("name") or "").strip(), 120)
+        display_name = _portable_name(name or info.get("name"))
         if force_pid:
             # 回填/迁移场景：调用方已经知道它是哪个项目，不能再按「路径」重算身份 ——
             # 那条路径可能是另一台机器的（本机不存在 → 会凭空多出一个重复项目）。
@@ -3174,118 +3439,129 @@ def register_event(
         if "含凭据" in slug or "含凭据" in display_name:
             slug = "project"
         pdir = project_dir_of(pid, shard)
-        first_sight = not pdir.exists()
-        pdir.mkdir(parents=True, exist_ok=True)
+        if not _inside_root(pdir) or any(_is_link_like(p) for p in (pdir.parent, pdir.parent.parent)):
+            raise ValueError("project-directory")
+        # 顺序固定为同步锁（如有）→ 单项目锁 → 登记库事件锁。
+        # 同一项目的读改写和索引判定需串行，其他项目可并行渲染与处理事实。
+        with _FileLock(pdir / "project.json", timeout=10.0):
+            if not force_pid:
+                _remember_binding(pid, info)
+            first_sight = not pdir.exists()
+            pdir.mkdir(parents=True, exist_ok=True)
 
-        pts = [str(x).strip() for x in (key_points or []) if str(x).strip()]
-        als = [str(x).strip() for x in (aliases or []) if str(x).strip()]
-        # 见过的名字只取「最后一段目录名」。原先用 split("\\")[-1] / split("/")[-1]
-        # 两个分支，在 Windows 路径上第二个分支会返回**整条绝对路径**，于是绝对路径被
-        # 当成别名写进索引（真实数据里出现过，且每次事件都重复追加一次）。
-        _top = str(info.get("top") or info.get("path") or "")
-        _base = Path(_top).name if _top else ""
-        # 目录名也是别名来源，同样会进别名索引——一样要过脱敏。
-        seen_name = [x for x in (display_name, _redact(_base, 120)) if x]
+            pts = [str(x).strip() for x in (key_points or []) if str(x).strip()]
+            als = [_portable_name(x) for x in (aliases or []) if str(x).strip()]
+            # 见过的名字只取「最后一段目录名」。原先用 split("\\")[-1] / split("/")[-1]
+            # 两个分支，在 Windows 路径上第二个分支会返回**整条绝对路径**，于是绝对路径被
+            # 当成别名写进索引（真实数据里出现过，且每次事件都重复追加一次）。
+            _top = str(info.get("top") or info.get("path") or "")
+            _base = _portable_name(_top) if _top else ""
+            # 目录名也是别名来源，同样会进别名索引——一样要过脱敏。
+            seen_name = [x for x in (display_name, _redact(_base, 120)) if x]
 
-        pj = pdir / "project.json"
-        # 注意：`_load_project_json()` 收的是**项目目录**，不是 project.json 路径。
-        # 传错会让每次事件都读到空快照 → known 恒空 → 别名索引每个事件重复追加一遍
-        # （两份独立评审都独立指到了这个现象，根因就是这一行）。
-        prev = _load_project_json(pdir)
-        known = set(prev.get("aliases") or []) | set(prev.get("names") or [])
-        if first_sight or not pj.exists():
-            _atomic_write(pj, json.dumps(
-                _project_json_for(pid, identity, slug, info, display_name,
-                                  purpose or info.get("purpose", ""),
-                                  "manual" if purpose else "auto",
-                                  pts or list(info.get("key_points") or []), als, stage),
-                ensure_ascii=False, indent=2) + "\n")
-        else:
-            _merge_fill_project_json(pj, info, display_name,
-                                     purpose or info.get("purpose", ""),
-                                     "manual" if purpose else "auto",
-                                     pts or list(info.get("key_points") or []),
-                                     list(als) + seen_name)
+            pj = pdir / "project.json"
+            # 注意：`_load_project_json()` 收的是**项目目录**，不是 project.json 路径。
+            # 传错会让每次事件都读到空快照 → known 恒空 → 别名索引每个事件重复追加一遍
+            # （两份独立评审都独立指到了这个现象，根因就是这一行）。
+            prev = _load_project_json(pdir)
+            legacy = _policy.legacy_registry_record(prev) or (pdir / "portable.json").exists()
+            known = set(prev.get("aliases") or []) | set(prev.get("names") or [])
+            if not legacy and (first_sight or not pj.exists()):
+                _atomic_write(pj, json.dumps(
+                    _project_json_for(pid, identity, slug, info, display_name,
+                                      purpose or info.get("purpose", ""),
+                                      "manual" if purpose else "auto",
+                                      pts or list(info.get("key_points") or []), als, stage),
+                    ensure_ascii=False, indent=2) + "\n")
+            elif not legacy:
+                _merge_fill_project_json(pj, info, display_name,
+                                         purpose or info.get("purpose", ""),
+                                         "manual" if purpose else "auto",
+                                         pts or list(info.get("key_points") or []),
+                                         list(als) + seen_name)
 
-        event: Dict[str, Any] = {
-            "v": SCHEMA_VERSION,
-            "at": now_iso(),
-            "stage": stage,
-            "pid": pid,
-            "path": _redact(str(info.get("path") or ""), 400),
-            "top": _redact(str(info.get("top") or ""), 400),
-            "machine": machine_block(),
-        }
-        for key, val in (("actor", actor), ("task", task), ("note", note),
-                         ("result", result), ("name", display_name),
-                         ("purpose", purpose or info.get("purpose", ""))):
-            if val:
-                event[key] = val
-        # purpose 的来源必须进事实源，不能只写在 project.json 里：
-        # 渲染层要靠它判断「这条是手写的还是从 README 自动摘的」。只存快照时，
-        # 那份快照一旦被合并冲突/旧版本写坏，手写的值就再也认不出来，自动摘录
-        # 立刻反超（本项目的「作用行变残句」就是这么发生的）。事件流才是权威。
-        event["purpose_source"] = "manual" if purpose else "auto"
-        if pts:
-            event["key_points"] = pts
-        if als:
-            event["aliases"] = als
-        if info.get("remote") or info.get("head"):
-            event["repo"] = {
-                "remote": info.get("remote", ""),
-                "normalized": info.get("remote_normalized", ""),
-                "branch": info.get("branch", ""),
-                "head": info.get("head", ""),
+            event: Dict[str, Any] = {
+                "v": SCHEMA_VERSION,
+                "at": now_iso(),
+                "stage": stage,
+                "pid": pid,
+                "machine": _portable_machine(),
             }
-            event["repo"] = {k: v for k, v in event["repo"].items() if v}
-        if nm:
-            event["nm"] = {k: v for k, v in nm.items() if v not in (None, "", [], {})}
-        if route:
-            event["route"] = route
-        if verify:
-            event["verify"] = verify
-        if pushed:
-            event["pushed"] = pushed
-        event = {k: v for k, v in event.items() if v not in (None, "", [], {})}
+            for key, val in (("actor", actor), ("task", task), ("note", note),
+                             ("result", result), ("name", display_name),
+                             ("purpose", purpose or info.get("purpose", ""))):
+                if val:
+                    event[key] = val
+            # purpose 的来源必须进事实源，不能只写在 project.json 里：
+            # 渲染层要靠它判断「这条是手写的还是从 README 自动摘的」。只存快照时，
+            # 那份快照一旦被合并冲突/旧版本写坏，手写的值就再也认不出来，自动摘录
+            # 立刻反超（本项目的「作用行变残句」就是这么发生的）。事件流才是权威。
+            event["purpose_source"] = "manual" if purpose else "auto"
+            if pts:
+                event["key_points"] = pts
+            if als:
+                event["aliases"] = als
+            if info.get("remote") or info.get("head"):
+                event["repo"] = {
+                    **_portable_origin(info),
+                    "branch": info.get("branch", ""),
+                    "head": info.get("head", ""),
+                }
+                event["repo"] = {k: v for k, v in event["repo"].items() if v}
+            if nm:
+                event["nm"] = {k: _portable_files(v, _top) if k == "files" else v
+                               for k, v in nm.items() if v not in (None, "", [], {})}
+            if route:
+                event["route"] = route
+            if verify:
+                event["verify"] = verify
+            if pushed:
+                event["pushed"] = pushed
+            event = {k: v for k, v in event.items() if v not in (None, "", [], {})}
 
-        # 所有字符串叶子统一遮蔽（含 nm.task_name / key_points / aliases / route / verify）：
-        # 只遮 4 个具名字段是不够的 —— `hook_claim` 会把任务原话同时写进 nm.task_name，
-        # 那里就成了明文凭据通道。长度上限也在这里给，别让单行撑爆事件流。
-        event = _redact_tree(event, _REDACT_LIMITS)
+            # 所有字符串叶子统一遮蔽（含 nm.task_name / key_points / aliases / route / verify）：
+            # 只遮 4 个具名字段是不够的 —— `hook_claim` 会把任务原话同时写进 nm.task_name，
+            # 那里就成了明文凭据通道。长度上限也在这里给，别让单行撑爆事件流。
+            event = _redact_tree(event, _REDACT_LIMITS)
 
-        ep = pdir / ("events-%s.jsonl" % host_key())
-        _rotate_events_if_needed(pdir, ep)
-        if not _append_jsonl(ep, event):
-            # 事实源写失败必须出声：否则接手方看到的时间线缺一段，却以为那段时间没人干活。
-            # 这里是**返回值**失败（写不进去的对象是目录/磁盘满等），不抛异常，
-            # 所以不能只靠下面的 except 分支——两处都要报。
-            _append_failure = OSError("append failed: %s" % ep)
-            _note_error("append_event(%s)" % stage, _append_failure)
-            note_optional_failure("项目登记(%s)" % stage, _append_failure)
-            return False
+            ep = receipt_event_path(pdir, legacy=legacy)
+            new_stream = not ep.exists()
+            if not _append_jsonl(ep, event, rotate=True):
+                # 事实源写失败必须出声：否则接手方看到的时间线缺一段，却以为那段时间没人干活。
+                # 这里是**返回值**失败（写不进去的对象是目录/磁盘满等），不抛异常，
+                # 所以不能只靠下面的 except 分支——两处都要报。
+                _append_failure = OSError("append failed: %s" % ep)
+                _note_error("append_event(%s)" % stage, _append_failure)
+                note_optional_failure("项目登记(%s)" % stage, _append_failure)
+                return False
 
-        # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件
-        idx = root / "index"
-        # `not prev` 兜住「目录已建、事件还没写成功」的中间态（上次崩在 mkdir 之后）：
-        # 那种情况 first_sight 已是 False，若只看 first_sight，这个项目**永远进不了索引**，
-        # `list` 从此看不到它。
-        if first_sight or not prev or not (idx / ("projects-%s.jsonl" % host_key())).exists():
-            _append_jsonl(idx / ("projects-%s.jsonl" % host_key()),
-                          {"at": event["at"], "pid": pid, "shard": shard,
-                           "path": _redact(str(info.get("path") or ""), 400),
-                           "name": display_name})
-        for a in [x for x in dict.fromkeys(list(als) + seen_name) if x and x not in known]:
-            known.add(a)   # 同一批里的重复也要挡住，否则一次事件写下两行同样的别名
-            _append_jsonl(idx / ("aliases-%s.jsonl" % host_key()),
-                          {"at": event["at"], "pid": pid, "alias": a,
-                           "alias_norm": a.lower()})
+            # 索引（只增）：新项目或新别名才写，避免每次调用都动索引文件
+            projects, alias_index = _index_paths(root, host_key())
+            if legacy:
+                # 旧快照只读，新别名去重依据本机已写入的增量索引。
+                for line in _tail_lines(alias_index, 500):
+                    try:
+                        row = _policy._parse_row(line)
+                        if isinstance(row, dict) and row.get("pid") == pid:
+                            known.add(str(row.get("alias") or ""))
+                    except ValueError:
+                        continue
+            if first_sight or not projects.exists() or new_stream:
+                _append_jsonl(projects, {"at": event["at"], "pid": pid, "shard": shard,
+                                         "name": display_name})
+            for a in [x for x in dict.fromkeys(list(als) + seen_name) if x and x not in known]:
+                known.add(a)   # 同一批里的重复也要挡住，否则一次事件写下两行同样的别名
+                _append_jsonl(alias_index,
+                              {"at": event["at"], "pid": pid, "alias": a,
+                               "alias_norm": a.lower()})
 
-        # 本机档案：每机只写自己那份，不会被别人并发写
-        _touch_host(root, info)
+            # 本机档案：每机只写自己那份，不会被别人并发写
+            _touch_host(root, info)
 
-        if first_sight or stage in _PROFILE_STAGES:
-            _atomic_write(pdir / "profile.md", render_profile(pid, pdir))
-        return True
+            if ((first_sight or stage in _PROFILE_STAGES or not (pdir / "profile.md").exists()) and not legacy
+                    and not _legacy_view(pdir / "profile.md")):
+                _atomic_write(pdir / "profile.md", render_profile(pid, pdir))
+            return True
     except (KeyboardInterrupt, SystemExit):
         # 中断不该被"登记失败"吞掉：CLI 批量调用时那会把 Ctrl-C 变成 exit 1 并延迟一拍。
         raise
@@ -3304,12 +3580,16 @@ def _touch_host(root: Path, info: Dict[str, Any]) -> None:
     hp = root / "hosts" / ("%s.json" % host_key())
     data: Dict[str, Any] = {}
     try:
-        if hp.exists():
-            data = json.loads(hp.read_text(encoding="utf-8")) or {}
+        if _is_link_like(hp.parent):
+            raise OSError("registry-hosts")
+        if os.path.lexists(hp):
+            with open(hp, "r", encoding="utf-8-sig", opener=checked_jsonl_opener) as stream:
+                data = _policy._parse_row(stream.read())
             if not isinstance(data, dict):
-                data = {}
-    except Exception:
-        data = {}
+                raise ValueError("host-format")
+    except (ValueError, OSError, RecursionError) as exc:
+        _note_error("host-read", exc)
+        return
     # 每次 route 都重写这份 JSON，等于每次技能调用都给私有库造一份 diff；
     # last_seen 精确到小时已经足够回答「这台机器还在不在」。
     try:
@@ -3318,7 +3598,9 @@ def _touch_host(root: Path, info: Dict[str, Any]) -> None:
             return
     except Exception:
         pass
-    m = machine_block()
+    if _policy.legacy_registry_record(data):
+        return
+    m = _portable_machine()
     data.setdefault("first_seen", now_iso())
     data["last_seen"] = now_iso()
     data.update(m)
@@ -3328,8 +3610,6 @@ def _touch_host(root: Path, info: Dict[str, Any]) -> None:
         if a not in alembic:
             alembic.append(a)
     data["clients"] = alembic
-    data.setdefault("registry_root", "")
-    data["registry_root"] = str(root)
     _atomic_write(hp, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
@@ -3337,7 +3617,7 @@ def _touch_host(root: Path, info: Dict[str, Any]) -> None:
 # 渲染（profile.md 是「接手入口」，所以它必须能独立看懂）
 # --------------------------------------------------------------------------- #
 
-def _all_lines(path: Path) -> List[str]:
+def _all_lines(path: Path, *, strict=False) -> List[str]:
     """整文件读（只给 rebuild / show 这类显式、低频的命令用）。
 
     `_tail_lines` 的 96KB/尾部窗口是**热路径**的省法；一旦用它做「重建」，就等于
@@ -3345,35 +3625,49 @@ def _all_lines(path: Path) -> List[str]:
     老路径、首条时间会凭空消失。
     """
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8-sig", errors="strict" if strict else "replace",
+                  opener=checked_jsonl_opener) as f:
             return _split_lf(f.read())
     except Exception:
+        if strict:
+            raise
         return []
 
 
-def _events_of(pdir: Path, limit: int = 200, full: bool = False) -> List[Dict[str, Any]]:
+def _events_of(pdir: Path, limit: int = 200, full: bool = False, *, strict=False) -> List[Dict[str, Any]]:
     recs: List[Dict[str, Any]] = []
+    # 缓存只在一次读取内有效，后续调用仍会重新读取并检查所有历史事件。
+    seen = set()
     try:
-        for p in _event_files(pdir):
-            lines = _all_lines(p) if full else _tail_lines(p, limit)
+        for p in _event_files(pdir, strict=strict):
+            lines = _all_lines(p, strict=strict) if full else _tail_lines(p, limit)
             for ln in lines:
                 try:
-                    r = json.loads(ln)
-                except Exception:
+                    r = _policy._parse_row(ln)
+                except (ValueError, RecursionError):
+                    if strict:
+                        raise ValueError("invalid-event") from None
                     continue
+                if strict and not isinstance(r, dict):
+                    raise ValueError("invalid-event")
                 if isinstance(r, dict):
                     # 事件行是历史事实，磁盘上可能仍是旧版明文；读出来用于
                     # 渲染/重建之前先过一遍脱敏，派生视图才不会是脏的。
-                    recs.append(_redact_tree(r, _REDACT_LIMITS))
+                    recs.append(_redact_tree(r, _REDACT_LIMITS, _seen=seen))
     except Exception:
-        pass
+        if strict:
+            raise
     recs.sort(key=lambda r: _ts_key(r.get("at")))
     return recs if full else recs[-limit:]
 
 
 def _load_project_json(pdir: Path) -> Dict[str, Any]:
     try:
-        d = json.loads((pdir / "project.json").read_text(encoding="utf-8"))
+        path = pdir / "project.json"
+        if not path.exists():
+            path = pdir / "portable.json"
+        with open(path, "r", encoding="utf-8-sig", opener=checked_jsonl_opener) as stream:
+            d = _policy._parse_row(stream.read())
         return _sanitize_project_fields(d) if isinstance(d, dict) else {}
     except Exception:
         return {}
@@ -3414,13 +3708,19 @@ def _dedupe_points(values) -> List[str]:
     return out
 
 
-def _merge_facts(pdir: Path, full: bool = False) -> Dict[str, Any]:
+def _merge_facts(pdir: Path, full: bool = False, *, strict=False) -> Dict[str, Any]:
     """从事件流 + project.json 汇总出渲染所需的全部事实（事件优先，project.json 兜底）。"""
     pj = _load_project_json(pdir)
-    evs = _events_of(pdir, full=full)
+    evs = _events_of(pdir, full=full, strict=strict)
     names: List[str] = list(pj.get("names") or [])
     aliases: List[str] = list(pj.get("aliases") or [])
-    paths: List[str] = list(pj.get("paths") or [])
+    binding = _local_binding(pdir.name)
+    paths: List[str] = list(binding.get("paths") or [])
+    tops = list(binding.get("tops") or [])
+    if not paths and (not pj.get("hosts") or pj.get("hosts") == [host_key()]):
+        for prior in pj.get("paths") or []:
+            if prior and prior not in paths:
+                paths.append(prior)
     hosts: List[str] = list(pj.get("hosts") or [])
     points: List[str] = _dedupe_points(pj.get("key_points") or [])
     purpose = str(pj.get("purpose") or "")
@@ -3467,7 +3767,8 @@ def _merge_facts(pdir: Path, full: bool = False) -> Dict[str, Any]:
                 for x in v:
                     if x and x not in sink:
                         sink.append(x)
-        if e.get("path") and e["path"] not in paths:
+        if (e.get("path") and e["path"] not in paths
+                and (e.get("machine") or {}).get("host", host_key()) == host_key()):
             # 分发快照（.dist/snapshot）与私有库自身不是"项目的路径"：它们只是同一份
             # 内容经 junction 被别的 cwd 访问时被记下来的别名，收进 profile 的
             # 「其他路径」会让接手方以为存在第二个真实目录（复查实测踩到过）。
@@ -3497,7 +3798,7 @@ def _merge_facts(pdir: Path, full: bool = False) -> Dict[str, Any]:
         # 只在事件侧滤，历史脏值会一直留在 profile 的「其他路径」里（复查实测）。
         "paths": [p for p in paths
                   if ".dist\\" not in str(p).replace("/", "\\").lower()],
-        "hosts": hosts, "points": points[:8],
+        "hosts": hosts, "points": points[:8], "local_tops": tops,
         "purpose": (manual_purpose or latest_purpose or purpose), "identity_hint": identity_hint,
         # 来源一并给出：rebuild 必须能看出「这条是手写的」，否则它按快照里的
         # purpose_source 判非 manual，就会用 detect_project 的摘录把手工作用覆盖掉。
@@ -3508,9 +3809,9 @@ def _merge_facts(pdir: Path, full: bool = False) -> Dict[str, Any]:
     }
 
 
-def render_profile(pid: str, pdir: Path, full: bool = False) -> str:
+def render_profile(pid: str, pdir: Path, full: bool = False, *, local=False) -> str:
     f = _merge_facts(pdir, full=full)
-    top = (f["paths"] or [""])[0]
+    top = (f["paths"] or [""])[0] if local else ""
     display = (f["names"] or [pid])[0]
     lines: List[str] = []
     lines.append("# %s（`%s`）" % (display, pid))
@@ -3520,11 +3821,12 @@ def render_profile(pid: str, pdir: Path, full: bool = False) -> str:
     lines.append("")
     lines.append("| 项 | 值 |")
     lines.append("| --- | --- |")
-    lines.append("| 项目目录 | `%s` |" % (top or "未记录"))
-    for extra in f["paths"][1:4]:
-        lines.append("| 其他路径 | `%s` |" % extra)
-    lines.append("| 身份键 | `%s` |" % (f["pj"].get("identity") or ""))
-    repo = (f["pj"].get("repo") or {})
+    if local:
+        lines.append("| 项目目录 | `%s` |" % (top or "本机尚未登记"))
+        for extra in f["paths"][1:4]:
+            lines.append("| 其他路径 | `%s` |" % extra)
+    lines.append("| 身份键 | `project:%s` |" % pid)
+    repo = _portable_origin(f["pj"].get("repo") or {})
     lines.append("| Git 远端 | `%s` |" % (repo.get("remote") or "无（本地项目）"))
     lines.append("| 作用 | %s |" % (f["purpose"] or "**待补充**（用 event --purpose 写一句）")
                  .replace("|", "\\|"))
@@ -3534,7 +3836,8 @@ def render_profile(pid: str, pdir: Path, full: bool = False) -> str:
                                                   for k, v in sorted(f["stages"].items())) or "-"))
     if f["last_push"]:
         lines.append("| 已推送 | `%s` @ `%s`（%s） |" % (
-            f["last_push"].get("repo", "?"),
+            "本机远端" if _policy.local_locator(f["last_push"].get("repo"))
+            else f["last_push"].get("repo", "?"),
             (f["last_push"].get("commit") or "?")[:12],
             f["last_push"].get("at", "?")))
     else:
@@ -3611,36 +3914,38 @@ def _is_link_like(p: Path) -> bool:
 
 
 def _inside_root(p: Path) -> bool:
-    """路径包含性：任何写点都必须落在登记库根目录内。
-
-    为什么需要：`Path.is_dir()` **会跟随符号链接/junction**。若 `projects/<shard>/<pid>`
-    是指向库外的链接（同仓库同步到 Linux/macOS 端时符号链接会被真实还原），
-    `rebuild` 与 `register_event` 就会通过它写到库外。
-    """
-    if _is_link_like(p):
-        return False
+    """相对于已核验的登记根逐层确认，既不穿过外部链接也不重复接管内部别名。"""
     try:
-        return p.resolve().is_relative_to(registry_dir().resolve())
-    except Exception:
+        root = registry_dir()
+        current = root
+        for part in p.relative_to(root).parts:
+            if part == "..":
+                return False
+            current /= part
+            if _is_link_like(current):
+                return False
+        return True
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
 def _all_project_dirs() -> List[Path]:
     root = registry_dir() / "projects"
-    if not root.exists():
+    if _is_link_like(root) or not root.is_dir():
         return []
-    return sorted([p for p in root.glob("*/*") if p.is_dir() and _inside_root(p)])
+    return sorted(p for shard in root.iterdir() if not _is_link_like(shard) and shard.is_dir()
+                  for p in shard.iterdir() if not _is_link_like(p) and p.is_dir())
 
 
 def _read_jsonl_index(pattern: str, max_lines: int = 50000) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     idx = registry_dir() / "index"
-    if not idx.exists():
+    if _is_link_like(idx) or not idx.is_dir():
         return out
     for p in sorted(idx.glob(pattern)):
         for ln in _tail_lines(p, max_lines, max_bytes=8 * 1024 * 1024):
             try:
-                rec = json.loads(ln)
+                rec = _policy._parse_row(ln)
             except Exception:
                 continue
             if isinstance(rec, dict):
@@ -3684,7 +3989,7 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         pid = rec.get("pid")
         if not pid:
             continue
-        s = max(hit(rec.get("name")), hit(rec.get("path")))
+        s = max(hit(pid), hit(rec.get("name")), hit(rec.get("path")))
         if s:
             cur = scored.get(pid)
             if not cur or s > cur[0]:
@@ -3697,10 +4002,12 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
             pid = pj.get("pid") or pdir.name
             if pid in scored:
                 continue
-            s = 0
+            s = hit(pid)
+            binding = _local_binding(pid)
             for nm in (pj.get("names") or []) + (pj.get("aliases") or []):
                 s = max(s, hit(nm))
-            for pth in (pj.get("paths") or []) + (pj.get("tops") or []):
+            for pth in ((binding.get("paths") or []) + (binding.get("tops") or [])
+                        + (pj.get("paths") or []) + (pj.get("tops") or [])):
                 s = max(s, hit(pth))
             s = max(s, hit(pj.get("purpose")))
             if s:
@@ -3721,7 +4028,7 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
             "purpose": f["purpose"],
             "last_at": f["last_at"],
             "last_stage": (f["events"][-1].get("stage") if f["events"] else ""),
-            "profile": str(pdir / "profile.md"),
+            "profile": str(pdir / ("portable.json" if (pdir / "portable.json").exists() else "profile.md")),
         })
     rows.sort(key=lambda r: (-r["score"], -_ts_key(r["last_at"]), r["pid"]))
     return rows[:limit]
@@ -3730,13 +4037,20 @@ def find_projects(query: str, limit: int = 10) -> List[Dict[str, Any]]:
 def _find_pdir(pid: str) -> Optional[Path]:
     # pid 会被 `show --pid` 与跨机同步来的索引当作输入传进来（**不可信输入**）：
     # 校验成纯十六进制 10 位，否则 `glob("*/%s" % pid)` 里的 `..` 会把 pdir 抬到库外。
-    if not re.fullmatch(r"[0-9a-f]{10}", str(pid or "")):
+    if not isinstance(pid, str) or not re.fullmatch(r"[0-9a-f]{10}", pid):
         return None
     root = registry_dir() / "projects"
-    if not root.exists():
+    if _is_link_like(root) or not root.is_dir():
         return None
-    for p in root.glob("*/%s" % pid):
-        if p.is_dir() and _inside_root(p):
+    expected = root / pid[:2] / pid
+    if _inside_root(expected) and expected.is_dir():
+        return expected
+    # 少数旧库使用过不同的分片，仍允许按既有 PID 检索。
+    for folder in root.iterdir():
+        if folder.name == pid[:2] or _is_link_like(folder) or not folder.is_dir():
+            continue
+        p = folder / pid
+        if not _is_link_like(p) and p.is_dir():
             return p
     return None
 
@@ -3750,6 +4064,10 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
         cur = seen.get(pid)
         if not cur or str(rec.get("at", "")) > str(cur.get("at", "")):
             seen[pid] = rec
+    # 迁移摘要可以先于本机索引到达。另一台机器尚未登记时也能列出这些已知项目。
+    for folder in _all_project_dirs():
+        if folder.name not in seen and (folder / "portable.json").is_file():
+            seen[folder.name] = {}
     rows = []
     for pid, rec in seen.items():
         pdir = _find_pdir(pid)
@@ -3763,7 +4081,7 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
             "purpose": f["purpose"],
             "last_at": f["last_at"],
             "stages": f["stages"],
-            "profile": str(pdir / "profile.md"),
+            "profile": str(pdir / ("portable.json" if (pdir / "portable.json").exists() else "profile.md")),
         })
     rows.sort(key=lambda r: _ts_key(r["last_at"]), reverse=True)
     return rows[:limit] if limit else rows
@@ -3774,58 +4092,65 @@ def list_projects(limit: int = 30) -> List[Dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 
 def _scrub_one_event_file(p: Path) -> Tuple[int, int, bool]:
-    """清洗单个事件文件（调用方必须已持锁）。返回 (改动行数, 是否成功)。
-
-    写前再读一遍并比对哈希：期间有任何追加（包括不持锁的外部工具）就放弃替换，
-    计为失败——宁可这一轮不清，也不能把并发写入的新事件覆盖掉。
-    """
-    text = p.read_text(encoding="utf-8", errors="replace")
-    before = hashlib.sha1(text.encode("utf-8")).hexdigest()
-    # 只按 LF 切：`splitlines()` 会在 U+2028 / U+0085 处断行，把一条记录拆成两半。
-    lines = [ln for ln in text.split("\n") if ln != ""]
-    out: List[str] = []
-    changed = 0
-    bad = 0
-    for ln in lines:
-        try:
-            rec = json.loads(ln)
-        except Exception:
-            out.append(ln)      # 解析不了不猜，但必须计入失败
-            bad += 1
-            continue
-        new = json.dumps(_redact_tree(rec, _REDACT_LIMITS), ensure_ascii=False)
-        if new != ln:
-            changed += 1
-        out.append(new)
+    """持锁逐行处理。仅在确需更改时替换原件，坏行、空行和原换行字节全部保留。"""
+    if not _inside_root(p.parent):
+        raise OSError("registry-stream")
+    before = hashlib.sha256()
+    out: List[bytes] = []
+    changed = bad = 0
+    seen = set()
+    with open(p, "rb", opener=checked_jsonl_opener) as stream:
+        initial = os.fstat(stream.fileno())
+        for number, raw in enumerate(stream):
+            before.update(raw)
+            prefix = b"\xef\xbb\xbf" if number == 0 and raw.startswith(b"\xef\xbb\xbf") else b""
+            content = raw[len(prefix):]
+            if not content.strip():
+                out.append(raw)
+                continue
+            try:
+                row = _policy._parse_row(content.decode("utf-8"))
+                if not isinstance(row, dict):
+                    raise ValueError("invalid-event")
+                clean = _redact_tree(row, _REDACT_LIMITS, _seen=seen)
+                if clean != row:
+                    body = json.dumps(clean, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    ending = content[len(content.rstrip(b"\r\n")):]
+                    raw = prefix + body + ending
+                    changed += 1
+            except (ValueError, TypeError, RecursionError):
+                bad += 1
+            out.append(raw)
     if not changed:
         return 0, bad, True
-    body = "\n".join(out) + "\n"
-    # 先把清洗结果写进临时文件，再复核原文件哈希，最后一步只剩 os.replace：
-    # 「复核 → 替换」的窗口从「写完整份文件」缩到一次 rename。
-    tmp = p.with_name("%s.%d.%s.tmp" % (p.name, os.getpid(), uuid.uuid4().hex[:8]))
+
+    tmp = None
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(body)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except Exception:
-                pass
-        now = hashlib.sha1(p.read_text(encoding="utf-8", errors="replace")
-                           .encode("utf-8")).hexdigest()
-        if now != before:
-            return 0, bad, False    # 读完之后被追加过 → 放弃，绝不覆盖
-        os.replace(str(tmp), str(p))
+        with tempfile.NamedTemporaryFile(mode="wb", dir=p.parent, prefix=".registry-scrub-",
+                                         suffix=".tmp", delete=False) as target:
+            tmp = Path(target.name)
+            target.writelines(out)
+            target.flush()
+            os.fsync(target.fileno())
+        current = hashlib.sha256()
+        with open(p, "rb", opener=checked_jsonl_opener) as stream:
+            if not os.path.samestat(initial, os.fstat(stream.fileno())):
+                return 0, bad, False
+            for block in iter(lambda: stream.read(128 * 1024), b""):
+                current.update(block)
+        if current.digest() != before.digest() or not _inside_root(p.parent):
+            return 0, bad, False
+        os.replace(tmp, p)
         return changed, bad, True
-    except Exception as e:
-        _note_error("scrub(%s)" % p.name, e)
+    except OSError as exc:
+        _note_error("scrub", OSError(type(exc).__name__))
         return 0, bad, False
     finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except Exception:
-            pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                _note_error("scrub-cleanup", OSError(type(exc).__name__))
 
 
 def _scrub_event_files() -> Tuple[int, int]:
@@ -3858,96 +4183,138 @@ def _scrub_event_files() -> Tuple[int, int]:
     return rewritten, failed
 
 
-def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
-    """从事件流重算全部派生物：project.json / profile.md / 索引 / 总览。
+def _snapshot_bytes(pdir: Path) -> Optional[bytes]:
+    """备份和重建仅接受已有、可完整核实的普通单链接文件。"""
+    reason, raw = _policy._disk_bytes(pdir, "project.json")
+    if reason == "missing":
+        return None
+    if reason:
+        raise OSError("snapshot-" + reason)
+    return raw
 
-    这是「冲突善后」与「事实回填」的唯一入口：任何被 git 合并搞乱的视图，
-    跑一次 rebuild 就与事实流对齐。
 
-    `scrub_events=True` 额外把**历史事件行**按同一脱敏规则就地重写（保持行数与顺序、
-    坏行原样保留）。默认关闭：事件流是事实源，重写它必须由调用方显式选择。
-    """
-    root = registry_dir()
-    scrubbed, scrub_failed = _scrub_event_files() if scrub_events else (0, 0)
-    dirs = _all_project_dirs()
-    hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
-    projects: List[Dict[str, Any]] = []
+def _preserve_snapshot(root: Path, pid: str, raw: bytes) -> None:
+    """仅显式重建时保留损坏原件。相同 PID、相同内容重试不重复备份。"""
+    if not re.fullmatch("[0-9a-f]{10}", pid):
+        raise ValueError("snapshot-pid")
+    _prepare_local(root)
+    folder = root / ".local/recovery"
+    if not _inside_root(folder):
+        raise OSError("snapshot-recovery")
+    folder.mkdir(exist_ok=True)
+    digest = hashlib.sha256(raw).hexdigest()
+    target = folder / f"{pid}-{digest}.json"
+    if not os.path.lexists(target):
+        _install_bytes_once(target, raw)
+    reason, saved = _policy._disk_bytes(root, target.relative_to(root).as_posix())
+    if reason or saved != raw:
+        raise OSError("snapshot-backup")
 
-    for pdir in dirs:
-        # 重建必须读**全量**事件：`_events_of` 默认只回最后 200 条，用它重建就等于
-        # 宣称「事件流是唯一事实源」却只从尾部恢复 —— 超过 200 条的老名字/老路径/
-        # 首条时间会凭空消失。
-        f = _merge_facts(pdir, full=True)
-        pid = f["pj"].get("pid") or pdir.name
-        pj = {
-            "v": SCHEMA_VERSION,
-            "pid": pid,
-            "identity": f["pj"].get("identity") or f.get("identity_hint") or "",
-            "slug": f["pj"].get("slug") or sanitize_slug((f["names"] or ["project"])[0]),
-            "names": f["names"],
-            "aliases": [a for a in f["aliases"] if a not in f["names"]],
-            "purpose": f["purpose"],
-            # 来源跟着**事实源**走，不只看快照：事件流里标了 manual 时，即便
-            # project.json 的 purpose_source 被合并冲突/旧版本写坏，也要认回手工作用。
-            # 否则下面那段「非 manual 就用 detect_project 重算」会拿 README 摘录
-            # 把用户写的一句话覆盖掉（复查实测的退化路径）。
-            "purpose_source": (f.get("purpose_source")
-                               or f["pj"].get("purpose_source") or "auto"),
-            "key_points": f["points"],
-            "paths": [p for p in f["paths"] if p],
-            "tops": [t for t in (f["pj"].get("tops") or []) if t],
-            "hosts": f["hosts"],
-            "repo": f["pj"].get("repo") or {},
-            "stages": f["stages"],
-            "first_at": f["first_at"],
-            "last_at": f["last_at"],
-            "last_push": f["last_push"],
-            "last_nm": f["last_nm"],
-        }
-        # 派生字段跟着启发式走：README 解析规则改好之后 rebuild 应当把它重算一遍；
-        # 手工写的（purpose_source=manual）永不覆盖。否则首版把 `>` 引用块当简介的
-        # 脏值会永久留在登记库里（首版实测就踩了）。
-        if pj.get("purpose_source") != "manual":
-            top = (pj.get("tops") or pj.get("paths") or [""])[0]
-            if top and Path(top).is_dir():
-                _fresh = detect_project(top)
-                if _fresh.get("purpose"):
-                    pj["purpose"] = _fresh["purpose"]
-                if _fresh.get("key_points"):
-                    pj["key_points"] = list(_fresh["key_points"])
-        # rebuilt_at 只在内容真的变了才更新：否则每次 rebuild 都产生一份无意义 diff，
-        # 与「派生视图不该给跨端私有库添噪音」的初衷冲突。
-        _prev_built = ""
-        _prev_body: Dict[str, Any] = {}
+
+def _rebuild_project(root: Path, pdir: Path):
+    """调用方持有此项目锁。外部编辑或备份失败时放弃替换，其他项目仍可重建。"""
+    if not _inside_root(pdir):
+        raise OSError("registry-directory")
+    raw = _snapshot_bytes(pdir)
+    portable = pdir / "portable.json"
+    if os.path.lexists(portable) and not _policy.valid_portable_record(_doc(portable), pdir.name):
+        raise ValueError("portable-format")
+    previous = {}
+    damaged = False
+    if raw is not None:
         try:
-            _prev_raw = (pdir / "project.json").read_text(encoding="utf-8")
-            _prev_body = json.loads(_prev_raw) or {}
-            if isinstance(_prev_body, dict):
-                _prev_built = str(_prev_body.pop("rebuilt_at", "") or "")
-            else:
-                _prev_body = {}
-        except Exception:
-            _prev_body = {}
-        _now_body = {k: v for k, v in pj.items() if k != "rebuilt_at"}
-        pj["rebuilt_at"] = _prev_built if (_prev_body and _prev_body == _now_body) else now_iso()
-        pj = _sanitize_project_fields(pj)
-        _atomic_write(pdir / "project.json", json.dumps(pj, ensure_ascii=False, indent=2) + "\n")
-        _atomic_write(pdir / "profile.md", render_profile(pid, pdir, full=True))
-        projects.append(pj)
+            previous = _policy._parse_row(raw.decode("utf-8-sig"))
+            if not isinstance(previous, dict):
+                raise ValueError("snapshot-format")
+        except (ValueError, RecursionError):
+            damaged = True
+            previous = {}
+    f = _merge_facts(pdir, full=True, strict=True)
+    pid = f["pj"].get("pid") or pdir.name
+    pj = {
+        "v": SCHEMA_VERSION,
+        "pid": pid,
+        "identity": "project:" + pid,
+        "slug": f["pj"].get("slug") or sanitize_slug((f["names"] or ["project"])[0]),
+        "names": f["names"],
+        "aliases": [a for a in f["aliases"] if a not in f["names"]],
+        "purpose": f["purpose"],
+        # 来源跟着**事实源**走，不只看快照：事件流里标了 manual 时，即便
+        # project.json 的 purpose_source 被合并冲突/旧版本写坏，也要认回手工作用。
+        # 否则下面那段「非 manual 就用 detect_project 重算」会拿 README 摘录
+        # 把用户写的一句话覆盖掉（复查实测的退化路径）。
+        "purpose_source": (f.get("purpose_source")
+                           or f["pj"].get("purpose_source") or "auto"),
+        "key_points": f["points"],
+        "hosts": f["hosts"],
+        "repo": _portable_origin(f["pj"].get("repo") or {}),
+        "stages": f["stages"],
+        "first_at": f["first_at"],
+        "last_at": f["last_at"],
+        "last_push": f["last_push"],
+        "last_nm": f["last_nm"],
+    }
+    # 派生字段跟着启发式走：README 解析规则改好之后 rebuild 应当把它重算一遍；
+    # 手工写的（purpose_source=manual）永不覆盖。否则首版把 `>` 引用块当简介的
+    # 脏值会永久留在登记库里（首版实测就踩了）。
+    if pj.get("purpose_source") != "manual":
+        top = (f.get("local_tops") or [""])[0]
+        if top and Path(top).is_dir():
+            _fresh = detect_project(top)
+            if _fresh.get("purpose"):
+                pj["purpose"] = _fresh["purpose"]
+            if _fresh.get("key_points"):
+                pj["key_points"] = list(_fresh["key_points"])
+    if pid != pdir.name:
+        raise ValueError("snapshot-identity")
+    # rebuilt_at 只在实际派生内容变化时推进。
+    built_at = str(previous.pop("rebuilt_at", "") or "")
+    pj = _sanitize_project_fields(pj)
+    pj["rebuilt_at"] = built_at if previous and previous == pj else now_iso()
+    legacy = _policy.legacy_registry_record(f["pj"]) or (pdir / "portable.json").exists()
+    if legacy:
+        if damaged:
+            raise ValueError("snapshot-with-portable")
+        return pj, False
+    keep_profile = _legacy_view(pdir / "profile.md", strict=True)
+    if damaged:
+        if not f["events"]:
+            raise ValueError("snapshot-no-events")
+        _preserve_snapshot(root, pid, raw)
+    if _snapshot_bytes(pdir) != raw:
+        raise OSError("snapshot-changed")
+    if not _atomic_write(pdir / "project.json", json.dumps(pj, ensure_ascii=False, indent=2) + "\n"):
+        raise OSError("snapshot-write")
+    if not keep_profile:
+        if not _atomic_write(pdir / "profile.md", render_profile(pid, pdir, full=True)):
+            raise OSError("profile-write")
+    return pj, damaged
 
-        # 同一项目可能有多个事件文件（根目录在写的 + history/ 已轮转的），
-        # 按 pid 去重，否则索引里会出现同一项目的多行。
-        for p in _event_files(pdir):
-            bucket = hosts_seen.setdefault(_host_of_event_file(p), {})
-            bucket[pid] = pj
 
-    # 索引按主机重建：**每台机器只重建自己那份**。
-    #
-    # 之前会遍历所有 host 并覆写 `index/*-<other_host>.jsonl`，写进去的还是跨机共享的
-    # paths[0] 与全量别名 —— 两台机器各跑一次 rebuild，这些文件内容就不同，git 里
-    # 必然冲突，正好破坏「一机一文件」这条约束。他机索引由他机自己 rebuild。
+def _index_state(root: Path):
+    """记录本机索引版本。收集项目期间有并发登记时，放弃覆盖新索引。"""
+    folder = root / "index"
+    if not _inside_root(folder):
+        raise OSError("registry-index")
+    paths = ["summary.md", "summary-v2.md"]
+    for stream in (host_key(), "v2+" + host_key()):
+        paths.extend((f"aliases-{stream}.jsonl", f"projects-{stream}.jsonl"))
+    result = {}
+    for name in paths:
+        try:
+            st = (folder / name).lstat()
+        except FileNotFoundError:
+            continue
+        if _policy._link(st) or st.st_nlink != 1:
+            raise OSError("registry-index")
+        result[name] = (st.st_ino, st.st_size, st.st_mtime_ns)
+    return result
+
+
+def _index_views(root, projects, hosts_seen, locations):
+    """其他机器的索引保持原样。先构造全部视图，再短暂持锁安装。"""
     idx = root / "index"
-    idx.mkdir(parents=True, exist_ok=True)
+    output = {}
     mine = host_key()
     for h, pid_map in hosts_seen.items():
         if h != mine:
@@ -3955,7 +4322,7 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
         ev = []
         al = []
         for pid, pj in pid_map.items():
-            pdir = _find_pdir(pid)
+            pdir = locations.get(pid)
             if pdir is None:
                 continue
             # `at` 取该主机全部事件文件里最新的一条（轮转后根目录文件可能为空）。
@@ -3965,26 +4332,65 @@ def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
                     continue
                 for ln in _tail_lines(p, 1):
                     try:
-                        at = str(json.loads(ln).get("at", ""))
+                        at = str(_policy._parse_row(ln).get("at", ""))
                     except Exception:
                         at = ""
                     if _ts_key(at) > _ts_key(last):
                         last = at
             ev.append({"at": last, "pid": pid,
                        "shard": pid[:2],
-                       "path": (pj["paths"] or [""])[0], "name": (pj["names"] or [""])[0]})
+                       "name": _portable_name((pj["names"] or [""])[0])})
             for a in list(pj["names"]) + list(pj["aliases"]):
                 if a:
-                    al.append({"at": last, "pid": pid, "alias": a,
-                               "alias_norm": a.lower()})
-        _atomic_write(idx / ("projects-%s.jsonl" % h),
-                      "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in ev))
-        _atomic_write(idx / ("aliases-%s.jsonl" % h),
-                      "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in al))
+                    short = _portable_name(a)
+                    al.append({"at": last, "pid": pid, "alias": short,
+                               "alias_norm": short.lower()})
+        project_index, alias_index = _index_paths(root, h)
+        output[project_index] = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in ev)
+        output[alias_index] = "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in al)
+    summary = "summary-v2.md" if _legacy_view(idx / "summary.md", strict=True) else "summary.md"
+    output[idx / summary] = render_summary(projects)
+    return output
 
-    _atomic_write(idx / "summary.md", render_summary(projects))
-    return {"projects": len(projects), "hosts": sorted(hosts_seen.keys()),
-            "scrubbed_events": scrubbed, "scrub_failed": scrub_failed}
+
+def rebuild(scrub_events: bool = False) -> Dict[str, Any]:
+    """显式重建快照、摘要和本机索引。历史事件仅在另行要求时清洗。"""
+    scrubbed, scrub_failed = _scrub_event_files() if scrub_events else (0, 0)
+    result = {"projects": 0, "hosts": [], "scrubbed_events": scrubbed,
+              "scrub_failed": scrub_failed, "recovered_snapshots": 0, "failed": scrub_failed}
+    hosts_seen: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    projects, locations = [], {}
+    errors = (OSError, RuntimeError, ValueError, TypeError, _policy.PolicyError)
+    try:
+        root = registry_dir()
+        if not _inside_root(root / "projects"):
+            raise OSError("registry-projects")
+        initial = _index_state(root)
+        for pdir in _all_project_dirs():
+            try:
+                with _FileLock(pdir / "project.json", timeout=10.0):
+                    pj, recovered = _rebuild_project(root, pdir)
+                    result["recovered_snapshots"] += int(recovered)
+                    locations[pdir.name] = pdir
+                    projects.append(pj)
+                    for path in _event_files(pdir, strict=True):
+                        bucket = hosts_seen.setdefault(_host_of_event_file(path), {})
+                        bucket[pdir.name] = pj
+            except errors:
+                result["failed"] += 1
+        # 不能把部分重建的视图覆盖到一份完整索引上。
+        if not result["failed"]:
+            output = _index_views(root, projects, hosts_seen, locations)
+            with _registry_lock():
+                if _index_state(root) != initial:
+                    raise OSError("registry-index-changed")
+                for path, text in output.items():
+                    if not _atomic_write(path, text):
+                        result["failed"] += 1
+    except errors:
+        result["failed"] += 1
+    result.update(projects=len(projects), hosts=sorted(hosts_seen))
+    return result
 
 
 def render_summary(projects: List[Dict[str, Any]]) -> str:
@@ -3996,7 +4402,7 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
         return "\n".join(lines) + "\n"
     # 列名必须与取数口径一致：这一列取的是「出现次数最多的阶段」（见下面的
     # sorted(..., -kv[1])），原来标成「最后阶段」会让读者把它当成时间线上的最后一环。
-    lines.append("| 项目 | 目录 | 作用 | 阶段(最多) | 最后活跃 |")
+    lines.append("| 项目 | PID | 作用 | 阶段(最多) | 最后活跃 |")
     lines.append("| --- | --- | --- | --- | --- |")
     rows = sorted(projects, key=lambda p: _ts_key(p.get("last_at")), reverse=True)
     for pj in rows[:300]:
@@ -4014,7 +4420,7 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
         # 与 purpose 同理：阶段名也是渲染入口，未清洗的字典里它同样可能是自由文本。
         last_stage = _redact(str(last_stage), 120)
         lines.append("| %s | `%s` | %s | `%s` | %s |" % (
-            name, _redact(str((pj.get("paths") or [""])[0]), 400), purpose, last_stage,
+            _portable_name(name), _redact(str(pj.get("pid") or ""), 40), purpose, last_stage,
             _redact(str(pj.get("last_at", "")), 40)))
     if len(rows) > 300:
         lines.append("")
@@ -4022,88 +4428,370 @@ def render_summary(projects: List[Dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _verified_receipt(pdir: Path, expected: str, pushed: Dict[str, Any],
+                      update_profile: bool, written_profiles=None) -> bool:
+    """仅按实际提交过的本机事件流写回执。核对和追加之间不能轮转或插入新事件。"""
+    if not is_enabled() or not re.fullmatch("[0-9a-f]{64}", expected):
+        return False
+    if __package__:
+        from . import private_sync_policy as policy
+    else:
+        import private_sync_policy as policy
+
+    with _FileLock(pdir / "project.json", timeout=10.0):
+        path = receipt_event_path(pdir)
+        root = registry_dir().parent
+        relative = path.relative_to(root).as_posix()
+        event = _redact_tree({
+            "v": SCHEMA_VERSION, "at": now_iso(), "stage": "push", "pid": pdir.name,
+            "machine": _portable_machine(), "actor": "sync_evolution", "result": "pushed",
+            "pushed": pushed,
+        }, _REDACT_LIMITS)
+        with _registry_lock():
+            reason, data = policy._disk_bytes(root, relative)
+            if reason or policy._last_event_fingerprint(data) != expected:
+                return False
+            if not _append_line_locked(path, json.dumps(event, ensure_ascii=False) + "\n"):
+                return False
+        if (update_profile and not (pdir / "portable.json").exists()
+                and not _legacy_view(pdir / "profile.md")
+                and not _policy.legacy_registry_record(_load_project_json(pdir))):
+            if not _atomic_write(pdir / "profile.md", render_profile(pdir.name, pdir)):
+                return False
+            if written_profiles is not None:
+                written_profiles.append(pdir.name)
+        return True
+
+
+def _manual_receipt_due(files: List[Path], last_at: str, until: str) -> bool:
+    """人工回填兼容秒级旧记录。以追加顺序区分同秒回执前后的事件。"""
+    lower, upper = _ts_key(last_at), _ts_key(until)
+    if upper < lower:
+        return False
+
+    covered = 0.0
+    for path in sorted(files, key=_stream_order, reverse=True):
+        for line in reversed(_tail_lines(path, 500)):
+            try:
+                event = _policy._parse_row(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            stamp = _ts_key(event.get("at"))
+            if event.get("stage") == "push":
+                pushed = event.get("pushed")
+                cutoff = _ts_key(pushed.get("at")) if isinstance(pushed, dict) else 0.0
+                covered = max(covered, cutoff or stamp)
+            elif lower <= stamp <= upper and stamp > covered:
+                return True
+    return False
+
+
+def _receipt_projects(root: Path, submitted_events) -> List[Path]:
+    """自动回执仅定位本轮提交过的本机活动流。人工回填仍按水位扫描已知项目。"""
+    if submitted_events is None:
+        return _all_project_dirs()
+    host = host_key()
+    names = {f"events-{host}.jsonl", f"events-v2+{host}.jsonl"}
+    pending = set()
+    for relative, digest in submitted_events.items():
+        if (digest is None or not isinstance(relative, str)
+                or not _policy._ACTIVE_EVENT.fullmatch(relative)):
+            continue
+        name, _, shard, pid, stream = relative.split("/")
+        if name != root.name or stream not in names:
+            continue
+        pdir = root / "projects" / shard / pid
+        if _inside_root(pdir) and pdir.is_dir():
+            pending.add(pdir)
+    return sorted(pending)
+
+
+def _push_cursor(path: Path) -> Tuple[dict, Optional[bytes]]:
+    """水位在每台机器独立维护。只把真正缺失视为首次运行。"""
+    reason, raw = _policy._disk_bytes(path.parent, path.name)
+    if reason == "missing":
+        return {}, None
+    if reason:
+        raise OSError("push-cursor-unavailable")
+    data = _policy._parse_row(raw)
+    if not isinstance(data, dict) or not isinstance(data.get("last_at"), str):
+        raise ValueError("invalid-push-cursor")
+    _parse_timestamp(data["last_at"])
+    return data, hashlib.sha256(raw).digest()
+
+
+def _record_push(pdir: Path, root: Path, info: dict, t0: str, last_at: str,
+                 submitted_events, protected, profiles) -> Optional[bool]:
+    """返回写入结果。None 表示本轮没有要追加的事件。"""
+    if submitted_events is not None:
+        prefix = pdir.relative_to(root.parent).as_posix() + "/"
+        active = prefix + receipt_event_path(pdir).name
+        expected = submitted_events.get(active)
+        if expected is None:
+            return None
+        if active in protected:
+            return False
+        return _verified_receipt(pdir, expected, dict(info, at=t0),
+                                 prefix + "profile.md" not in protected, profiles)
+    mine = [p for p in _event_files(pdir) if _host_of_event_file(p) == host_key()]
+    if not mine or not _manual_receipt_due(mine, last_at, t0):
+        return None
+    # 直接复用 PID，避免把其他机器的历史路径误识别成本地的新项目。
+    facts = _merge_facts(pdir)
+    base = (facts["paths"] or [""])[0]
+    return register_event(
+        "push", project={"path": base, "top": base, "name": (facts["names"] or [""])[0],
+                         "purpose": "", "key_points": []},
+        force_pid=(pdir.name, pdir.parent.name), actor="sync_evolution", result="pushed",
+        pushed=dict(info, at=t0))
+
+
 def flush_push(repo: str = "", branch: str = "", commit: str = "",
-               until: str = "") -> Dict[str, Any]:
-    """把「自上次推送水位以来有变动的项目」各补一条 stage=push 事件。
-
-    由 sync_evolution 推送成功后调用。水位存 `.push-<host>.json`（git 排除）：
-    它是**每台机器各自的游标**，跨端同步只会互相覆盖。
-    """
-    root = registry_dir()
-    state_p = root / (".push-%s.json" % host_key())
-    last_at = ""
-    try:
-        if state_p.exists():
-            last_at = str(json.loads(state_p.read_text(encoding="utf-8")).get("last_at") or "")
-    except Exception:
-        last_at = ""
-
-    # `until` = 本次推送**暂存完成**的时刻（由 sync_evolution 传入）。只给「暂存之前
-    # 就已存在」的事件盖已推送回执：否则 git add 之后并发写进来的事件会被错误地标成
-    # 「已推送」——那比漏记更坏，它让云端事实看起来比实际更完整。
+               until: str = "", *, submitted_events: Optional[Dict[str, str]] = None,
+               protected=()) -> Dict[str, Any]:
+    """只给本次已提交的项目追加回执。人工回填按本机时间水位和追加顺序去重。"""
+    repo = "本机远端" if _policy.local_locator(repo) else _redact(_scrub_url(repo), 400)
+    commit = _safe_commit_id(commit)
+    report = {"pushed_projects": 0, "pids": [], "repo": repo, "commit": commit, "incomplete": False}
+    if submitted_events is not None:
+        report["profiles"] = []
+    # 只回填暂存时刻之前的事件。保留旧版调用者可识别的错误字段。
     t0 = until or now_iso()
-    repo = _redact(_scrub_url(repo), 400)   # URL 自己也可能带 userinfo/query 凭据
-    commit = _safe_commit_id(commit)        # 只认 hex，杜绝把任意文本写进回执
-    if until:
-        try:
-            datetime.fromisoformat(str(until))
-        except Exception:
-            # 水位里存的是时间戳；`until` 是调用方自由文本，必须校验后再落盘，
-            # 否则 `flush_push(until="password=DEMO")` 会把凭据写进 .push-*.json。
-            return {"pushed_projects": 0, "pids": [], "repo": repo,
-                    "commit": commit, "incomplete": True,
-                    "error": "invalid until"}
-    touched: List[str] = []
-    failed = False
-    for pdir in _all_project_dirs():
-        mine = [p for p in _event_files(pdir) if _host_of_event_file(p) == host_key()]
-        if not mine:
-            continue
-        fresh = False
-        for ev_p in mine:
-            for ln in _tail_lines(ev_p, 500):
+    try:
+        if not isinstance(t0, str):
+            raise ValueError
+        _parse_timestamp(t0)
+    except ValueError:
+        return dict(report, incomplete=True, error="invalid until")
+    try:
+        root = registry_dir()
+        projects = _receipt_projects(root, submitted_events)
+        if submitted_events is not None and not projects:
+            return report
+        path = root / (".push-%s.json" % host_key())
+        # 同机回填先于项目锁和登记库锁，避免两个客户端同时认定某条事件尚未回填。
+        with _FileLock(path, timeout=10.0):
+            try:
+                state, signature = _push_cursor(path)
+            except (OSError, ValueError, RecursionError):
+                return dict(report, incomplete=True, error="invalid-push-cursor")
+            last_at = state.get("last_at", "")
+            info = {"repo": repo, "branch": branch, "commit": commit}
+            for pdir in projects:
                 try:
-                    r = json.loads(ln)
-                except Exception:
-                    continue
-                if (_ts_key(r.get("at")) > _ts_key(last_at)
-                        and _ts_key(r.get("at")) <= _ts_key(t0)
-                        and r.get("stage") != "push"):
-                    fresh = True
-                    break
-            if fresh:
-                break
-        if not fresh:
+                    written = _record_push(pdir, root, info, t0, last_at, submitted_events,
+                                           protected, report.get("profiles"))
+                except (OSError, ValueError, RuntimeError):
+                    written = False
+                if written is False:
+                    report["incomplete"] = True
+                elif written:
+                    report["pids"].append(pdir.name)
+                    report["pushed_projects"] += 1
+            if (not report["incomplete"] and (submitted_events is None or report["pids"])
+                    and _ts_key(t0) >= _ts_key(last_at)):
+                if _push_cursor(path)[1] != signature:
+                    return dict(report, incomplete=True, error="push-cursor-changed")
+                updated = dict(state, last_at=t0, repo=repo, commit=commit)
+                if state != updated and not _atomic_write(
+                        path, json.dumps(updated, ensure_ascii=False, indent=2, allow_nan=False) + "\n"):
+                    return dict(report, incomplete=True, error="push-cursor-write")
+    except (OSError, ValueError, RuntimeError):
+        return dict(report, incomplete=True, error="receipt-unavailable")
+    return report
+
+
+def _portable_snapshot(pid, record):
+    """跨机副本只含稳定 PID 与短名。不从旧快照复制路径、自由正文或未知扩展。"""
+    def labels(key):
+        values = record.get(key) or []
+        if not isinstance(values, list) or not all(isinstance(x, str) for x in values):
+            raise ValueError("invalid-labels")
+        return list(dict.fromkeys(_portable_name(x) for x in values if x.strip()
+                                  and not _policy.local_locator(x)))[:64]
+
+    names = labels("names") or [pid]
+    return {"v": 1, "pid": pid, "identity": "project:" + pid,
+            "slug": sanitize_slug(names[0]), "names": names, "aliases": labels("aliases")}
+
+
+def _legacy_binding(pdir, record):
+    """只导入能归属于这台机器的旧定位，不把其他设备的目录当成本机目录。"""
+    pid = pdir.name
+    result = _binding_record(pid, {})
+    host = host_key()
+    activity = pdir / ("events-%s.jsonl" % host)
+    if not _is_link_like(activity) and activity.is_file() and activity.stat().st_nlink == 1:
+        for line in _tail_lines(activity, 100):
+            try:
+                item = _policy._parse_row(line)
+            except ValueError:
+                continue
+            if (isinstance(item, dict) and item.get("pid") == pid
+                    and isinstance(item.get("machine"), dict) and item["machine"].get("host") == host):
+                result = _binding_record(pid, item, result)
+    if record.get("hosts") == [host]:
+        for key in ("paths", "tops"):
+            items = record.get(key) or []
+            if not isinstance(items, list):
+                raise ValueError("invalid-path-list")
+            for value in items:
+                if (isinstance(value, str) and value and _redact(value) == value
+                        and value not in result[key]):
+                    result[key].append(value)
+    for key in ("paths", "tops"):
+        result[key] = [p for p in result[key] if _policy.local_locator(p)
+                       and not p.lower().startswith(("//", "\\\\", "file:", "../", "..\\"))]
+    return result if result["paths"] or result["tops"] else {}
+
+
+def _install_bytes_once(path: Path, raw: bytes) -> None:
+    """同目录完整构造后发布，已有目标一律不替换。"""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".registry-",
+                                         suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _install_once(path: Path, data: dict) -> None:
+    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _install_bytes_once(path, raw)
+
+
+def _migration_status(root, pid):
+    """仅检查项目和本机映射的暂存、冲突与已跟踪的手动编辑。"""
+    if not _policy._check_root(root.parent):
+        return None, set()
+    if _policy._ongoing_operation(root.parent):
+        return "git-operation", set()
+    plan = _policy.Plan(_policy.Scope())
+    prefix = root.name + "/"
+    project = prefix + "projects"
+    binding = prefix + ".local/projects"
+    if pid:
+        project += "/" + pid[:2] + "/" + pid
+        binding += "/" + pid + ".json"
+    changes = _policy._status_paths(root.parent, plan, project, binding)
+    if plan.conflicts or plan.branch != "main":
+        return "git-conflict-or-branch", set()
+    protected = set()
+    for rel, (flags, _) in changes.items():
+        parts = rel[len(prefix):].split("/")
+        if len(parts) < 3:
             continue
-        # 用**已知 pid** 回填，不按历史路径重新识别：paths[0] 可能是另一台机器的路径，
-        # 重新识别会 (a) 记到别的项目上，或 (b) 在本机凭空多出一个内容重复的项目目录。
-        f = _merge_facts(pdir)
-        base = (f["paths"] or [""])[0]
-        ok = register_event(
-            "push",
-            project={"path": base, "top": base, "name": (f["names"] or [""])[0],
-                     "purpose": "", "key_points": []},
-            force_pid=(pdir.name, pdir.parent.name),
-            actor="sync_evolution", result="pushed",
-            pushed={"repo": repo, "branch": branch, "commit": commit, "at": t0},
-        )
-        if ok:
-            touched.append(pdir.name)
+        if parts[:2] == [".local", "projects"]:
+            affected = parts[2].removesuffix(".json")
+        elif parts[0] == "projects":
+            affected = parts[2]
         else:
-            failed = True
-    # 有项目回填失败就**不动水位**：否则这一批的推送回执永久丢失，且没有任何信号
-    # （profile 会永远停在「尚未推送」，与事实相反）。
-    if not failed:
-        _atomic_write(state_p, json.dumps({"last_at": t0, "repo": repo, "commit": commit},
-                                          ensure_ascii=False, indent=2) + "\n")
-    return {"pushed_projects": len(touched), "pids": touched, "repo": repo,
-            "commit": commit, "incomplete": failed}
+            continue
+        if _policy._staged(flags) or (flags != "??" and parts[-1] in ("project.json", "portable.json")):
+            protected.add(affected)
+    return None, protected
+
+
+def _migrate_project(pdir: Path, apply=False) -> dict:
+    pid = pdir.name
+    report = {"pid": pid, "state": "current", "legacy": False, "add_binding": False,
+              "add_snapshot": False, "written": 0}
+    try:
+        source = pdir / "project.json"
+        record = _doc(source)
+        if record is None or not _policy.legacy_registry_record(record):
+            return report
+        report["legacy"] = True
+        if record.get("pid") != pid or record.get("v", 1) != 1:
+            raise ValueError("source-identity")
+        target = pdir / "portable.json"
+        existing = _doc(target)
+        portable = _portable_snapshot(pid, record) if existing is None else existing
+        rel = "registry/projects/%s/%s/portable.json" % (pid[:2], pid)
+        payload = json.dumps(portable, ensure_ascii=False).encode("utf-8")
+        if _policy.payload_reason(rel, payload):
+            report["state"] = "metadata-conflict" if existing is not None else "review-labels"
+            return report
+        known = _read_binding(pid)
+        binding = {} if known else _legacy_binding(pdir, record)
+        report.update(add_binding=bool(binding), add_snapshot=existing is None,
+                      local_bound=bool(known or binding))
+        if not binding and existing is not None:
+            report["state"] = "preserved"
+            return report
+        report["state"] = "ready"
+        if not apply:
+            return report
+        # 所有源文件仍留在原位。若中间中断，重跑只补缺失的副本。
+        if _doc(source) != record or _doc(target) != existing or _read_binding(pid) != known:
+            report["state"] = "changed"
+            return report
+        if binding:
+            _prepare_local(registry_dir())
+            _install_once(_binding_file(pid), binding)
+            report["written"] += 1
+        if existing is None:
+            _install_once(target, portable)
+            report["written"] += 1
+        report["state"] = "created"
+    except (OSError, ValueError, TypeError, RecursionError):
+        report["state"] = "partial" if report["written"] else "invalid-or-unavailable"
+    return report
+
+
+def migrate_paths(pid: str = "", *, apply: bool = False) -> dict:
+    """默认只读。显式逐 PID 生成可移植短名和本机映射，不更改来源、索引或 Git 历史。"""
+    result = {"ok": False, "apply": apply, "projects": [], "written": 0}
+    if (pid and not re.fullmatch("[a-f0-9]{10}", pid)) or (apply and not pid):
+        return dict(result, error="pid-required")
+    try:
+        root = registry_dir()
+        if _is_link_like(root) or _is_link_like(root / "projects"):
+            return dict(result, error="registry-unavailable")
+        targets = [_find_pdir(pid)] if pid else _all_project_dirs()
+        if pid and targets == [None]:
+            return dict(result, error="not-registered")
+        with (_policy.repository_lock(root.parent) if apply else nullcontext()), \
+                (_registry_lock() if apply else nullcontext()):
+            issue, held = _migration_status(root, pid) if targets else (None, set())
+            if issue:
+                return dict(result, error=issue)
+            for folder in targets:
+                ident = folder.name
+                if (not re.fullmatch("[a-f0-9]{10}", ident) or folder.parent.name != ident[:2]
+                        or _is_link_like(folder.parent) or not _inside_root(folder)):
+                    return dict(result, error="project-unavailable")
+                if ident in held:
+                    report = {"pid": ident, "state": "user-changes", "written": 0}
+                else:
+                    report = _migrate_project(folder, apply=apply)
+                result["written"] += report["written"]
+                if pid or report["state"] != "current":
+                    result["projects"].append(report)
+    except (OSError, ValueError, RuntimeError, _policy.PolicyError):
+        return dict(result, error="registry-unavailable")
+    safe = {"current", "ready", "created", "preserved"}
+    result["blocked"] = sum(p["state"] not in safe for p in result["projects"])
+    result["ready"] = sum(p["state"] == "ready" for p in result["projects"])
+    result["ok"] = not (apply and result["blocked"])
+    return result
 
 
 def _gitignore_report(msgs: List[str]) -> bool:
     """私有库 .gitignore 的成对性：该提交的要提交，该排除的要排除。"""
     ok = True
-    gi = EVOLUTION_DIR / ".gitignore"
+    gi = registry_dir().parent / ".gitignore"
+    if _is_link_like(gi):
+        msgs.append("[WARN] 跳过指向其他位置的私有库 .gitignore")
+        return ok
     if not gi.exists():
         msgs.append("[WARN] 找不到 .evolution/.gitignore")
         return ok
@@ -4117,49 +4805,82 @@ def _gitignore_report(msgs: List[str]) -> bool:
     elif "registry/.push-*.json" not in txt:
         msgs.append("[WARN] .gitignore 未排除推送水位 registry/.push-*.json（每机不同，应排除）")
     else:
-        msgs.append("gitignore         : 登记库会提交，推送水位已排除")
+        msgs.append("gitignore         : 已排除推送水位，提交仍须经过私有同步规则")
+    if "registry/.local/" not in txt:
+        msgs.append("[WARN] 顶层 .gitignore 未列出 registry/.local/。本机映射始终排除在自动同步外。")
     return ok
 
 
-def doctor() -> Tuple[bool, List[str]]:
-    """体检：开关/落点/权限/事件与视图是否一致/失败留痕/私有库是否忽略了登记库。"""
-    msgs: List[str] = []
-    ok = True
+def doctor(*, probe_write: bool = False) -> Tuple[bool, List[str]]:
+    """默认不改动文件。显式 --probe-write 才用独占随机临时文件检查写入。"""
+    try:
+        return _doctor(probe_write)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return False, ["[FAIL] 登记库不可访问（%s）。请检查目录和权限。" % type(exc).__name__]
 
+
+def _doctor(probe_write: bool) -> Tuple[bool, List[str]]:
     root = registry_dir()
-    msgs.append("registry_dir      : %s" % root)
-    msgs.append("enabled           : %s" % is_enabled())
-    msgs.append("host              : %s" % host_key())
-    msgs.append("machine           : %s" % json.dumps(machine_block(), ensure_ascii=False))
-
-    # gitignore 检查必须**先于**「登记库是否已存在」的早退：全新机器上登记库还没建，
-    # 而「整个 registry/ 被忽略」这个致命配置错误恰恰最需要在那一刻被发现
-    # （早先这里先 return，正好跳过了唯一能抓到它的检查）。
-    ok = _gitignore_report(msgs) and ok
-    if not root.exists():
-        msgs.append("[WARN] 登记库尚未创建（还没有任何事件被写入过）")
-        return ok, msgs
+    label = "覆盖目录" if os.environ.get(REGISTRY_DIR_ENV, "").strip() else ".evolution/registry"
+    msgs = ["registry_dir      : " + label, "enabled           : %s" % is_enabled(),
+            "machine           : %s" % json.dumps(_portable_machine(), ensure_ascii=False)]
+    ok = _gitignore_report(msgs)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        if probe_write:
+            return False, msgs + ["[FAIL] 登记库尚未创建，不能试写。请先完成一次项目登记。"]
+        return ok, msgs + ["[WARN] 登记库尚未创建（还没有任何事件被写入过）"]
+    if (_is_link_like(root) or not root.is_dir()
+            or any(_is_link_like(root / name) for name in ("projects", "index", "hosts"))):
+        return False, msgs + ["[FAIL] 登记库路径不是可直接访问的普通目录。"]
+    with os.scandir(root) as entries:
+        next(entries, None)
+    if probe_write:
+        try:
+            with tempfile.NamedTemporaryFile(mode="w+b", prefix=".registry-check-",
+                                             suffix=".tmp", dir=root) as probe:
+                probe.write(b"check")
+                probe.flush()
+                probe.seek(0)
+                if probe.read() != b"check":
+                    raise OSError("write-check")
+            msgs.append("writable          : True")
+        except OSError as exc:
+            ok = False
+            msgs.append("[FAIL] 登记库试写失败（%s）。请核对写入与删除权限。" % type(exc).__name__)
+    elif not os.access(root, os.W_OK):
+        ok = False
+        msgs.append("[FAIL] 系统未授予登记目录写权限，本次未试写。")
+    else:
+        msgs.append("writable          : 未试写。需要验证实际写入时可用 doctor --probe-write。")
 
     try:
-        probe = root / ".doctor-probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        msgs.append("writable          : True")
-    except Exception as e:
+        _push_cursor(root / (".push-%s.json" % host_key()))
+    except (OSError, ValueError, RecursionError):
         ok = False
-        msgs.append("[FAIL] 登记库不可写: %s" % e)
-
+        msgs.append("[FAIL] 本机推送水位不可用。请保留原件并检查 .push-<host>.json 的格式与 last_at 时间。")
     dirs = _all_project_dirs()
     msgs.append("projects          : %d" % len(dirs))
     hosts = sorted(p.stem for p in (root / "hosts").glob("*.json")) if (root / "hosts").exists() else []
     msgs.append("hosts             : %s" % (", ".join(hosts) or "-"))
 
     no_events, stale_profile = 0, 0
+    imported = set()
     for pdir in dirs:
+        try:
+            if _policy.valid_portable_record(_doc(pdir / "portable.json"), pdir.name):
+                imported.add(pdir.name)
+                if not (pdir / "project.json").exists() or _policy.legacy_registry_record(_load_project_json(pdir)):
+                    continue
+        except (OSError, ValueError, RecursionError):
+            pass
         if not list(pdir.glob("events-*.jsonl")):
             no_events += 1
         if not (pdir / "profile.md").exists():
             stale_profile += 1
+    if imported:
+        msgs.append("portable projects : %d（仅收到短名摘要的项目可继续本机登记）" % len(imported))
     if no_events:
         ok = False
         msgs.append("[FAIL] %d 个项目目录没有事件流（脏目录，建议 rebuild 后清理）" % no_events)
@@ -4187,13 +4908,12 @@ def doctor() -> Tuple[bool, List[str]]:
     err = root / (".errors-%s.log" % host_key())
     if err.exists():
         n = len(_tail_lines(err, 1000))
-        msgs.append("errors(this host) : %d 行 -> %s" % (n, err))
+        msgs.append("errors(this host) : %d 行" % n)
         if n:
             # 有失败就变红：这条日志只增不减，若永远只当信息行打印，长期失败会让
             # 「体检通过」与事实脱钩（本项目已多次踩过「静默失败看起来一切正常」）。
             ok = False
-            msgs.append("[FAIL] 本机登记失败 %d 行 -> %s" % (n, err))
-            msgs.append("  最近一条: %s" % (_tail_lines(err, 1) or [""])[0][:200])
+            msgs.append("[FAIL] 本机登记失败 %d 行。请在本机核对登记日志，未输出原始内容。" % n)
 
     # project.json 是唯一被多机同写的文件：git 合并冲突会让它不可解析，此后每次事件
     # 都静默 return False，而 profile.md 仍从事件流正常渲染 —— 看起来一切正常。必须报出来。
@@ -4204,10 +4924,10 @@ def doctor() -> Tuple[bool, List[str]]:
         f = pdir / "project.json"
         if f.exists():
             try:
-                json.loads(f.read_text(encoding="utf-8"))
-            except Exception as e:
-                bad_pj.append("%s(%s)" % (pdir.name, str(e)[:40]))
-        if pdir.name not in idx_pids:
+                _doc(f)
+            except (OSError, ValueError, RecursionError) as exc:
+                bad_pj.append(type(exc).__name__)
+        if pdir.name not in idx_pids and pdir.name not in imported:
             missing_idx.append(pdir.name)
     if bad_pj:
         ok = False
@@ -4449,7 +5169,7 @@ def selftest() -> int:
 # CLI
 # --------------------------------------------------------------------------- #
 
-def main(argv: Optional[List[str]] = None) -> int:
+def _main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(
         description="跨 Agent 项目登记库（.evolution/registry/，随私有库上云）")
     sub = ap.add_subparsers(dest="cmd")
@@ -4479,10 +5199,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_list.add_argument("--limit", type=int, default=30)
     p_list.add_argument("--json", action="store_true")
 
-    p_rb = sub.add_parser("rebuild", help="从事件流重建全部派生物")
+    p_rb = sub.add_parser("rebuild", help="从事件流重建派生视图，损坏的可读快照先备份到 registry/.local/recovery/")
     p_rb.add_argument("--scrub-events", action="store_true",
                       help="同时把历史事件行按脱敏规则就地重写（显式迁移）")
-    sub.add_parser("doctor", help="体检")
+    p_paths = sub.add_parser("migrate-paths", help="只读预演旧登记路径分离，原件和 Git 历史保留")
+    p_paths.add_argument("--pid", help="仅检查一个项目的十位 PID")
+    p_paths.add_argument("--apply", action="store_true", help="仅为指定 PID 补齐缺失的本机映射与无路径短名")
+    p_paths.add_argument("--json", action="store_true")
+    p_doctor = sub.add_parser("doctor", help="只读检查登记库状态")
+    p_doctor.add_argument("--probe-write", action="store_true",
+                          help="额外在已有目录独占创建并清理随机临时文件，核验实际写入")
     sub.add_parser("selftest", help="端到端自检（临时目录，不碰真实登记库）")
 
     p_push = sub.add_parser("flush-push", help="推送成功后回填 push 事件（由 sync_evolution 调用）")
@@ -4525,11 +5251,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if pdir is None or not pdir.exists():
             print("未登记：%s" % (args.pid or args.project or os.getcwd()))
             return 1
-        prof = pdir / "profile.md"
-        # 每次 show 都重渲：route 是高频阶段、不触发落盘渲染，读旧文件会让人
-        # 看到一条缺了最近调用的事件时间线（第一次实测就撞上了这个）。
-        _atomic_write(prof, render_profile(pdir.name, pdir, full=True))
-        print(prof.read_text(encoding="utf-8"))
+        # 查看的本机路径只写给本次终端，绝不覆盖旧摘要或写入同步文件。
+        print(render_profile(pdir.name, pdir, full=True, local=True))
         return 0
 
     if args.cmd == "list":
@@ -4546,6 +5269,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.cmd == "rebuild":
         st = rebuild(scrub_events=getattr(args, "scrub_events", False))
         print(json.dumps(st, ensure_ascii=False))
+        if st["failed"]:
+            print("[ERROR] 登记重建未全部完成。请核对目录、原件和并发编辑，再运行 doctor。", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd == "flush-push":
@@ -4553,10 +5279,31 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps(st, ensure_ascii=False) if args.json else
               "已为 %d 个项目补记推送（repo=%s commit=%s）" % (
                   st["pushed_projects"], st["repo"] or "-", st["commit"] or "-"))
+        if st.get("incomplete"):
+            print("[ERROR] 回执未全部写入，请用 project_registry.py doctor 检查登记状态。", file=sys.stderr)
+            return 1
         return 0
 
+    if args.cmd == "migrate-paths":
+        status = migrate_paths(args.pid or "", apply=args.apply)
+        if args.json:
+            print(json.dumps(status, ensure_ascii=False, sort_keys=True))
+        elif "error" in status:
+            print("无法检查登记（%s）。请核对本地登记状态与十位 PID。" % status["error"])
+        else:
+            print("项目路径分离%s，待处理 %d 项，受保护 %d 项，新建 %d 个文件。" % (
+                "结果" if args.apply else "预览", status["ready"], status["blocked"], status["written"]))
+            for row in status["projects"]:
+                print("  %s  %s" % (row["pid"], row["state"]))
+            if status["blocked"]:
+                print("请核对暂存、冲突和原文件格式。中途失败可使用相同参数重试，已有副本不会被覆盖。")
+            if status["ready"]:
+                print("确认后运行 project_registry.py migrate-paths --pid PID --apply，逐个生成副本。")
+            print("仅短名与 PID 可参与后续同步。原件和 Git 历史保留，本机映射不参与同步。")
+        return 0 if status["ok"] else 1
+
     if args.cmd == "doctor":
-        ok, msgs = doctor()
+        ok, msgs = doctor(probe_write=args.probe_write)
         for m in msgs:
             print(m)
         print("\nRESULT: %s" % ("PASS" if ok else "FAIL"))
@@ -4569,5 +5316,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
+def main(argv: Optional[List[str]] = None) -> int:
+    try:
+        return _main(argv)
+    except (OSError, RuntimeError, ValueError, _policy.PolicyError) as exc:
+        if "--json" in (sys.argv[1:] if argv is None else argv):
+            print(json.dumps({"ok": False, "error": "registry-unavailable"}))
+        else:
+            print("[FAIL] 无法访问项目登记库（%s），请核对私有目录。" % type(exc).__name__, file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
+    json_output = ("--json" in sys.argv[1:] or sys.argv[1:2] == ["rebuild"]) and not any(
+        flag in sys.argv[1:] for flag in ("-h", "--help"))
+    configure_cli_streams(json_output=json_output)
     sys.exit(main())

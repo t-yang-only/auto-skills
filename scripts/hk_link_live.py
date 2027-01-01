@@ -17,7 +17,6 @@ ECONNREFUSED 反复打断。
 """
 import json
 import os
-import pathlib
 import subprocess
 import sys
 
