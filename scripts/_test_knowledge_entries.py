@@ -438,6 +438,35 @@ class TestEntries(unittest.TestCase):
                                                    dry_run=True)["action"], "would_stage")
         self.assertFalse(self.root.exists())
 
+    def test_project_identifier_is_not_a_transcript_heading(self):
+        for name in ("prompt", "Prompts", "prompt-lab", "transcript"):
+            with self.subTest(project=name):
+                key = self.store.propose(**dict(EXAMPLE, project=name))["id"]
+                self.store.transition(name, key, "approve")
+                data = (self.root / "approved" / (key + ".json")).read_bytes()
+                self.assertTrue(ke.is_approved_payload(data, key))
+                self.assertIsNone(ke.private_sync_policy.payload_reason(f"knowledge/approved/{key}.json", data))
+        self.assertFalse(ke.requires_local_query("查阅 prompt-lab 的公开说明"))
+        self.assertFalse(ke.requires_local_query("prompt"))
+
+    def test_multiline_prompt_headings_stay_out_of_reviews_queries_and_sync(self):
+        for header in ("## prompt", "### User Prompt", "**Original Prompt**", "### Transcript",
+                       "### 提示词", "提示词原文", "用户输入原文", "> **原始提示词**"):
+            text = "已复制的请求\n" + header + "\r\n记录包含用户直接提供的原文。"
+            with self.subTest(heading=header):
+                self.assertTrue(ke.requires_local_query(text))
+                with self.assertRaises(ke.KnowledgeError) as error:
+                    self.store.propose(**dict(EXAMPLE, project="prompt", text=text))
+                self.assertEqual(error.exception.code, "raw_transcript")
+                self.assertEqual(ke.private_sync_policy.payload_reason("memory/USER.md", text.encode()),
+                                 "raw-prompt")
+        for text in ("用相对文档路径记录提示词模板和版本号。", "Prompt engineering uses examples.",
+                     "## Prompt templates\nInclude the version and a reference to the source."):
+            self.assertFalse(ke.requires_local_query(text))
+            self.assertEqual(self.store.propose(**dict(EXAMPLE, text=text), dry_run=True)["action"],
+                             "would_stage")
+        self.assertFalse(self.root.exists())
+
     def test_large_scan_keeps_a_bounded_cache_and_reuses_released_slots(self):
         for i in range(5):
             key = self.store.propose(**dict(EXAMPLE, text=CONTENT + str(i)))["id"]

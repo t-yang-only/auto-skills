@@ -72,7 +72,7 @@ _RAW_TEXT = re.compile(
     r"(?:\[(?:id:[0-9a-f]{4,64}|[0-9]{4}-[0-9]{2}-[0-9]{2}|"
     r"[0-9]{2}:[0-9]{2}|git[ \t]+[^\]\r\n]{1,128})\][ \t]*){0,4}(?:\*\*)?"
     r"(?:(?:raw[_ -]?|user[_ -]?|system[_ -]?|original[_ -]?)?"
-    r"(?:prompts?|user[_ -]?query|transcript)|原始提示词|用户原话|原始输入|原始对话)"
+    r"(?:prompts?|user[_ -]?query|transcript)|原始提示词|用户原话|原始输入|原始对话|提示词原文|用户输入原文)"
     r"(?:\*\*)?[ \t]*(?:[:：=]|\r?$)")
 _SPEAKER = re.compile(
     r"(?im)^[ \t]*(?:(?:[-*>]|#{1,6})[ \t]+)?"
@@ -88,6 +88,9 @@ _ROLE_TEXT = re.compile(
 _MESSAGE_TEXT = re.compile(r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages)["']?[ \t]*:""")
 # 识别具体个人目录，不把常见示例、变量、URL 路径或系统程序目录当作个人定位。
 # 个人记忆、登记与统计中会出现导出片段和机器定位。技术文档沿用通用检查。
+_PERSONAL_PROMPT = re.compile(
+    r"(?m)^[ \t]*(?:(?:[-*>]|#{1,6}|\d{1,4}[.)])[ \t]*){0,3}"
+    r"(?:\*\*)?提示词(?:\*\*)?[ \t]*(?:[:：=]|\r?$)")
 _RECORD_PROMPT = re.compile(
     r"""(?im)(?:^|[{\[,])[ \t]*["'](?:prompts?|user[_ -]?prompt)["'][ \t]*:[ \t]*["'\[]""")
 _RECORD_ACTOR = re.compile(
@@ -368,14 +371,11 @@ def _personal_reason(text: str) -> Optional[str]:
     return None
 
 
-def _raw_session(text: str, *, personal=False) -> bool:
-    if _RAW_TEXT.search(text) or _RAW_FIELD.search(text):
-        return True
-    return contains_session_export(text, personal=personal)
-
-
-def contains_session_export(text: str, *, personal: bool = True) -> bool:
-    """跨记忆、知识与查询共用对话结构检查，各入口单独处理原始字段名。"""
+def contains_session_export(text: str, *, personal: bool = True, query: bool = False) -> bool:
+    """记忆、知识、查询和 Git 准入共用检查。单个搜索词不带正文，允许查找 prompt。"""
+    if not query or any(ch in text for ch in "\n:：="):
+        if _RAW_TEXT.search(text) or _RAW_FIELD.search(text) or (personal and _PERSONAL_PROMPT.search(text)):
+            return True
     if not personal and _ROLE_TEXT.search(text) and _MESSAGE_TEXT.search(text):
         return True
     if personal and ((":" in text and (_RECORD_PROMPT.search(text)
@@ -428,7 +428,7 @@ def _diagnostic(obj, *, technical_examples=True, personal=False) -> Optional[str
             if reason:
                 return reason
     elif isinstance(obj, str):
-        if _raw_session(obj, personal=personal):
+        if contains_session_export(obj, personal=personal):
             return "raw-prompt"
         if has_local_locator(obj, technical_examples=technical_examples):
             return "local-path"
@@ -563,7 +563,10 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
                 if summary is not None and summary(row):
                     # 固定事件只有时间、枚举、计数和提交 ID，不含可选正文。
                     continue
-                reason = _diagnostic(row, technical_examples=not match, personal=personal)
+                # The validated project slug is a single identifier, never a
+                # transcript heading. Keep every field in the redaction check.
+                content = {k: v for k, v in row.items() if k != "project"} if match else row
+                reason = _diagnostic(content, technical_examples=not match, personal=personal)
                 if reason:
                     return reason
                 if summary is not None:
@@ -585,7 +588,7 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
 
 
 def _text_reason(text, registry, *, personal=False):
-    if _raw_session(text, personal=personal):
+    if contains_session_export(text, personal=personal):
         return "raw-prompt"
     if has_local_locator(text, technical_examples=True):
         return "local-path"
@@ -975,6 +978,12 @@ def explain(root: Path, relative: str, *, memory_enabled=None) -> dict:
     modes = [line.split(" ", 1)[0] for line in indexed if line.partition("\t")[2] == rel]
     result["tracked"] = bool(modes)
     if reason:
+        # 暂存删除已从索引消失。只看索引与提交树的路径差异，初始库无 HEAD 时按空树比较。
+        if not modes:
+            deleted = _git(root, "diff", "--cached", "--name-only", "-z", "--diff-filter=D",
+                           "--no-renames", "--no-ext-diff", "--no-textconv", "--", rel)[1]
+            if rel in _records(deleted):
+                result.update(tracked=True, staged=True)
         return result
     if indexed and not modes:
         result["reason"] = "path-mismatch"

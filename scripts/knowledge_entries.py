@@ -120,15 +120,18 @@ def _clean(value: str, length: int, *, multiline: bool = False) -> str:
     return value
 
 
-def _is_transcript(text: str) -> bool:
+def _is_transcript(text: str, *, query=False) -> bool:
     return bool(_TRANSCRIPT.search(text) or _RAW_FIELD.search(text)
-                or private_sync_policy.contains_session_export(text))
+                or private_sync_policy.contains_session_export(text, query=query))
 
 
-def _check_content(combined: str) -> None:
+def _check_content(content: str, *, project: str = "", query=False) -> None:
     """同一内容规则用于新条目、已批准版本和可能发送给外部适配器的查询。"""
-    if _is_transcript(combined):
+    # Keep the validated slug out of heading recognition. It still goes
+    # through the same checks for sensitive values and local identifiers.
+    if _is_transcript(content, query=query):
         raise KnowledgeError("请提炼结论，移除原始会话和提示词", "raw_transcript")
+    combined = project + "\n" + content if project else content
     if _LOCAL.search(combined) or private_sync_policy.has_local_locator(combined):
         raise KnowledgeError("请移除个人标识或本机路径", "private_context")
     if untrusted_text.detect(combined):
@@ -141,7 +144,7 @@ def _check_content(combined: str) -> None:
 def requires_local_query(query: str) -> bool:
     """查询可以很短。含有本机信息或不能确认可外发时，只做本地文本检索。"""
     try:
-        _check_content(_clean(query, 2048, multiline=True))
+        _check_content(_clean(query, 2048, multiline=True), query=True)
     except KnowledgeError:
         return True
     return False
@@ -159,8 +162,7 @@ def _fields(project: str, title: str, text: str, kind: str, source: str) -> dict
         raise KnowledgeError("来源应为简短标签或相对文档路径")
     if sum(c.isalnum() for c in text) < 6:
         raise KnowledgeError("请提供可复用的完整结论", "insufficient_content")
-    combined = "\n".join([project, title, source, text])
-    _check_content(combined)
+    _check_content("\n".join([title, source, text]), project=project)
     return {"project": project, "title": title, "text": text, "kind": kind, "source": source}
 
 

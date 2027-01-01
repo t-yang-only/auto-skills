@@ -157,6 +157,47 @@ class PrivateSyncTest(unittest.TestCase):
                 self.assertTrue(report["hint"])
         self.assertEqual((self.root / ".git/index").read_bytes(), baseline)
 
+        # 暂存删除会从索引消失。文件仍可能留在工作区，尤其是 git rm --cached。
+        deleted = "secrets/仅本机 [1].txt"
+        sibling = "secrets/仅本机 1.txt"
+        child = "secrets/sub/保留.txt"
+        for path in (deleted, sibling, child):
+            self.put(path, "unpublished-private-data\n")
+        self.manual("local exclusions")
+        self.git("--literal-pathspecs", "rm", "--cached", "--", "config.yaml", deleted, child)
+        index = self.root / ".git/index"
+        before = index.read_bytes(), index.stat().st_mtime_ns
+        git = policy._git
+
+        def metadata_only(root, command, *args, **kwargs):
+            self.assertIn(command, ("rev-parse", "ls-files", "diff"))
+            if command == "diff":
+                self.assertTrue({"--cached", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"}
+                                .issubset(args))
+                self.assertEqual(args[-2:], ("--", target))
+            return git(root, command, *args, **kwargs)
+
+        with mock.patch.object(policy, "_git", metadata_only), \
+                mock.patch.object(policy, "_source_file", side_effect=forbidden), \
+                mock.patch.object(policy, "_disk_bytes", side_effect=forbidden), \
+                mock.patch.object(policy, "_status_paths", side_effect=forbidden), \
+                mock.patch.object(policy, "load_scope", side_effect=forbidden), \
+                mock.patch.object(sync, "_memory_sync_status", side_effect=forbidden), \
+                mock.patch.object(sync, "journal_record", side_effect=forbidden):
+            for target, reason, tracked, staged in (("config.yaml", "local-config", True, True),
+                                                    (deleted, "local-private", True, True),
+                                                    (sibling, "local-private", True, False),
+                                                    ("secrets/sub", "local-private", False, False)):
+                rc, report = self.preview("--explain", target)
+                self.assertEqual((rc, report["reason"], report["tracked"], bool(report["staged"])),
+                                 (0, reason, tracked, staged))
+                self.assertFalse(any(report[k] for k in ("remote_checked", "content_checked",
+                                                          "path_allowed", "selected")))
+                self.assertNotIn(target, json.dumps(report, ensure_ascii=False))
+                self.assertNotIn("unpublished-private-data", json.dumps(report))
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        self.assertEqual((self.root / deleted).read_bytes(), b"unpublished-private-data\n")
+
     def test_explain_matches_working_tree_and_literal_path(self):
         self.git("init", "-b", "main")
         self.put("README.md", "normal only\n")
@@ -1253,7 +1294,7 @@ class PrivateSyncTest(unittest.TestCase):
         sender = self.root.parent / "sender-registry"
         source = self.root.parent / "sender-checkout"
         source.mkdir()
-        project = dict(name="original", path=str(source), top=str(source),
+        project = dict(name="original-" + "长项目名" * 10, path=str(source), top=str(source),
                        remote_normalized="example.invalid/team/fixture")
         pid, shard = registry.pid_of(registry.identity_of(project))
         base = f"registry/projects/{shard}/{pid}/"
@@ -1287,7 +1328,10 @@ class PrivateSyncTest(unittest.TestCase):
             self.assertEqual(registry.rebuild()["partial_projects"], 1)
             row = registry.list_projects()[0]
             self.assertTrue(row["summary_only"])
-            self.assertEqual(row["name"], "original")
+            self.assertEqual(row["name"], project["name"])
+            with contextlib.redirect_stdout(io.StringIO()) as listing:
+                self.assertEqual(registry.main(["list"]), 0)
+            self.assertIn(project["name"][:30] + "（仅共享摘要）", listing.getvalue())
             self.assertEqual(Path(row["path"]), checkouts)
             self.assertTrue(sync.sync_private_evolution(notify=False))
             latest = json.loads(active.read_bytes().splitlines()[-1])

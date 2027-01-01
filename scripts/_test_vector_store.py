@@ -268,6 +268,68 @@ class TestVectorStore(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_local_batches_pack_once_before_review_lock_and_commit_together(self):
+        import contextlib
+        import struct
+
+        for n in range(5):
+            self.add("在最后一次写入之前核对项目导出记录第 %d 条。" % n)
+        original_lock, original_pack = self.kb._lock, vs._SQLiteVector.__init__
+        events = []
+
+        def pack(instance, values, dimension):
+            original_pack(instance, values, dimension)
+            blob = struct.pack("<3f", *vs._unit(values, 3))
+            self.assertEqual(instance.data, blob)
+            self.assertEqual(tuple(instance), struct.unpack("<3f", blob))
+            self.assertEqual(instance[-1], instance[:][-1])
+            events.append("pack")
+
+        @contextlib.contextmanager
+        def review_lock():
+            events.append("lock")
+            with original_lock():
+                yield
+            events.append("unlock")
+
+        def batch(texts):
+            events.append("batch")
+            return [[2, -3, 4] for _ in texts]
+
+        with patch.object(self.kb, "_lock", review_lock), patch.object(vs._SQLiteVector, "__init__", pack), \
+                patch.object(self.provider, "embed", batch):
+            self.assertEqual(self.sync(batch_size=2)["upserts"], 5)
+        self.assertEqual(events, ["batch", "pack", "pack"] * 2 + ["batch", "pack", "lock", "unlock"])
+        self.assertEqual(vs.status(self.kb, "demo")["indexed_count"], 5)
+        shared = SharedIndex()
+        self.sync(store=shared, batch_size=2)
+        self.assertTrue(all(isinstance(item.vector, tuple)
+                            for group in shared.rows.values() for item in group.values()))
+
+    def test_late_bad_batch_leaves_no_partial_local_index(self):
+        for n in range(3):
+            self.add("检验私有库多批次同步回滚顺序第 %d 条。" % n)
+        with patch.object(self.provider, "embed", side_effect=[[[1, 2, 3], [3, 2, 1]], [[0, 0, 0]]]):
+            with self.assertRaises(vs.VectorError):
+                self.sync(batch_size=2)
+        self.assertFalse(self.index.path.parent.exists())
+        self.assertEqual(self.sync(batch_size=1)["upserts"], 3)
+
+    def test_cosine_precision_and_tie_order_across_runtimes(self):
+        scope = vs.Namespace("demo", "precision-v1", 1536)
+        vector = vs._unit([2, 3, -5, -13] * 384, scope.dimension)
+        opposite = tuple(-v for v in vector)
+        perpendicular = vs._unit([3, -2, 13, -5] * 384, scope.dimension)
+        ids = sorted(["4" * 32, "2" * 32, "0" * 32, "1" * 32])
+        points = [vs.Point(ident, "a" * 64, value)
+                  for ident, value in zip(ids, [opposite, perpendicular, vector, vector], strict=True)]
+        self.index.apply(scope, list(reversed(points)), [], expected={})
+        rows = self.index.query(scope, vector, 4)
+        self.assertEqual([m.id for m in rows], [ids[2], ids[3], ids[1], ids[0]])
+        for row, score in zip(rows, [1.0, 1.0, 0.0, -1.0], strict=True):
+            self.assertAlmostEqual(row.score, score, places=6)
+        self.assertEqual(self.index.query(scope, vector, 1), rows[:1])
+
     def test_embedding_validation_preserves_previous_snapshot(self):
         self.add()
         self.sync()
@@ -690,6 +752,7 @@ os._exit(71)
         for query in ("用户：记录项目部署流程", "user: show my raw query", "assistant: summary",
                       '{"role":"user","content":"raw question"}', "raw_prompt: scene from a private chat",
                       "Human: first question\nGPT: following answer",
+                      "## Prompt\nverbatim private request", "用户输入原文\n复印的原始用户请求正文。",
                       "[id:ef1234] 用户：请说明情况。 助手：以下是经过。"):
             result = self.find(query)
             self.assertEqual((result["mode"], result["reason"]), ("lexical", "local_only"))

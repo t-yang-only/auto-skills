@@ -5561,8 +5561,8 @@ def _main(argv: Optional[List[str]] = None) -> int:
             if any(r.get("summary_only") for r in rows):
                 print(_SHARED_NOTE)
             for r in rows:
-                display = r["name"] + "（仅共享摘要）" if r.get("summary_only") else r["name"]
-                print("%-10s %-30s %s" % (r["last_at"][:10] or "-", display[:30],
+                display = r["name"][:30] + ("（仅共享摘要）" if r.get("summary_only") else "")
+                print("%-10s %-30s %s" % (r["last_at"][:10] or "-", display,
                                           r["path"]))
             print("\n共 %d 条（--limit 可调）" % len(rows))
         return 0

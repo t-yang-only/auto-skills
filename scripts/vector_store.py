@@ -136,6 +136,12 @@ def _unit(values, dimension: int) -> Vector:
         raise VectorError("无法转换向量") from exc
 
 
+def _dot(left: Vector, right: Vector) -> float:
+    if hasattr(math, "sumprod"):
+        return math.sumprod(left, right)
+    return math.fsum(a * b for a, b in zip(left, right, strict=True))
+
+
 def _embed(provider: Embedder, scope: Namespace, texts: List[str]) -> List[Vector]:
     try:
         response = provider.embed(tuple(texts))
@@ -255,10 +261,11 @@ def sync_index(kb: ke.KnowledgeStore, project: str, *, store: VectorStore, embed
             raise VectorError("后续批次的模型标识或维度有变，已停止生成")
         vectors = _embed(embedder, scope, texts)
         for key, vector in zip(ids, vectors, strict=True):
-            # Preserve double precision until the final SQLite conversion. A
-            # read-only view avoids retaining one Python float per coordinate.
-            compact = memoryview(struct.pack(f"={scope.dimension}d", *vector)).cast("d") if local else vector
-            points.append(Point(key, new[key], compact))
+            # SQLite will persist float32 values. Normalize and pack them once
+            # per batch, before acquiring the review lock. Other adapters keep
+            # the original full-precision tuples.
+            values = _SQLiteVector(vector, scope.dimension) if local else vector
+            points.append(Point(key, new[key], values))
         del vectors
     if _scope(project, embedder) != scope:
         raise VectorError("生成向量期间模型发生变化，请重试")
@@ -355,6 +362,26 @@ def retrieve(kb: ke.KnowledgeStore, project: str, query: str, *, limit: int = 10
     except Exception:
         return lexical("unavailable")
     return lexical("no_valid_match")
+
+
+@dataclass(frozen=True, init=False)
+class _SQLiteVector(Sequence[float]):
+    """Immutable normalized coordinates backed by their final little-endian BLOB."""
+
+    data: bytes
+
+    def __init__(self, values, dimension):
+        packed = struct.pack(f"<{dimension}f", *_unit(values, dimension))
+        object.__setattr__(self, "data", packed)
+
+    def __len__(self):
+        return len(self.data) // 4
+
+    def __iter__(self):
+        return iter(struct.unpack(f"<{len(self)}f", self.data))
+
+    def __getitem__(self, index):
+        return struct.unpack(f"<{len(self)}f", self.data)[index]
 
 
 class SQLiteVectorStore:
@@ -526,8 +553,10 @@ class SQLiteVectorStore:
                     or not isinstance(item.digest, str) or not re.fullmatch("[0-9a-f]{64}", item.digest)):
                 raise VectorError("条目标识或摘要无效，或同一批次重复修改")
             seen.add(item.id)
-            values = _unit(item.vector, scope.dimension)
-            blob = struct.pack(f"<{scope.dimension}f", *values)
+            if type(item.vector) is _SQLiteVector and len(item.vector) == scope.dimension:
+                blob = item.vector.data
+            else:
+                blob = _SQLiteVector(item.vector, scope.dimension).data
             rows.append(scope.params() + (item.id, item.digest, blob))
         if not self._exists() and expected:
             raise VectorError("原索引已不存在，请重新计算增量")
@@ -558,7 +587,7 @@ class SQLiteVectorStore:
                 values = self._decode(blob, scope.dimension)
                 if values is None:
                     raise VectorError("本地向量数据无效，请复核索引状态")
-                score = math.fsum(v * w for v, w in zip(vector, values, strict=True))
+                score = _dot(vector, values)
                 if not math.isfinite(score) or not -1.000001 <= score <= 1.000001:
                     raise VectorError("本地向量数值无效")
                 yield Match(ident, digest, score)
