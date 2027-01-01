@@ -1070,6 +1070,41 @@ def test_deploy_pair(wiz, home, *, shared):
           results if any(rc for rc, _ in results) else "")
 
 
+def test_keep_snapshot(wiz, home):
+    repo, env = _cli_fixture(home)
+    (home / ".codex/skills").mkdir(parents=True)
+    config = repo / "config/config.yaml"
+    config.parent.mkdir()
+    config.write_bytes(b"# unique local setting\r\nis_configured: true\r\n")
+    private = repo / ".evolution/config.yaml"
+    private.parent.mkdir()
+    private.write_bytes(b"# private setting\ndatabase:\n  enabled: false\n")
+    local = (config.read_bytes(), private.read_bytes())
+    active = repo / ".dist/snapshot"
+    first = _cli(repo, env, "--link", "--mode", "link")
+    if first.returncode:
+        check("保留旧快照夹具创建", False, first.stderr[-200:])
+        return
+    old = wiz._identity(active)
+    (repo / "SKILL.md").write_text("---\nname: auto-skills\n---\nnew\n", encoding="utf-8")
+    args = ("--deploy", "--mode", "link", "--keep-previous")
+    preview = _cli(repo, env, *args, "--dry-run")
+    wrong = _cli(repo, env, "--deploy", "--mode", "copy", "--keep-previous")
+    check("保留旧快照预演只读，不接受副本模式",
+          preview.returncode == 0 and "保留" in preview.stdout and wrong.returncode == 2
+          and wiz._identity(active) == old and not list(active.parent.glob(".snapshot.previous-*")))
+    result = _cli(repo, env, *args)
+    backups = [p for p in active.parent.glob(".snapshot.previous-*") if wiz._identity(p) == old]
+    check("可选保留上一份完好受管快照，配置字节和私有区链接不变",
+          result.returncode == 0 and len(backups) == 1 and wiz._identity(active) != old
+          and b"new" not in (backups[0] / "SKILL.md").read_bytes()
+          and b"new" in (active / "SKILL.md").read_bytes()
+          and (config.read_bytes(), private.read_bytes()) == local
+          and all((p / "config/config.yaml").read_bytes() == local[0]
+                  and (p / ".evolution").samefile(private.parent) for p in (active, backups[0])),
+          result.stderr[-180:])
+
+
 def test_agent_cli(wiz, home):
     repo, env = _cli_fixture(home)
     targets = {name: home / ("." + name) / "skills" / "auto-skills"
@@ -1808,6 +1843,7 @@ def run_cases(isolated):
         test_safe_diagnostics(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_previous_purge(wiz, pathlib.Path(tmp))
+        test_keep_snapshot(wiz, pathlib.Path(tmp) / "retention")
     with tempfile.TemporaryDirectory() as tmp:
         test_connect_without_base(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:

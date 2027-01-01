@@ -127,6 +127,8 @@ _LOCAL_LABEL = re.compile(
     r"""(?:[ \t]*[:：=][ \t]*|[ \t]+|位于|在|是))"""
     r"""(?:[rR]?["']|\x60)?((?:file://|[a-z]:[\\/]|/(?!/)|\\\\|\.\.[\\/])[^\r\n\t "'\x60]+)""")
 _FILE_URI = re.compile(r"""(?i)(?<![\w/])file://[^\r\n\t "'\x60]+""")
+# PureWindowsPath.as_posix() 保留共享目录的双斜杠。区分单段主机共享与公开网址。
+_SHARED_FOLDER = re.compile(r"""(?<![a-zA-Z0-9_./:\\-])//[\w-]+/[^/\s"'\x60]+/[^\s/"'\x60]""")
 _BARE_LOCATION = re.compile(
     r"""(?<![a-zA-Z0-9_./\\-])(?:[a-zA-Z]:[\\/]|\\\\[^\\/\s]+[\\/]|\.\.[\\/]"""
     r"""|/(?:Users|home|root|mnt|media|data|srv|Volumes|workspaces?|work|tmp|private|var/folders)/)"""
@@ -337,6 +339,8 @@ def has_local_locator(text: str, *, technical_examples: bool = False) -> bool:
     """识别本机路径。通用技术文档可保留未指定个人位置的命令和相对链接。"""
     if not text or ("/" not in text and "\\" not in text):
         return False
+    if not technical_examples and _SHARED_FOLDER.search(text):
+        return True
     if any(match[1].casefold() not in _HOME_EXAMPLES for match in _HOME_PATH.finditer(text)):
         return True
     if any(_local_setting(match[1]) for match in _LOCAL_LABEL.finditer(text)):
@@ -360,7 +364,7 @@ def _personal_reason(text: str) -> Optional[str]:
                 continue
             return "personal-contact"
     if "/" in text or "\\" in text:
-        if _HOME_ALIAS.search(text):
+        if _HOME_ALIAS.search(text) or _SHARED_FOLDER.search(text):
             return "local-path"
         for match in _BARE_LOCATION.finditer(text):
             value = match[0]
@@ -412,6 +416,11 @@ def _diagnostic(obj, *, technical_examples=True, personal=False) -> Optional[str
                 "user", "assistant", "system", "developer", "tool", "用户", "助手"}:
             return "raw-prompt"
         for k, v in obj.items():
+            # 统计维度和登记扩展可能用动态字符串作键，键和值接受相同的个人信息检查。
+            if personal and isinstance(k, str):
+                reason = _diagnostic(k, technical_examples=technical_examples, personal=True)
+                if reason:
+                    return reason
             key = re.sub("[^a-zA-Z0-9]", "", str(k)).lower()
             if isinstance(v, str) and _LOCATION_KEY.fullmatch(key) and _local_setting(v):
                 return "local-path"
@@ -542,7 +551,8 @@ def payload_reason(rel: str, data: bytes, scope: Optional[Scope] = None) -> Opti
             return "validator-error"
     try:
         registry = _module("project_registry")
-        personal = rel.startswith(("memory/", "registry/", "stats/")) or rel == "TIMELINE.md"
+        personal = (rel.startswith(("memory/", "registry/", "stats/", "handoffs/"))
+                    or rel in ("TIMELINE.md", "COMMIT_MESSAGE"))
         if rel.endswith((".jsonl", ".json", ".yaml")):
             if rel.endswith(".yaml"):
                 rows = (yaml_mapping(text),)

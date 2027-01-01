@@ -428,6 +428,126 @@ def _rebuild_recovery(pr, tmp):
            code == 1 and report["scrubbed_events"] == 0 and event_path.read_bytes() == saved)
 
 
+def _branch_checks(pr, tmp, scripts):
+    """真实本地 Git 加真实 CLI。登记时取样，事后切换分支不改变旧记录。"""
+    root = tmp / "feature checkout"
+    root.mkdir()
+    other = tmp / "other"
+    other.mkdir()
+    script = str(scripts / "project_registry.py")
+    nm = str(scripts / "nm_register.py")
+    base = tmp / "branch-records"
+
+    def git(*args, cwd=root):
+        result = _git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args], cwd)
+        if result.returncode:
+            raise AssertionError((args[0], result.returncode))
+        return result.stdout.strip()
+
+    def read(*args, project=root, env=None):
+        result = _sub([script, "branch-status", "--project", str(project), "--json", *args], tmp, env)
+        if result.returncode:
+            raise AssertionError((result.returncode, result.stderr[-150:]))
+        return json.loads(result.stdout)
+
+    with mock.patch.dict(os.environ, {pr.REGISTRY_DIR_ENV: str(base)}):
+        git("init", "-q", "-b", "main")
+        ck("非仓库与未提交首个版本的分支分开呈现",
+           read(project=other)["current"]["checkout"] == "not_git"
+           and read()["current"]["checkout"] == "unborn" and not base.exists())
+        (root / ".gitignore").write_text("agent_word/\n", encoding="utf-8")
+        (root / "example.txt").write_text("first\n", encoding="utf-8")
+        git("add", ".")
+        git("commit", "-qm", "initial")
+        initial = git("rev-parse", "HEAD")
+        git("switch", "-qc", "feature/商品导出")
+        git("branch", "--set-upstream-to=main")
+        git("init", "-q", "-b", "wrong", cwd=other)
+        env = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+               "GIT_INDEX_FILE": str(other / ".git/index")}
+        clean = read(env=env)["current"]
+        ck("目标项目优先于继承的工作树，读操作不建库",
+           clean.get("branch") == "feature/商品导出" and initial.startswith(clean["head"])
+           and clean.get("worktree") == "clean" and clean.get("ahead") == clean.get("behind") == 0
+           and not base.exists(), clean)
+        claim = _sub([nm, "claim", "--task", "新增导出", "--task-id", "EXP-7",
+                      "--root", str(root), "--files", "example.txt", "--json"], other)
+        ck("跨目录认领成功", claim.returncode == 0)
+        lease = json.loads(claim.stdout)["lease_id"]
+        (root / "example.txt").write_text("second\n", encoding="utf-8")
+        git("commit", "-qam", "implement")
+        current = git("rev-parse", "HEAD")
+        (root / "example.txt").write_text("third\n", encoding="utf-8")
+        git("add", "example.txt")
+        (root / "example.txt").write_text("fourth\n", encoding="utf-8")
+        marker = "private-filename-908"
+        (root / marker).write_text("private value", encoding="utf-8")
+        done = _sub([nm, "done", "--task-id", "EXP-7", "--lease", lease,
+                     "--root", str(root), "--changes", "完成导出"], other)
+        ck("跨目录完成成功", done.returncode == 0)
+        before = _registry_snapshot(base)
+        index = root / ".git/index"
+        signature = (index.read_bytes(), index.stat().st_mtime_ns)
+        report = read("--task-id", "EXP-7")
+        events = report["history"]
+        ck("同一任务保留开始和完成时的提交",
+           [e["stage"] for e in events] == ["claim", "done"]
+           and events[0]["worktree"] == "clean" and initial.startswith(events[0]["head"])
+           and current.startswith(events[1]["head"]) and events[1]["ahead"] == 1
+           and events[1]["behind"] == 0 and events[1]["worktree"] == "dirty"
+           and all(events[1][k] for k in ("staged", "unstaged", "untracked")), events)
+        ck("只记录标志，索引和登记库只读，其他任务无匹配记录",
+           not read("--task-id", "EXP-8")["history"] and read("--limit", "1")["history"] == events[-1:]
+           and report["remote_checked"] is False and marker not in json.dumps(report)
+           and all(marker.encode() not in data and lease.encode() not in data for data in before.values())
+           and before == _registry_snapshot(base) and signature == (index.read_bytes(), index.stat().st_mtime_ns))
+        git("switch", "--detach", "-q")
+        report = read()
+        ck("分离 HEAD 不冒充原分支，历史保留原分支",
+           report["current"]["checkout"] == "detached" and not report["current"].get("branch")
+           and report["history"][-1]["branch"] == "feature/商品导出")
+        git("switch", "-qc", "dev/qa@example.invalid")
+        ck("敏感分支仅记录脱敏状态",
+           pr.hook_done(root, "EXP-9", "复核") and not read()["current"].get("branch")
+           and not any(b"qa@example.invalid" in data for data in _registry_snapshot(base).values()))
+        prof = _sub([script, "show", "--project", str(root)], tmp)  # 共享回执不能当作项目推送记录
+        ck("接手摘要区分登记分支与私库同步",
+           prof.returncode == 0 and "feature/商品导出" in prof.stdout and "已暂存" in prof.stdout)
+        ck("私库信息标明只代表登记同步", "私有库同步回执" in prof.stdout)
+        project_git = pr._project_git
+
+        def timeout_status(path, *args):
+            if args[0] == "status":
+                raise subprocess.TimeoutExpired("git", 2.5)
+            return project_git(path, *args)
+
+        # 只替换超时的命令。另外两次都执行真实 Git，能识别两次都返回分支名的旧错误。
+        git("switch", "-qc", "feature/slow")
+        with mock.patch.object(pr, "_project_git", side_effect=timeout_status):
+            partial = pr._git_probe(root)
+        ck("扫描超时仍核实真实提交，工作区状态未知",
+           partial["branch"] == "feature/slow" and partial["worktree"] == "unknown"
+           and partial.get("head") == current[:12] and "ahead" not in partial)
+        ck("旧版重复写入的纯十六进制分支名也不是提交号",
+           "head" not in pr._branch_snapshot({"branch": "deadbeef", "head": "deadbeef"}))
+        raw = (b"# branch.oid " + b"a" * 40 + b"\0# branch.head dev\0# branch.upstream upstream/dev\0"
+               b"# branch.ab +2 -3\0u UU N... x\0? filename\n# branch.head fake\0")
+        conflict = pr._parse_branch_status(raw)
+        ck("冲突、分叉与含换行的文件名",
+           conflict["worktree"] == "conflict" and conflict["ahead"] == 2 and conflict["behind"] == 3
+           and conflict["branch"] == "dev" and "fake" not in str(conflict))
+        git("remote", "add", "origin", "https://example.invalid/org/repo.git?view=private-marker#fragment")
+        ck("登记与回执远端不携带查询参数或片段",
+           pr.hook_done(root, "EXP-10", "复核")
+           and not any(b"private-marker" in data for data in _registry_snapshot(base).values())
+           and pr._scrub_url("https://example.invalid/o/r#anchor") == "https://example.invalid/o/r")
+        malformed = pr._branch_snapshot({"head": "bad", "branch": "secret@example.invalid",
+                                         "checkout": [], "worktree": {}, "ahead": True, "behind": -1})
+        ck("旧事件不编造工作区或推送状态",
+           "ahead" not in malformed and not malformed.get("branch") and malformed["worktree"] == "unknown"
+           and pr._branch_snapshot({"branch": "dev", "head": "ab12345"})["worktree"] == "unknown")
+
+
 def main():
     keep = "--keep" in sys.argv
 
@@ -1155,6 +1275,8 @@ def main():
         _stream_checks(pr, tmp, scripts)
         section("[T27] 显式重建恢复与失败回报")
         _rebuild_recovery(pr, tmp)
+        section("[T28] Git 分支登记与只读对照")
+        _branch_checks(pr, tmp, scripts)
 
         _jreg = tmp / "jreg"
         (_jreg / "projects" / "aa").mkdir(parents=True, exist_ok=True)

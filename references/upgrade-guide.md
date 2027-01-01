@@ -285,6 +285,16 @@ python scripts/wizard_setup.py --deploy
 python scripts/wizard_setup.py --check-deploy
 ```
 
+需要保留上一个共享快照时，可以先预演，再执行下面的更新。`--mode link` 只处理链接入口。`--keep-previous` 仅适用于 `--deploy` 重建共享快照，不能用于 `--mode copy`。没有旧快照时不会额外创建一份。
+
+```sh
+python scripts/wizard_setup.py --deploy --mode link --keep-previous --dry-run
+python scripts/wizard_setup.py --deploy --mode link --keep-previous
+python scripts/wizard_setup.py --check-deploy
+```
+
+更新成功后，上一份快照留在 `.dist/.snapshot.previous-<标识>`，命令会打印目录名。新旧目录仍共用源码下的私有区，旧凭据文件也可能使用硬链接。升级前请独立备份本机配置和私有区，更新后核验配置及各客户端的版本。不要将旧快照打包上传，也不要直接替换管理记录。
+
 首次接入可以指定目标。第一条命令预演 Codex 和 Gemini 的链接，第二条检查目标的当前状态。实际接入前核对每一项，再决定是否去掉 `--dry-run`。
 
 ```sh

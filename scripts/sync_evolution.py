@@ -1067,6 +1067,16 @@ def remote_display(url: Optional[str]) -> str:
     return "（远端地址已隐藏）"
 
 
+def _private_message(text: str, limit: int = 800) -> str:
+    """私库说明和通知先检查整段原文，避免截断后丢失路径或会话的判断依据。"""
+    try:
+        if policy.payload_reason("COMMIT_MESSAGE", text.encode("utf-8")):
+            return "[含私有信息或无法核实，已隐去]"
+        return redact_for_notify(text, limit)
+    except Exception:
+        return "[私有信息检查未完成，已隐去]"
+
+
 def build_sync_notification(*, message: str, commit_sha: str, remote_url: Optional[str],
                             sync_ok: bool, push_err: str = "",
                             push_out: str = "") -> Tuple[str, str]:
@@ -1079,7 +1089,7 @@ def build_sync_notification(*, message: str, commit_sha: str, remote_url: Option
     远端只给主机（路径/query 的令牌无法靠正则穷举）。
     """
     _remote_show = remote_display(remote_url)
-    _msg = redact_for_notify(message, 200)
+    _msg = _private_message(message, 200)
     _stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if sync_ok:
         return (
@@ -1097,7 +1107,7 @@ def build_sync_notification(*, message: str, commit_sha: str, remote_url: Option
          f"- **提交说明**：{_msg}\n"
          f"- **Commit**：`{commit_sha}`\n"
          f"- **私有远端**：`{_remote_show}`\n"
-         f"- **推送错误**：{redact_for_notify(push_err or push_out or '未知')}\n"
+         f"- **推送错误**：{_private_message(push_err or push_out or '未知')}\n"
          f"- **时间**：{_stamp}\n\n"
          f"*内容仅在本机，请修复远端认证后重跑*"),
     )
@@ -1193,7 +1203,7 @@ def _sync_selected(scope, message, notify, auto):
         expected_origin = policy._origin(EVOLUTION_DIR)
     if _scope_now() != scope:
         return _blocked("审核期间同步设置已变化，本轮未提交或推送")
-    safe_message = redact_for_notify(message, 200)
+    safe_message = _private_message(message, 200)
     result = policy.commit(EVOLUTION_DIR, plan, safe_message)
     if not result["ok"]:
         reason = result["reason"]
@@ -1290,7 +1300,7 @@ def _sync_selected(scope, message, notify, auto):
             # 标题与正文都来自纯函数 build_sync_notification：两个分支都脱敏（远端
             # URL 可能内嵌凭据、git 错误可能回显令牌），失败分支不说「已同步」。
             title, desp = build_sync_notification(
-                message=message, commit_sha=commit_sha, remote_url=remote_url,
+                message=safe_message, commit_sha=commit_sha, remote_url=remote_url,
                 sync_ok=_sync_ok, push_err=push_err or "", push_out=push_out or "")
             _rep = broadcast_message(title=title, desp=desp, tags="私有同步|进化")
             # 同步和通知分别报告。渠道级失败只写 stderr，不改变 Git 结论。

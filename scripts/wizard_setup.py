@@ -1226,7 +1226,8 @@ def _disposable(previous, data):
             and _signature(_file_map(previous)) == data["checksum"])
 
 
-def _publish(target, data, prepare, verify, *, link=False, verify_previous=None) -> Optional[str]:
+def _publish(target, data, prepare, verify, *, link=False, verify_previous=None,
+             keep_previous=False) -> Optional[str]:
     """先在同盘构建、校验，再短暂切换入口。返回值只报告提交后的旧副本清理问题。"""
     _safe_to_replace(target, data)
     old = _identity(target)
@@ -1285,7 +1286,9 @@ def _publish(target, data, prepare, verify, *, link=False, verify_previous=None)
                     return (f"新版已发布，旧副本凭据清除失败。请核对该客户端 skills 目录中的 "
                             f"{previous.name}，仅手动清除确认残留的普通凭据文件，勿跟随链接。"
                             + "；".join(failures))
-            if _disposable(previous, data):
+            if keep_previous and target.name == "snapshot" and not link:
+                print_text(f"  [i] 已按要求保留上一个共享快照 {previous.name}")
+            elif _disposable(previous, data):
                 _remove_owned(previous, old, target.parent)
             else:
                 print_text(f"  [i] 保留旧版未受管数据 {previous}")
@@ -1360,7 +1363,7 @@ def _verify_payload(path, expected, *, snapshot):
     return _signature(actual)
 
 
-def build_dist() -> Path:
+def build_dist(*, keep_previous: bool = False) -> Path:
     """构建一份已校验快照。失败计入 CLI 退出码，保留既有宿主入口。"""
     target = SKILL_ROOT / ".dist" / "snapshot"
     BUILD_DIST_WARNINGS.clear()
@@ -1369,7 +1372,7 @@ def build_dist() -> Path:
             _template_notice()
             expected = _file_map(SKILL_ROOT)
             verify = partial(_verify_payload, expected=expected, snapshot=True)
-            _publish(target, data, _prepare_snapshot, verify)
+            _publish(target, data, _prepare_snapshot, verify, keep_previous=keep_previous)
     except Exception as error:
         detail = _deployment_error(error)
         BUILD_DIST_WARNINGS.append(detail)
@@ -1939,6 +1942,8 @@ def print_status() -> bool:
 def _deployment_preview(args):
     """只读预演。不取文件锁，不做恢复、清理或配置初始化。"""
     print("[预演] 以下操作尚未执行。")
+    if args.keep_previous:
+        print("[预演] 如需重建共享快照，将保留上一份目录。私有区仍由两份快照共用。")
     if args.connect_agents and _blocked_connections(_selected(args.agent_names)):
         return 1
     failed = False
@@ -2043,7 +2048,7 @@ def _deployment_preview(args):
     return int(failed)
 
 
-def _deploy(mode):
+def _deploy(mode, *, keep_previous=False):
     # 先处理上次中断的已知目标。尤其是两次重命名之间中断的副本，
     # 否则巡检会把临时缺位的入口当成从未部署，永远跳过。
     try:
@@ -2080,7 +2085,8 @@ def _deploy(mode):
     BUILD_DIST_WARNINGS.clear()
     if links and mode != "copy":
         _shared_notice()
-        dist = build_dist()
+        # 保持默认部署与按旧接口提供的无参构建器兼容。
+        dist = build_dist(keep_previous=True) if keep_previous else build_dist()
         if not BUILD_DIST_WARNINGS:
             print(f"[*] 已重建分发快照（{len(links)} 个链接根） {dist}")
             rebuild = []
@@ -2227,6 +2233,8 @@ def _run_cli():
                           help="把链接形态改回独立副本（某些工具不跟随 Junction 时用）")
     g_deploy.add_argument("--mode", choices=["auto", "link", "copy"],
                           help="仅用于 --link 或 --deploy。auto 默认，link 只处理链接，copy 只处理副本")
+    g_deploy.add_argument("--keep-previous", action="store_true",
+                          help="仅用于 --deploy。重建共享快照时保留上一份目录，不复制私有区")
     g_deploy.add_argument("--check-deploy", action="store_true",
                           help="检查各 Agent 技能目录是否与仓库同步（含凭据残留巡检）")
 
@@ -2251,6 +2259,8 @@ def _run_cli():
         parser.error("一次只能执行一种操作。配置项可在同一条命令中设置")
     if args.mode and not (args.deploy or args.link):
         parser.error("--mode 需要与 --deploy 或 --link 一起使用")
+    if args.keep_previous and (not args.deploy or args.mode == "copy"):
+        parser.error("--keep-previous 仅用于 --deploy 的共享快照，不适用于独立副本")
     args.mode = args.mode or "auto"
     if args.set_private_remote is not None and not args.set_private_remote.strip():
         parser.error("--set-private-remote 需要非空远端地址")
@@ -2372,7 +2382,7 @@ def _run_cli():
     if args.deploy:
         try:
             with _deployment_transaction(args.mode):
-                return _deploy(args.mode)
+                return _deploy(args.mode, keep_previous=args.keep_previous)
         except (OSError, ValueError, RuntimeError) as error:
             print(f"[!] 部署未完成，请核对入口与恢复记录：{_deployment_error(error)}", file=sys.stderr)
             return 1
