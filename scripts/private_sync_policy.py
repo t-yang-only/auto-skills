@@ -41,6 +41,7 @@ OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 APPROVED = re.compile(r"knowledge/approved/([a-f0-9]{32})\.json")
 _HOST = r"[a-zA-Z0-9_.-]+"
 _JOURNAL = re.compile(r"journal/v1/ops-" + _HOST + r"\.jsonl")
+_STATS = re.compile(r"stats/skill-usage-" + _HOST + r"\.jsonl")
 _STREAM = r"(?:v2\+)?" + _HOST
 _REGISTRY = re.compile(
     r"registry/(?:hosts/" + _HOST + r"\.json|index/(?:summary(?:-v2)?\.md|(?:aliases|projects)-"
@@ -213,14 +214,39 @@ def load_scope(root: Path, memory: bool = False) -> Scope:
     return Scope(memory=memory, **flags)
 
 
+def _prompt_in_identifier(rel: str, parts: list[str]) -> bool:
+    """prompt-lab 可为项目、技能或主机名。只放行固定结构中的标识位。"""
+    hits = [i for i, part in enumerate(parts) if "prompt" in part]
+    if len(hits) != 1:
+        return False
+    index = hits[0]
+    ident = parts[index]
+    if _REGISTRY.fullmatch(rel) or _JOURNAL.fullmatch(rel) or _STATS.fullmatch(rel):
+        if index == len(parts) - 1:
+            ident = re.sub(r"\.jsonl?$", "", ident)
+            ident = re.sub(r"^(?:ops|skill-usage|projects|aliases|events)-(?:v2\+)?", "", ident)
+    elif index == 2 and parts[:2] == ["memory", "projects"] and _MEMORY.fullmatch(rel):
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,63}", rel.split("/")[2]):
+            return False
+    elif index == 1 and _SKILL.fullmatch(rel):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", rel.split("/")[1]):
+            return False
+    else:
+        return False
+    label = re.sub("[._-]", "", ident)
+    return ("prompts" not in ident and "rawprompt" not in label
+            and label not in _RAW_KEYS and ident.split(".", 1)[0] != "prompt")
+
+
 def path_reason(rel: str, scope: Scope) -> Optional[str]:
     """允许返回 None，拒绝只返回原因。按 Git 路径的大小写和完整文件名匹配。"""
     if rel in _DOCS:
         return None
     if not rel or "\\" in rel or ":" in rel or _CONTROLS.search(rel) or "\n" in rel or "\r" in rel:
         return "invalid-path"
-    parts = rel.casefold().split("/")
-    if rel.casefold() in _CONFIG:
+    folded = rel.casefold()
+    parts = folded.split("/")
+    if folded in _CONFIG:
         return "local-config"
     if parts[:2] == ["registry", ".local"]:
         return "local-registry"
@@ -228,7 +254,8 @@ def path_reason(rel: str, scope: Scope) -> Optional[str]:
         return "local-memory-index"
     if any(p in {"secrets", "credentials", ".env", "keys", "tokens"} for p in parts):
         return "local-private"
-    if any("prompt" in p or "transcript" in p or "原始提示词" in p for p in parts):
+    if (any("transcript" in p or "原始提示词" in p for p in parts)
+            or ("prompt" in folded and not _prompt_in_identifier(rel, parts))):
         return "raw-prompt"
     if (any(not p or p.startswith(".") or p in _HIDDEN or p.endswith((".", " ")) for p in parts)
             or re.search(r"\.(?:tmp|bak)-[^/]+$", parts[-1])
@@ -261,7 +288,7 @@ def path_reason(rel: str, scope: Scope) -> Optional[str]:
         return "legacy-journal"
     if rel.startswith("journal/local/"):
         return "local-journal"
-    if re.fullmatch(r"stats/skill-usage-" + _HOST + r"\.jsonl", rel):
+    if _STATS.fullmatch(rel):
         return None if scope.sync_stats else "stats-off"
     return "not-allowed"
 

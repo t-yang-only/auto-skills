@@ -2387,6 +2387,17 @@ def _any_secret_shaped(obj: Any) -> bool:
     return False
 
 
+def _standard_event_time(value: str) -> bool:
+    """限本工具生成的秒或微秒精度 ISO 时间，解析后须逐字往返。"""
+    if len(value) not in (19, 25, 26, 32):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return stamp.isoformat(timespec="microseconds" if "." in value else "seconds") == value
+
+
 def _event_text(text: str, limit: int, seen: Optional[set]) -> str:
     """同一批读取的重复短文本只检查一次。仅记住原样返回的文本，不缓存原始敏感值。"""
     if seen is None or len(text) > 512:
@@ -2446,7 +2457,10 @@ def _redact_tree(obj: Any, limits: Optional[Dict[str, int]] = None,
         # 元组也要递归：JSON 序列化会把元组写成数组，不处理就等于明文直达事件文件。
         return [_redact_tree(v, limits, _key, _seen) for v in obj]
     if isinstance(obj, str):
-        return _event_text(obj, limits.get(_key, 0), _seen)
+        limit = limits.get(_key, 0)
+        if _seen is not None and _key in ("at", "ts") and not limit and _standard_event_time(obj):
+            return obj
+        return _event_text(obj, limit, _seen)
     return obj
 
 

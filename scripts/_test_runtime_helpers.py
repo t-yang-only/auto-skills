@@ -1443,9 +1443,93 @@ class RouterCLI(unittest.TestCase):
             self.assertIn("OSError", err.getvalue())
             self.assertNotIn("sensitive-marker", err.getvalue())
 
+    def test_trace_failure_keeps_structured_exit_without_echoing_details(self):
+        db = Mock()
+        failure = PermissionError("private-marker")
+        db.record_tool_trace_db.side_effect = failure
+        with patch.object(self.router, "_sibling", return_value=db), \
+                patch.object(self.router, "_db_note") as diagnostic, \
+                patch.object(cm, "setup_status", return_value=(True, None)), \
+                patch.object(sys, "argv", ["router", "trace", "sample", "--query", "private-marker"]), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.router.main(), 3)
+        self.assertNotIn("private-marker", out.getvalue() + err.getvalue())
+        report = json.loads(out.getvalue())
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"], "PermissionError")
+        self.assertEqual(report["error_code"], "TRACE_FAILED")
+        self.assertIn("db --status", report["recovery_hint"])
+        diagnostic.assert_called_once_with("cmd_trace", failure)
+
+    def test_coordination_only_falls_back_before_dispatch_and_for_missing_entry(self):
+        from types import SimpleNamespace
+        legacy = Mock()
+        legacy.main.return_value = 4
+        primary = Mock()
+        old = {"tools.nm_skills.scripts": SimpleNamespace(nm_register=legacy)}
+        for package, name in (("", "nm_register"), ("scripts", "scripts.nm_register")):
+            missing = ModuleNotFoundError("private-marker", name=name)
+            with patch.dict(sys.modules, old), patch.object(self.router, "__package__", package), \
+                    patch.object(self.router, "_sibling", side_effect=missing):
+                self.assertEqual(self.router._subcommand("claim"), 4)
+        self.assertEqual(legacy.main.call_count, 2)
+        legacy.reset_mock()
+        for during_import, error in ((True, ModuleNotFoundError("private-marker", name="other_module")),
+                                     (False, ImportError("private-marker")), (False, RuntimeError("private-marker"))):
+            primary.reset_mock()
+            primary.main.side_effect = error
+            with self.subTest(phase=during_import, failure=type(error).__name__), \
+                    patch.dict(sys.modules, old), patch.object(self.router, "_sibling", return_value=primary,
+                                                              side_effect=error if during_import else None), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as stopped:
+                self.router._subcommand("claim")
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("nm_register", err.getvalue())
+            self.assertIn(type(error).__name__, err.getvalue())
+            self.assertNotIn("private-marker", err.getvalue())
+            self.assertEqual(primary.main.call_count, 0 if during_import else 1)
+            legacy.main.assert_not_called()
+
+    def test_agent_connection_error_and_summary_are_safe(self):
+        for unexpected in (False, True):
+            wizard = Mock(CONNECT_FAILURES=[], PURGE_FAILURES=[])
+            wizard.connect_agents.side_effect = (RuntimeError("private-marker") if unexpected
+                                                 else lambda: wizard.CONNECT_FAILURES.append("private-marker"))
+            wizard.purge_deployed_secrets.side_effect = lambda: wizard.PURGE_FAILURES.append("private-marker")
+            with self.subTest(unexpected=unexpected), patch.object(self.router, "_sibling", return_value=wizard), \
+                    patch.object(cm, "setup_status", return_value=(True, None)), \
+                    patch.object(self.router, "_deployment_source_issue", return_value=None), \
+                    patch.object(sys, "argv", ["router", "agent-sync"]), \
+                    redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as stopped:
+                self.router.main()
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("private-marker", err.getvalue())
+            if unexpected:
+                self.assertIn("RuntimeError", err.getvalue())
+            else:
+                wizard.purge_deployed_secrets.assert_called_once()
+                self.assertIn("1 项连接或旧副本清理问题", err.getvalue())
+                self.assertIn("1 处历史凭据", err.getvalue())
+
+    def test_knowledge_error_preserves_json_channel(self):
+        kb = Mock()
+        kb.main.side_effect = RuntimeError("private-marker")
+        with patch.object(self.router, "_sibling", return_value=kb), \
+                patch.object(sys, "argv", ["router", "kb", "audit", "--json"]), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.router.main(), 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("RuntimeError", err.getvalue())
+        self.assertNotIn("private-marker", err.getvalue())
+        kb.main.assert_called_once_with(read_only=True)
+
     def test_knowledge_commands_are_read_only(self):
         for alias in ("kb", "knowledge"):
-            for command in ("list", "status", "files", "search", "review", "vector-status",
+            for command in ("list", "status", "files", "search", "review", "audit", "vector-status",
                             "--help", None):
                 kb = Mock()
                 kb.main.return_value = 0

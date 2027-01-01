@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
@@ -314,6 +315,54 @@ class TestVectorStore(unittest.TestCase):
         with self.assertRaises(KnowledgeError):
             self.find(project="../unrelated")
 
+    def test_integral_dimension_is_normalized_before_binding_to_sqlite(self):
+        class Width(int):
+            pass
+
+        self.provider.dimension = Width(3)
+        self.assertIs(type(vs.Namespace("demo", "x", Width(3)).dimension), int)
+        self.add()
+        self.sync()
+        self.provider.dimension = 3
+        self.assertEqual(self.sync()["upserts"], 0)
+        self.assertEqual(self.find()["mode"], "vector")
+        with sqlite3.connect(self.index.path) as db:
+            stored = db.execute("SELECT typeof(dimension), dimension FROM vectors").fetchone()
+        db.close()
+        self.assertEqual(stored, ("integer", 3))
+
+    def test_real_scores_are_validated_before_sorting_and_serializable(self):
+        first = self.add()
+        second = self.add("定期检查备份是否完整，并记录恢复用时。")
+        self.sync()
+        known = self.kb.approved_manifest("demo")
+        rows = [vs.Match(first, known[first], score)
+                for score in (True, "1.0", 1.1, -1.1, float("inf"), float("nan"))]
+        rows.extend([vs.Match(second, known[second], Fraction(3, 4)),
+                     vs.Match(first, known[first], Fraction(1, 2)),
+                     vs.Match(first, known[first], Fraction(1, 4)),
+                     vs.Match([], None, 1)])
+        with patch.object(self.index, "query", return_value=rows):
+            result = self.find()
+        self.assertEqual(result["mode"], "vector")
+        self.assertEqual([(h["id"], h["score"]) for h in result["hits"]],
+                         [(second, 0.75), (first, 0.5)])
+        self.assertTrue(all(type(h["score"]) is float for h in result["hits"]))
+        json.dumps(result, allow_nan=False)
+
+    def test_result_properties_cannot_surface_provider_errors(self):
+        class BadRow:
+            @property
+            def score(self):
+                raise KnowledgeError("private provider output")
+
+        self.add()
+        self.sync()
+        with patch.object(self.index, "query", return_value=[BadRow()]):
+            result = self.find()
+        self.assertEqual(result["mode"], "lexical")
+        self.assertNotIn("private provider", json.dumps(result))
+
     def test_failed_first_commit_can_be_retried(self):
         self.add()
         connect = sqlite3.connect
@@ -538,7 +587,7 @@ os._exit(71)
 
     def test_schema_and_invalid_parameters(self):
         self.add()
-        for dimension in (0, True, -1, 1000000):
+        for dimension in (0, True, -1, 1000000, 3.0, "3", Fraction(3, 1)):
             with self.subTest(dimension=dimension):
                 self.provider.dimension = dimension
                 with self.assertRaises(vs.VectorError):

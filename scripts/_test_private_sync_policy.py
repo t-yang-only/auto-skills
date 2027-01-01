@@ -139,7 +139,7 @@ class PrivateSyncTest(unittest.TestCase):
                 mock.patch.object(policy, "_status_paths", side_effect=forbidden), \
                 mock.patch.object(policy, "_remote_oid", side_effect=forbidden), \
                 mock.patch.object(policy, "load_scope", side_effect=forbidden), \
-                mock.patch.object(sync, "memory_sync_enabled", side_effect=forbidden), \
+                mock.patch.object(sync, "_memory_sync_status", side_effect=forbidden), \
                 mock.patch.object(sync, "journal_record", side_effect=forbidden):
             for rel, reason in ((hidden, "local-private"), ("config.yaml", "local-config"),
                                 ("journal/local/ops-x.jsonl", "local-journal"),
@@ -189,6 +189,73 @@ class PrivateSyncTest(unittest.TestCase):
                 self.assertNotIn("selected body", json.dumps(report))
                 self.assertNotIn("working version", json.dumps(report))
         self.assertEqual((self.root / ".git/index").read_bytes(), baseline)
+
+    def test_explain_memory_configuration_does_not_emit_paths_or_mutate(self):
+        self.git("init", "-b", "main")
+        self.put("memory/MEMORY.md", "local-only-fixture\n")
+        cfg = self.put("memory/config.yaml", "sync:\n  enabled: true\n")
+        second = self.root / "other-copy"
+        os.link(cfg, second)
+
+        def inspect_issue(code):
+            snapshot = cfg.read_bytes(), cfg.stat().st_mtime_ns
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                rc, report = self.preview("--explain", "memory/MEMORY.md")
+                rc2, plan = self.preview("--plan")
+            self.assertEqual((rc, rc2), (0, 0))
+            self.assertEqual(report["reason"], "memory-off")
+            self.assertFalse(report["content_checked"])
+            self.assertEqual(report["memory_issue"], code)
+            self.assertEqual(report["hint"], sync._POLICY_HINTS[code])
+            self.assertEqual(plan["memory_issue"], code)
+            self.assertEqual(err.getvalue(), "")
+            for value in (str(self.root), "local-only-fixture", "original-value"):
+                self.assertNotIn(value, str(report))
+                self.assertNotIn(value, str(plan))
+            self.assertEqual((cfg.read_bytes(), cfg.stat().st_mtime_ns), snapshot)
+
+        inspect_issue("memory-config-location")
+        second.unlink()
+        cfg.write_bytes(b"sync:\n  enabled: true\n  enabled: false\n# original-value\n")
+        inspect_issue("memory-config-invalid")
+        cfg.write_bytes(b"sync:\n  enabled: maybe\n")
+        inspect_issue("memory-config-invalid")
+        cfg.write_bytes(b"\xfforiginal-value")
+        inspect_issue("memory-config-unreadable")
+        with mock.patch.dict(os.environ, {"AUTO_SKILLS_MEMORY_DIR": str(self.root / "elsewhere")}):
+            inspect_issue("memory-directory")
+        cfg.write_bytes(b"sync:\n  enabled: false\n")
+        self.assertNotIn("memory_issue", self.preview("--explain", "memory/MEMORY.md")[1])
+        cfg.write_bytes(b"sync:\n  enabled: true\n")
+        self.assertEqual(self.preview("--explain", "memory/MEMORY.md")[1]["reason"], "selected")
+
+    def test_explain_specific_hints_and_metadata_failures(self):
+        self.git("init", "-b", "main")
+        config = self.put("config.yaml", "private_sync:\n  sync_stats: false\n")
+        os.link(config, self.root / "config-original")
+        with mock.patch.object(policy, "_disk_bytes", side_effect=AssertionError("no content")):
+            for action in (("--explain", "README.md"), ("--status",)):
+                rc, report = self.preview(*action)
+                self.assertEqual((rc, report["error"]), (1, "config-link"))
+                self.assertIn("独立普通文件", report["hint"])
+        config.unlink()
+        for path, hint in (("custom_skills/private-label/templates/manual.md", "SKILL.md"),
+                           ("memory/daily/2026-02-09.MD", "大小写"),
+                           ("registry/README.md", "主机记录"), ("profile/personal.txt", "user_habits.yaml")):
+            rc, report = self.preview("--explain", path)
+            self.assertEqual((rc, report["reason"]), (0, "not-allowed"))
+            self.assertIn(hint, report["hint"])
+            self.assertFalse(report["content_checked"])
+            self.assertNotIn("private-label", str(report))
+        for code in ("git-link", "wrong-repository", "git-unavailable", "invalid-git-path",
+                     "config-unreadable", "repository-unreadable", "git-ls-files-failed"):
+            with mock.patch.object(policy, "_check_root", side_effect=policy.PolicyError(code)):
+                rc, report = self.preview("--explain", "README.md")
+            self.assertEqual((rc, report["error"]), (1, code))
+            self.assertEqual(report["hint"], sync._POLICY_HINTS[code])
+            self.assertFalse(report["remote_checked"])
+        for code in ("validator-error", "validation-error", "decision-unreadable", "file-changed"):
+            self.assertIn("请", sync._POLICY_HINTS[code])
 
     def test_explain_invalid_and_uninitialized_stay_read_only(self):
         missing = self.root / "missing"
@@ -775,6 +842,73 @@ class PrivateSyncTest(unittest.TestCase):
         for rel in ("memory/config.yaml", "memory/projects/index.json", "memory/notes.txt", "memory/prompts.json",
                     "memory/projects/sample/attachment.md", "memory/daily/misc.md"):
             self.assertIsNotNone(policy.path_reason(rel, active), rel)
+
+    def test_prompt_word_in_fixed_identifiers_only(self):
+        import agent_memory as memory
+        import skill_usage
+        self.initialize()
+        scope = policy.Scope(memory=True, sync_handoffs=True)
+        host = "prompt-lab"
+        project = {"path": str(self.root.parent / "demo"), "name": "Demo"}
+        pid, shard = registry.pid_of(registry.identity_of(project))
+        folder = f"registry/projects/{shard}/{pid}"
+        name = "custom_skills/prompt-helper"
+        memory_rel = "memory/projects/prompt-studio/KEY.md"
+        with mock.patch.object(registry, "host_key", return_value=host), \
+                mock.patch.object(registry, "machine_block", return_value={"host": host}), \
+                mock.patch.object(registry, "is_enabled", return_value=True), \
+                mock.patch.object(skill_usage, "_hostname", return_value=host), \
+                mock.patch.object(op_journal, "_hostname", return_value=host):
+            self.assertTrue(registry.register_event("note", project=project, note="已核对项目文档"))
+            self.assertTrue(skill_usage.record_route("fixture-query-only", "L1", ["prompt-helper"]))
+            self.assertTrue(op_journal.record("repo.push", ok=True, pushed=True, files=2, commit="abc1234"))
+            self.assertTrue(memory.append_entry(self.root / memory_rel, "文档已审核"))
+        ordinary = (f"{name}/SKILL.md", f"{name}/scripts/prepare.py", f"{name}/references/steps.md")
+        for path in ordinary:
+            self.put(path, "# reviewed instructions\n")
+        expected = [*ordinary, memory_rel, f"{folder}/events-{host}.jsonl",
+                    f"journal/v1/ops-{host}.jsonl", f"stats/skill-usage-{host}.jsonl"]
+        for rel in (f"registry/hosts/{host}.json", f"registry/index/projects-v2+{host}.jsonl",
+                    f"registry/index/aliases-{host}.jsonl", f"{folder}/events-v2+{host}.jsonl",
+                    f"{folder}/history/{host}/events-202512.jsonl", *expected):
+            self.assertIsNone(policy.path_reason(rel, scope), rel)
+        self.assertEqual(policy.path_reason(memory_rel, self.scope), "memory-off")
+        blocked = (
+            f"{name}/references/prompt.md", f"{name}/scripts/prompt.py",
+            f"{name}/references/prompts/list.md", f"{name}/attachment.md",
+            "custom_skills/prompts/SKILL.md", "custom_skills/raw_prompt/SKILL.md",
+            "custom_skills/system-prompt/SKILL.md", "custom_skills/transcript-reader/SKILL.md",
+            "memory/projects/prompts/KEY.md", "memory/projects/prompt-studio/prompts.json",
+            "memory/prompts.json", "memory/projects/prompt-studio/attachment.md",
+            "handoffs/prompt-lab.md", "registry/hosts/prompts.json", "journal/v1/prompts.jsonl",
+            f"stats/skill-usage-{host}.jsonl.bak", f"stats/other-{host}.jsonl",
+            f"{folder}/history/{host}/extra.jsonl", f"journal/ops-{host}.jsonl",
+        )
+        for rel in blocked:
+            self.put(rel, "local-only-fixture\n")
+            self.assertIsNotNone(policy.path_reason(rel, scope), rel)
+        unsafe = {
+            f"{name}/references/session.md": "User: fixture-query-only\nAssistant: local-only-fixture\n",
+            "memory/projects/prompt-studio/MEMORY.md": "Raw prompt: fixture-query-only\n",
+            f"stats/skill-usage-{host}-old.jsonl": '{"query":"fixture-query-only"}\n',
+            f"journal/v1/ops-{host}-old.jsonl": '{"raw_prompt":"fixture-query-only"}\n',
+            f"{folder}/events-{host}-old.jsonl": '{"messages":[{"role":"user","content":"draft"}]}\n',
+        }
+        for rel, value in unsafe.items():
+            self.put(rel, value)
+            self.assertIsNone(policy.path_reason(rel, scope), rel)
+            self.assertEqual(policy.payload_reason(rel, value.encode(), scope), "raw-prompt", rel)
+        plan = policy.inspect(self.root, scope)
+        self.assertTrue(set(expected).issubset(plan.selected), (list(plan.selected), plan.report()))
+        self.assertFalse((set(blocked) | set(unsafe)).intersection(plan.selected))
+        self.assertTrue(policy.commit(self.root, plan, "reviewed records")["ok"])
+        result = policy.push(self.root, scope)
+        self.assertTrue(result["pushed"], result)
+        actual = set(self.git("ls-tree", "-r", "--name-only", "main", cwd=self.remote).splitlines())
+        self.assertTrue(set(expected).issubset(actual))
+        self.assertFalse((set(blocked) | set(unsafe)).intersection(actual))
+        self.assertNotIn("fixture-query-only",
+                         self.git("show", f"main:stats/skill-usage-{host}.jsonl", cwd=self.remote))
 
     def test_absent_config_parser_preserves_original(self):
         config = self.put("config.yaml", "private_sync:\n  auto_push: false\n")

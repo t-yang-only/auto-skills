@@ -957,24 +957,24 @@ def _pull_rebase() -> int:
     return 0 if pull_private_evolution() else 1
 
 
-def memory_sync_enabled() -> bool:
-    """记忆层跨端同步开关（单一来源：.evolution/memory/config.yaml 的 sync.enabled）。
-
-    模块缺失时按**关闭**处理：宁可不同步记忆，也不让记忆悄悄进库——记忆里有用户
-    画像与项目细节，误同步的代价远高于「这次没同步」。
-    """
+def _memory_sync_status() -> Tuple[bool, str]:
+    """预览与同步只读同一份记忆设置，诊断不经由全局输出流。"""
     try:
         root = _validate_entry()
         if __package__:
             from . import agent_memory
         else:
             import agent_memory
-        # 独立记忆库的开关不能启用另一私有仓库中的记忆文件。
-        if agent_memory.memory_dir() != root / "memory":
-            return False
-        return bool(agent_memory.sync_enabled())
+        return agent_memory.sync_config_status(root / "memory")
+    except ImportError:
+        return False, "memory-module-unavailable"
     except Exception:
-        return False
+        return False, "memory-config-unreadable"
+
+
+def memory_sync_enabled() -> bool:
+    """记忆只在当前私库下的设置明确启用时参与同步。"""
+    return _memory_sync_status()[0]
 
 
 def apply_memory_sync_policy() -> bool:
@@ -1566,7 +1566,21 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
 
 
 _ROOT_HINT = "请核对私有目录或从源码目录运行 wizard_setup.py --check-deploy，检查快照与链接。"
+_GIT_READ_HINT = ("无法核对本地 Git 状态。请在私有库中运行 git --no-optional-locks status --short，"
+                  "核对仓库、权限及索引后重试。")
 _POLICY_HINTS = {
+    "git-unavailable": "请检查 git --version 和本机 Git 的可用性，再重试只读检查。",
+    "git-link": "仓库元数据目录是链接。请核对私有库来源与部署，保留现有文件。",
+    "repository-unreadable": "无法读取仓库元数据。请核对本机 Git 文件和目录权限。",
+    "wrong-repository": "请在私有目录运行 git rev-parse --show-toplevel，确认仓库根就是此目录。",
+    "git-rev-parse-failed": _GIT_READ_HINT,
+    "git-ls-files-failed": _GIT_READ_HINT,
+    "git-status-failed": _GIT_READ_HINT,
+    "incomplete-git-output": _GIT_READ_HINT,
+    "invalid-git-status": _GIT_READ_HINT,
+    "unexpected-git-status": _GIT_READ_HINT,
+    "missing-branch-state": _GIT_READ_HINT,
+    "invalid-git-path": "Git 文件清单含非 UTF-8 路径。请在本机核对路径编码，保留原件。",
     "local-copy": "当前是独立副本，仅保留本机内容。请从源码或已核实的分发快照运行同步。",
     "deployment-unavailable": _ROOT_HINT,
     "deployment-unverified": _ROOT_HINT,
@@ -1626,26 +1640,62 @@ _POLICY_HINTS = {
     "invalid-record": "无法解析结构化记录。请核对格式和重复字段，不要覆盖原件。",
     "invalid-portable": "摘要字段或项目标识与原登记不一致。请保留副本并用 project_registry.py migrate-paths 核对。",
     "validator-missing": "请安装完整脚本和 requirements.txt 中的依赖，再次检查。",
+    "validator-error": "审批校验未完成。请保留原件，用当前版本的知识库工具复核条目和依赖。",
+    "validation-error": "内容检查未完成。请核对脚本版本和依赖，保留原件再重试。",
+    "decision-unreadable": "无法核对审批决定。请检查本机审核记录及目录权限，再复核条目。",
+    "file-changed": "检查期间文件发生变化。请等待写入完成并重新预览。",
     "oversize": "文件超过检查上限。请先按文件类型归档或拆分。",
     "oversize-record": "单行内容超过检查上限。请整理成较短的可核对记录。",
     "unreadable": "文件不可读，请核对访问权限后重试。",
     "config-dependency": "请用当前 Python 安装 requirements.txt 中的依赖后重试。",
-    "config-invalid": "请核对本机配置的分组、重复键与布尔开关。",
+    "config-invalid": "请核对本机配置的分组、重复键与布尔开关。配置未修改。",
+    "config-link": "本机配置必须为独立普通文件。请核对配置位置及链接，保留原件。",
+    "config-unreadable": "无法读取本机配置。请核对读取权限和 UTF-8 编码后重试。",
+    "memory-directory": "记忆目录与当前私有库不一致。请核对 AUTO_SKILLS_MEMORY_DIR 指向。",
+    "memory-config-location": "记忆配置位置异常。请确认其为独立普通文件，检查链接和目录权限。",
+    "memory-config-unreadable": "无法读取记忆配置。请检查目录权限和 UTF-8 编码。",
+    "memory-config-invalid": "记忆配置无效。请核对重复键和 sync.enabled，使用明确的 true 或 false。",
+    "memory-module-unavailable": "无法加载记忆模块。请核对脚本版本及依赖后重试。",
     "not-allowed": "路径未列入同步范围。请核对目录、文件名和扩展名。",
+}
+
+
+_SCOPE_HINTS = {
+    "memory": ("请核对记忆目录、文件名大小写和日期格式。项目内仅接受 MEMORY.md、KEY.md 及对应归档。"
+               "手写说明及其它附件保留本机。"),
+    "custom_skills": ("每个私有技能仅纳入 SKILL.md、README.md、LICENSE、references 下的 Markdown"
+                      " 和 scripts 下的 py、js、mjs、ts、sh、ps1 文件。请核对相对层级和扩展名。"),
+    "registry": "请核对项目登记工具生成的主机记录、项目分片和索引名。手写说明及附件只保留在本机。",
+    "profile": "仅审核用户主动维护的 user_habits.yaml 偏好设置。请核对文件名和大小写。",
+    "stats": "仅审核由工具生成的按主机分开的调用统计。请核对文件名与扩展名。",
+    "journal": "仅审核版本化的操作摘要。请用 op_journal.py --paths 核对本机日志与回执位置。",
 }
 
 
 def print_explanation(relative: str, json_output=False) -> int:
     """只读解释单项范围，不回显正文、路径、凭据或远端地址。"""
+    memory_issue = ""
+
+    def read_memory_setting():
+        nonlocal memory_issue
+        enabled, memory_issue = _memory_sync_status()
+        return enabled
+
     try:
         _validate_entry()
-        report = policy.explain(EVOLUTION_DIR, relative, memory_enabled=memory_sync_enabled)
+        report = policy.explain(EVOLUTION_DIR, relative, memory_enabled=read_memory_setting)
         report["ok"] = True
         reason = report["reason"]
     except policy.PolicyError as exc:
         reason = str(exc)
         report = {"ok": False, "error": reason, "remote_checked": False}
     report["hint"] = _POLICY_HINTS.get(reason, "无法确认此文件的入库状态。请核对本机配置与 Git 状态。")
+    if reason == "not-allowed":
+        category = relative.replace("\\", "/").removeprefix("./").split("/", 1)[0]
+        report["hint"] = _SCOPE_HINTS.get(category, report["hint"])
+    if memory_issue:
+        report["memory_issue"] = memory_issue
+        report["hint"] = ("" if reason == "memory-off" else report["hint"] + " ") + _POLICY_HINTS[memory_issue]
     if json_output:
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
     else:
@@ -1659,8 +1709,11 @@ def print_status(json_output=False) -> int:
     """只读：不建库、不写忽略规则、不刷新索引、不连接远端。"""
     try:
         _validate_entry()
-        scope = policy.load_scope(EVOLUTION_DIR, memory=memory_sync_enabled())
+        enabled, memory_issue = _memory_sync_status()
+        scope = policy.load_scope(EVOLUTION_DIR, memory=enabled)
         status = policy.preview(EVOLUTION_DIR, scope)
+        if memory_issue:
+            status["memory_issue"] = memory_issue
         if status["repository"]:
             _, remote_state = _probe_private_remote()
             if remote_state == "error":
@@ -1684,16 +1737,11 @@ def print_status(json_output=False) -> int:
                                     and not _auto_disabled())
     except policy.PolicyError as exc:
         if json_output:
-            print(json.dumps({"ok": False, "error": str(exc), "remote_checked": False}))
+            print(json.dumps({"ok": False, "error": str(exc), "remote_checked": False,
+                              "hint": _POLICY_HINTS.get(str(exc), _GIT_READ_HINT)}, ensure_ascii=False))
         else:
             print("[!] 无法读取私库计划（%s）" % exc, file=sys.stderr)
-            if str(exc).startswith("evolution-") or str(exc) == "invalid-snapshot":
-                print(_ROOT_HINT, file=sys.stderr)
-            elif str(exc) == "config-dependency":
-                print("请用当前 Python 安装 requirements.txt 中的依赖后重试，配置未修改。", file=sys.stderr)
-            elif str(exc).startswith("config-"):
-                print("请核对本机 .evolution/config.yaml 的分组、重复键与布尔开关。配置未修改。",
-                      file=sys.stderr)
+            print(_POLICY_HINTS.get(str(exc), _GIT_READ_HINT), file=sys.stderr)
         return 1
     if json_output:
         print(json.dumps(dict(status, ok=True), ensure_ascii=False, sort_keys=True))
@@ -1723,6 +1771,8 @@ def print_status(json_output=False) -> int:
         print("  本机落后。核对本地改动后，可运行 sync_evolution.py --pull 显式快进。")
     reasons = set().union(*(status.get(k, {}) for k in
                             ("reasons", "tracked_reasons", "history_reasons", "incoming_reasons")))
+    if status.get("memory_issue"):
+        print("  " + _POLICY_HINTS[status["memory_issue"]])
     if status.get("memory_filter_issue"):
         print("  " + _POLICY_HINTS[status["memory_filter_issue"]])
     if "local-memory-index" in reasons:

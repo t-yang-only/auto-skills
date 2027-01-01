@@ -2940,8 +2940,10 @@ def cmd_trace(argv: List[str]) -> int:
                           "stage": a.stage}, ensure_ascii=False))
         return 0 if ok else 3
     except Exception as e:
-        _db_note(f"cmd_trace:{a.tool_name}", e)
-        print(json.dumps({"ok": False, "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+        _db_note("cmd_trace", e)
+        print(json.dumps({"ok": False, "error": type(e).__name__, "error_code": "TRACE_FAILED",
+                          "recovery_hint": "请用 python scripts/auto_router.py db --status 检查数据库状态。"},
+                         ensure_ascii=False))
         return 3
 
 
@@ -3007,11 +3009,10 @@ def _cli_connect_agents() -> int:
     wizard_setup.purge_deployed_secrets()
     _pf = list(wizard_setup.PURGE_FAILURES)
     if _fails:
-        print(f"[ERROR] {len(_fails)} 个 Agent 连接失败：{'、'.join(_fails)}",
-              file=sys.stderr)
+        print(f"[ERROR] 有 {len(_fails)} 项连接或旧副本清理问题。"
+              "请运行 python scripts/wizard_setup.py --check-deploy 检查分发状态。", file=sys.stderr)
     if _pf:
-        print(f"[ERROR] {len(_pf)} 处历史凭据清除失败：{'、'.join(_pf)}",
-              file=sys.stderr)
+        print(f"[ERROR] {len(_pf)} 处历史凭据清除失败，请检查旧副本的文件权限。", file=sys.stderr)
     return 1 if (_fails or _pf) else 0
 
 
@@ -3105,15 +3106,18 @@ def _subcommand(command: str) -> int:
     # 1. 优先检测是否为 nm-skills 多 Agent 协同排他子命令
     if command in _COORD_COMMANDS:
         try:
-            nm_register = _sibling("nm_register")
-            return nm_register.main()
-        except ImportError:
             try:
+                nm_register = _sibling("nm_register")
+            except ModuleNotFoundError as exc:
+                # 只在主入口确实缺失时兼容旧布局。协同操作开始后不能切换实现再执行一次。
+                if exc.name != (f"{__package__}.nm_register" if __package__ else "nm_register"):
+                    raise
                 from tools.nm_skills.scripts import nm_register
-                return nm_register.main()
-            except Exception as e:
-                print(f"[ERROR] 调用 nm-skills 协同模块失败: {e}")
-                sys.exit(1)
+            return nm_register.main()
+        except Exception as exc:
+            print(f"[ERROR] 调用协同模块 nm_register 失败（{type(exc).__name__}）。"
+                  "请先查看 board 核对任务状态。", file=sys.stderr)
+            sys.exit(1)
 
     if command in _DELEGATES:
         return _delegate(command)
@@ -3128,8 +3132,9 @@ def _subcommand(command: str) -> int:
         # （agy 第 87 轮缺陷 5）。
         try:
             sys.exit(_cli_connect_agents())
-        except Exception as e:
-            print(f"[ERROR] 跨 Agent 连接失败: {e}")
+        except Exception as exc:
+            print(f"[ERROR] 跨 Agent 连接失败（{type(exc).__name__}）。"
+                  "请运行 python scripts/wizard_setup.py --check-deploy 检查分发状态。", file=sys.stderr)
             sys.exit(1)
 
     return cmd_trace(sys.argv[2:])
@@ -3150,13 +3155,17 @@ def _knowledge_query() -> int:
               file=sys.stderr)
         return 2
     try:
-        kb = _sibling("knowledge_base")
-        inspect.signature(kb.main).bind(read_only=True)
-    except (ImportError, AttributeError, ValueError, TypeError):
-        print("[ERROR] 当前知识库模块未安装或缺少只读接口，请更新 scripts/knowledge_base.py。",
-              file=sys.stderr)
-        return 2
-    return kb.main(read_only=True)
+        try:
+            kb = _sibling("knowledge_base")
+            inspect.signature(kb.main).bind(read_only=True)
+        except (ImportError, AttributeError, ValueError, TypeError):
+            print("[ERROR] 当前知识库模块未安装或缺少只读接口，请更新 scripts/knowledge_base.py。",
+                  file=sys.stderr)
+            return 2
+        return kb.main(read_only=True)
+    except Exception as exc:
+        print(f"[ERROR] 只读知识库查询失败（{type(exc).__name__}），请核对知识库配置。", file=sys.stderr)
+        return 1
 
 
 def _preview_route(query: str, mode: str, warning_code: Optional[str] = None) -> int:

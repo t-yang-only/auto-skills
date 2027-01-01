@@ -17,7 +17,7 @@ import struct
 import tempfile
 import sys
 from collections.abc import Set
-from numbers import Real
+from numbers import Integral, Real
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
@@ -53,8 +53,14 @@ class Namespace:
         if (not isinstance(self.model_id, str)
                 or not re.fullmatch(r"[\w][\w.-]{0,95}", self.model_id)):
             raise VectorError("需要不含路径或凭据的模型版本标识")
-        if type(self.dimension) is not int or not 1 <= self.dimension <= _MAX_DIM:
+        if isinstance(self.dimension, bool) or not isinstance(self.dimension, Integral):
+            raise VectorError("向量维数必须是整数")
+        # Some numerical libraries expose buffer-backed integers. Bind a
+        # native integer so SQLite never stores a dimension as a BLOB.
+        width = int(self.dimension)
+        if not 1 <= width <= _MAX_DIM:
             raise VectorError("向量维数超出范围")
+        object.__setattr__(self, "dimension", width)
 
     def params(self):
         return self.project, self.model_id, self.dimension
@@ -277,6 +283,27 @@ def sync_index(kb: ke.KnowledgeStore, project: str, *, store: VectorStore, embed
     return summary
 
 
+def _rank_matches(matches: Sequence[Match], known: Mapping[str, str]) -> List[Tuple[str, float]]:
+    """Validate adapter values before comparing or returning them."""
+    scores = {}
+    for row in matches:
+        score = row.score
+        if isinstance(score, bool) or not isinstance(score, Real):
+            continue
+        try:
+            score = float(score)
+        except (OverflowError, ValueError, TypeError):
+            continue
+        if not math.isfinite(score) or not -1.000001 <= score <= 1.000001:
+            continue
+        key, digest = row.id, row.digest
+        if not isinstance(key, str) or not isinstance(digest, str) or known.get(key) != digest:
+            continue
+        if key not in scores or score > scores[key]:
+            scores[key] = score
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
 def retrieve(kb: ke.KnowledgeStore, project: str, query: str, *, limit: int = 10,
              store: Optional[VectorStore] = None, embedder: Optional[Embedder] = None,
              enabled: bool = False) -> dict:
@@ -309,26 +336,18 @@ def retrieve(kb: ke.KnowledgeStore, project: str, query: str, *, limit: int = 10
             matches = list(islice(store.query(scope, vector, limit), limit + 1))
             if len(matches) > limit:
                 return lexical("invalid_response")
+            ranked = _rank_matches(matches, known)
             if _scope(project, embedder) != scope:
                 return lexical("model_changed")
         except Exception:
             return lexical("unavailable")
         # Never trust the adapter to enforce tenant boundaries or content freshness.
         hits = []
-        seen = set()
-        for match in sorted(matches, key=lambda m: (-m.score, m.id)):
-            if (type(match.score) not in (int, float) or not math.isfinite(match.score)
-                    or not -1.000001 <= match.score <= 1.000001 or not isinstance(match.id, str)
-                    or match.id not in known or match.digest != known[match.id] or match.id in seen):
-                continue
+        for key, score in ranked:
             # Re-read only candidate IDs after scoring, so concurrent revocations win.
-            active = kb.list(project, "approved", ident=match.id)
-            if not active or match.digest != active[0]["digest"]:
-                continue
-            hits.append(dict(active[0], score=match.score))
-            seen.add(match.id)
-            if len(hits) == limit:
-                break
+            active = kb.list(project, "approved", ident=key)
+            if active and known[key] == active[0]["digest"]:
+                hits.append(dict(active[0], score=score))
         if hits:
             return {"mode": "vector", "reason": "current", "hits": hits}
     except ke.KnowledgeError:

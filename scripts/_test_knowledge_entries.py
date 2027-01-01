@@ -312,6 +312,41 @@ class TestEntries(unittest.TestCase):
                                                    dry_run=True)["action"], "would_stage")
         self.assertFalse(self.root.exists())
 
+    def test_export_formats_and_inline_private_locations_stay_local(self):
+        raw = ('{"prompt": "copy this whole exchange into the project"}',
+               '{"speaker":"user","text":"a verbatim question"}',
+               '{"from":"human","value":"a verbatim question"}',
+               '[{"from":"gpt","value":"a verbatim answer"}]',
+               '{"role":"assistant","text":"a verbatim answer"}',
+               '聊天导出\n> 1. **用户**：请保留原始消息的每个字。',
+               '<user>这是聊天记录中的原始问题</user>',
+               '[2026-09-20T02:32:34.521Z] 用户：请保留原始问题。')
+        private = ('请联系alice@example.invalid确认结果。',
+                   '核对文件：~/.local/project/config',
+                   '转到~/project/archive 目录检查。',
+                   '请进入 $HOME/code/project 进行核对。',
+                   '工作副本位于`$env:USERPROFILE/projects/local`。',
+                   '核对路径 `${HOME}/code/docs` 下的设置。')
+        for expected, samples in (("raw_transcript", raw), ("private_context", private)):
+            for idx, text in enumerate(samples):
+                with self.subTest(reason=expected, case=idx):
+                    self.assertTrue(ke.requires_local_query(text))
+                    with self.assertRaises(ke.KnowledgeError) as err:
+                        self.store.propose(**dict(EXAMPLE, text=text))
+                    self.assertEqual(err.exception.code, expected)
+                    self.assertNotIn(text, str(err.exception))
+        for sample in ('请查看相对路径 docs/guide.md 下的公开说明。',
+                       '迁移时保持 https://example.invalid/~team/docs 可用。',
+                       '工具包的名称是 prompt-lab 和 assistant-ui。',
+                       '请使用 <user> 作为命令行参数的占位符。',
+                       '每次更新 schema 时检查 {"prompt":false} 的默认值。',
+                       '示例中的 {"speaker":"user","count":10} 用于统计。'):
+            with self.subTest(public=sample):
+                self.assertFalse(ke.requires_local_query(sample))
+                self.assertEqual(self.store.propose(**dict(EXAMPLE, text=sample),
+                                                   dry_run=True)["action"], "would_stage")
+        self.assertFalse(self.root.exists())
+
     def test_large_scan_keeps_a_bounded_cache_and_reuses_released_slots(self):
         for i in range(5):
             key = self.store.propose(**dict(EXAMPLE, text=CONTENT + str(i)))["id"]

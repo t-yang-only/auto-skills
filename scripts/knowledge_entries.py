@@ -40,8 +40,9 @@ _FIELDS = frozenset(("version", "id", "project", "title", "text", "kind", "sourc
 _SCHEMAS = {1: _FIELDS, 2: _FIELDS | {"submission_id"}}
 # Raw transcripts and local identifiers belong to local logs, not reusable notes.
 _TRANSCRIPT = re.compile(
-    r"(?im)^[ \t]*(?:(?:[-*>]|#{1,6})[ \t]*)?"
-    r"(?:\[(?:[0-9]{4}-[0-9]{2}-[0-9]{2}[ T]?)?(?:[0-9]{2}:[0-9:]{2,5})?\][ \t]*)?"
+    r"(?im)^[ \t]*(?:(?:[-*>]|#{1,6}|\d{1,4}[.)])[ \t]*){0,3}"
+    r"(?:\[(?:\d{4}-\d\d-\d\d[ T]?)?(?:\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?"
+    r"(?:Z|[+-]\d\d:?\d\d)?)?\][ \t]*)?"
     r"(?:\*\*)?"
     r"(?:user|assistant|system|developer|tool|用户|助手|原始(?:对话|输入|提示词)|用户原话|"
     r"(?:raw[_ -]?|user[_ -]?|system[_ -]?|original[_ -]?)?prompts?|"
@@ -51,16 +52,21 @@ _RAW_FIELD = re.compile(
     r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:raw[_ -]?(?:prompt|input)|user[_ -]?query|"""
     r"""system[_ -]?prompt|original[_ -]?prompt|原始提示词|原始输入|原始对话|用户原话|transcript)"""
     r"""["']?[ \t]*(?:[:：=]|\r?$)""")
+_PROMPT_VALUE = re.compile(
+    r"""(?im)(?:^|[{\[,])[ \t]*["'](?:prompts?|user[_ -]?prompt)["'][ \t]*:[ \t]*["'\[]""")
 _ROLE = re.compile(
-    r"""(?im)(?:^|[{\[,\-])[ \t]*["']?role["']?[ \t]*:[ \t]*["']?"""
-    r"""(?:user|assistant|system|tool|developer|用户|助手)\b""")
-_MESSAGE = re.compile(r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages)["']?[ \t]*:""")
+    r"""(?im)(?:^|[{\[,\-])[ \t]*["']?(?:role|speaker|from)["']?[ \t]*:[ \t]*["']?"""
+    r"""(?:user|assistant|system|tool|developer|human|gpt|用户|助手)\b""")
+_MESSAGE = re.compile(
+    r"""(?im)(?:^|[{\[,])[ \t]*["']?(?:content|parts|messages|text|value)["']?[ \t]*:""")
+_DIALOGUE_TAG = re.compile(r"(?is)<(user|assistant|用户|助手)>[^<]+</\1>")
 _DIALOGUE_HEADING = re.compile(
     r"(?im)^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*)?(user|assistant|用户|助手)(?:\*\*)?[ \t]*\r?$")
 _LOCAL = re.compile(
-    r"(?i)(?:(?<![a-z0-9])[a-z]:[\\/]|\\\\[^\\\s]+\\|(?:^|[\s(])~[\\/]|"
+    r"(?i)(?:(?<![a-z0-9])[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<![a-z0-9_./-])~[\\/]|"
+    r"\$(?:HOME|\{HOME\}|env:(?:USERPROFILE|APPDATA|LOCALAPPDATA))[\\/]|"
     r"file://|%(?:USERPROFILE|APPDATA|LOCALAPPDATA)%[\\/]|"
-    r"(?<![a-z0-9./_-])/(?:users|home|root|var/folders)/|[\w.+-]+@[\w.-]+\.[a-z]{2,}\b|"
+    r"(?<![a-z0-9./_-])/(?:users|home|root|var/folders)/|(?<=[\w.+-])@[\w.-]+\.[a-z]{2,}(?![a-z0-9_-])|"
     r"(?:https?|ssh)://[^\s]*[?@]|(?:https?|ssh)://(?:localhost|127\.0\.0\.1|\[::1\])(?:[/:]|$)|"
     r"\b(?:localhost|127\.0\.0\.1):\d+)"
 )
@@ -123,7 +129,8 @@ def _clean(value: str, length: int, *, multiline: bool = False) -> str:
 
 
 def _is_transcript(text: str) -> bool:
-    if _TRANSCRIPT.search(text) or _RAW_FIELD.search(text):
+    if (_TRANSCRIPT.search(text) or _RAW_FIELD.search(text)
+            or _PROMPT_VALUE.search(text) or _DIALOGUE_TAG.search(text)):
         return True
     if _ROLE.search(text) and _MESSAGE.search(text):
         return True

@@ -3576,6 +3576,42 @@ def main():
     ck("T50 不需要解码时保留既有位置标记",
        pr._decode_round_tracked("正文🙂\n", "1010") == ("正文🙂\n", "1010"))
 
+    # 每行时间不同。只有完整、标准且无截断要求的时间字段可省去通用文本扫描。
+    stamps = ("2026-11-02T01:02:03", "2026-11-02T01:02:03.000000",
+              "2026-11-02T01:02:03-07:30", "2026-11-02T01:02:03.123456+08:00")
+    ordinary = ("2025-02-29T00:00:00", "2021-11-30T00:00:01+25:00",
+                "2024-01-01 01:01:01", "2024-11-02T01:02:03\n", "2021-02-03T12:00:00+01:60",
+                "2021-02-03Ｔ12:00:00", "2021-02-03T12:00:00.2",
+                "20240101T00:00:00", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00+00:00:01",
+                stamps[0] + " comment", "前缀 " + stamps[0], stamps[0] + "/monthly")
+    ck("T51 只接受按秒或微秒逐字往返的本工具时间格式",
+       all(pr._standard_event_time(s) for s in stamps)
+       and not any(pr._standard_event_time(s) for s in ordinary))
+    times = [{"ts": s, "nested": {"at": s}} for s in (*stamps, *ordinary)]
+    _seen = set()
+    ck("T51 多条时间字段与逐条完整检查结果一致",
+       [pr._redact_tree(row, _seen=_seen) for row in times] == [pr._redact_tree(row) for row in times])
+    _observed = []
+    _real_text = pr._event_text
+
+    def _track_text(value, limit, seen):
+        if value in stamps or value in ordinary:
+            _observed.append(value)
+        return _real_text(value, limit, seen)
+
+    try:
+        pr._event_text = _track_text
+        pr._redact_tree({"ts": stamps[0], "at": stamps[1]}, _seen=set())
+        _scanned = len(_observed)
+        pr._redact_tree({"at": stamps[2]}, {"at": 8}, _seen=set())
+        pr._redact_tree({"body": stamps[3]}, _seen=set())
+        for _s in ordinary:
+            pr._redact_tree({"ts": _s}, _seen=set())
+    finally:
+        pr._event_text = _real_text
+    ck("T51 有长度限制、其他字段或时间附有内容仍完整检查",
+       _scanned == 0 and _observed == [stamps[2], stamps[3], *ordinary])
+
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
     return 0 if not FAILS else 1

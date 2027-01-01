@@ -106,6 +106,8 @@ python scripts/sync_evolution.py --explain config.yaml --json
 
 用 `--explain` 核对单个文件，路径从私有库根目录算起。例如 `config.yaml` 或 `knowledge/approved/ENTRY_ID.json`。也可运行 `python scripts/auto_router.py sync-private --explain config.yaml --json`。`path_allowed` 表示所在路径符合规则，`selected` 表示本轮是否选中，`reason` 和 `hint` 说明原因及处理办法。`content_checked` 为假时并未检查正文。`tracked` 为真而 `selected` 为假很常见，例如文件已跟踪且没有变化，或历史文件已改为仅限本机。
 
+当 `reason` 为 `memory-off` 时，请同时查看 `memory_issue`。没有这个字段通常表示本机未启用记忆同步。若有这个字段，先看 `hint`，逐项核对记忆目录、配置文件位置、读取权限、UTF-8 编码和 `sync.enabled` 的布尔值，再重新预演。配置无法确认时会保留本机文件，跳过记忆入库。
+
 ### 如何理解全库预览
 
 | 字段 | 如何判断 |

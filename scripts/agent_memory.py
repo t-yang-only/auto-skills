@@ -338,7 +338,7 @@ def _same_landing(actual: Path, want: Path) -> bool:
     return _ordinary_windows_target(left) == right or _ordinary_windows_target(right) == left
 
 
-def _landing(rel: str) -> Optional[Path]:
+def _landing(rel: str, *, quiet=False) -> Optional[Path]:
     """记忆层内的相对落点 -> 可写路径；越界 / 跨轨 / 被链接改道一律 None。
 
     为什么不能只判「解析后仍在层内」（`_inside_memory`）：若 `memory/projects`
@@ -352,11 +352,13 @@ def _landing(rel: str) -> Optional[Path]:
     try:
         root_res = memory_dir().resolve()
     except (OSError, RuntimeError) as exc:
-        print(f"[ERROR] 记忆层根无法解析，拒绝写入: {exc}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 记忆层根无法解析，拒绝写入: {exc}", file=sys.stderr)
         return None
     exp = _expected_parent(root_res, rel)
     if exp is None:
-        print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}", file=sys.stderr)
         return None
     path = memory_dir() / rel
     want = exp / Path(rel).name
@@ -370,27 +372,31 @@ def _landing(rel: str) -> Optional[Path]:
     # 实测 170/170 仍全绿，因为同目录 symlink 已被 is_symlink 拦下。保留它是为了
     # 平台兜底（某些文件系统/挂载点上 is_symlink 与 resolve 的行为不一致）。
     if actual is None or not _same_landing(actual, want):
-        print(f"[ERROR] 落点不在记忆层内（预置 junction/链接或跨轨），已拒绝: {path}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点不在记忆层内（预置 junction/链接或跨轨），已拒绝: {path}", file=sys.stderr)
         return None
     try:
         st = path.stat()
     except FileNotFoundError:
         st = None
     except OSError as exc:
-        print(f"[ERROR] 落点无法探测，拒绝写入: {path}: {exc}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点无法探测，拒绝写入: {path}: {exc}", file=sys.stderr)
         return None
     # is_symlink 不能挂在 `st is not None` 之下：悬空链接的 stat() 抛 FileNotFoundError，
     # 那样就永远跳过 symlink 检查（第 22 轮复核指出）。
     # POSIX 目录本身及其子目录的 .. 都计入链接数，不属于文件硬链接。
     if st is not None and rel in ("daily", "projects"):
         if _is_link_like(path) or not stat.S_ISDIR(st.st_mode):
-            print(f"[ERROR] 记忆目录不可用，已拒绝: {path}", file=sys.stderr)
+            if not quiet:
+                print(f"[ERROR] 记忆目录不可用，已拒绝: {path}", file=sys.stderr)
             return None
         return path
     if path.is_symlink() or (st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1)):
         # 硬链接（NTFS 上无管理员也能建）resolve 看不出来，写进去等于写到层外那个文件；
         # symlink 已被上面的全路径比较挡住，这里再判一次防平台差异。
-        print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
         return None
     return path
 
@@ -675,9 +681,32 @@ def truthy(value: object, default: bool = False) -> bool:
     return default
 
 
+def sync_config_status(expected_directory: Optional[Path] = None) -> Tuple[bool, str]:
+    """私库只读预览与正式同步共用配置判定。失败时仅返回稳定原因，不回显路径。"""
+    try:
+        current = memory_dir()
+        if expected_directory is not None and current != expected_directory:
+            return False, "memory-directory"
+        path = _landing("config.yaml", quiet=True)
+        if path is None or path.parent != current:
+            return False, "memory-config-location"
+        text = _read_strict(path)
+    except (OSError, RuntimeError, ValueError):
+        return False, "memory-config-unreadable"
+    try:
+        value = _memory_config(text).get("sync.enabled", "false")
+        enabled = truthy(value, default=None)
+    except OSError:
+        return False, "memory-config-invalid"
+    return (False, "memory-config-invalid") if enabled is None else (enabled, "")
+
+
 def sync_enabled() -> bool:
-    """跨端同步开关。默认 False：没写配置也当关闭，绝不让记忆悄悄进公开/私有库。"""
-    return truthy(read_config().get("sync.enabled"), default=False)
+    """跨端同步默认关闭。只有能明确读取且已启用才允许共享。"""
+    enabled, issue = sync_config_status()
+    if issue:
+        print(f"[ERROR] 记忆同步未启用，请核对记忆配置（{issue}）", file=sys.stderr)
+    return enabled
 
 
 def _refresh_default_sync_rule(path: Path) -> None:
