@@ -23,8 +23,8 @@ from typing import Any, Dict, Iterable, List, Optional
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
     from . import private_sync_policy as _policy
-    from .runtime_io import (append_jsonl, checked_jsonl_opener, configure_cli_streams, event_header,
-                             hostname as _hostname, is_link_path, note_optional_failure)
+    from .runtime_io import (StrictJSONDecoder, append_jsonl, checked_jsonl_opener, configure_cli_streams,
+                             event_header, hostname as _hostname, is_link_path, note_optional_failure)
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
@@ -34,8 +34,8 @@ else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys
             for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
     import private_sync_policy as _policy
-    from runtime_io import (append_jsonl, checked_jsonl_opener, configure_cli_streams, event_header,
-                             hostname as _hostname, is_link_path, note_optional_failure)
+    from runtime_io import (StrictJSONDecoder, append_jsonl, checked_jsonl_opener, configure_cli_streams,
+                             event_header, hostname as _hostname, is_link_path, note_optional_failure)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -174,6 +174,7 @@ def _iter_rows(*, strict: bool) -> Iterable[Dict[str, Any]]:
     """每次只读一行。文件异常按严格模式处理，单条坏行不影响后续记录。"""
     paths = journal_paths()
     root = paths["legacy"].parent
+    decode = StrictJSONDecoder().decode
     for path in paths.values():
         try:
             _check_parents(root, path)
@@ -182,7 +183,7 @@ def _iter_rows(*, strict: bool) -> Iterable[Dict[str, Any]]:
                     if not line.strip():
                         continue
                     try:
-                        obj = _policy._parse_row(line)
+                        obj = decode(line.decode("utf-8-sig"))
                     except (ValueError, RecursionError):
                         continue
                     if isinstance(obj, dict):

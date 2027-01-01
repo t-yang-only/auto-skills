@@ -885,6 +885,55 @@ def test_previous_purge(wiz, home):
               and _cli(repo, env, "--check-deploy", "--agent", "codex").returncode == 0)
 
 
+def test_connect_without_base(wiz, home):
+    """连接清单在发布后写入私有覆盖层，公共源文件的集合不应随之变化。"""
+    yaml = wiz.config_manager.yaml
+    if yaml is None:
+        skip("缺基础层的首次连接", "缺 pyyaml，无法验证连接配置")
+        return
+    codex = next(name for name, path in wiz.KNOWN_AGENT_PATHS if path.parent.name == ".codex")
+    for label, args in (("full", ["--connect-agents"]),
+                        ("targeted", ["--link", "--mode", "copy", "--agent", "codex"]),
+                        ("mixed", ["--deploy"])):
+        work = home / label
+        repo, env = _cli_fixture(work)
+        copy = work / ".codex/skills/auto-skills"
+        copy.parent.mkdir(parents=True)
+        config = repo / "config/config.yaml"
+        override = repo / ".evolution/config.yaml"
+        expected = {"agent_connections": {"connected_agents": [codex]}}
+        if label != "full":
+            sample = config.with_name("config.example.yaml")
+            sample.parent.mkdir()
+            sample.write_bytes(b"database:\n  enabled: false\nproject_label: from-sample\n")
+            override.parent.mkdir()
+            override.write_bytes(b"custom: keep\nagent_connections:\n  connected_agents: [Other]\n")
+            expected["custom"] = "keep"
+            expected["agent_connections"]["connected_agents"].insert(0, "Other")
+        if label == "mixed":
+            copy.mkdir()
+            (copy / "SKILL.md").write_bytes((repo / "SKILL.md").read_bytes())
+            (work / ".zcode/skills").mkdir(parents=True)
+            linked = _cli(repo, env, "--link", "--mode", "link", "--agent", "zcode")
+            check("混合部署预置共享快照不创建基础配置", linked.returncode == 0 and not config.exists())
+        old = _entry_manifest(wiz, work)
+        preview = _cli(repo, env, *args, "--dry-run")
+        check(f"{label} 连接前预览保留缺失的基础层",
+              preview.returncode == 0 and _entry_manifest(wiz, work) == old)
+        proc = _cli(repo, env, *args)
+        state = _cli(repo, env, "--check-deploy")
+        check(f"{label} 首次连接后所有入口即时通过核对",
+              proc.returncode == state.returncode == 0 and (copy / "SKILL.md").is_file()
+              and not config.exists() and not (copy / ".evolution").exists())
+        check(f"{label} 仅回写连接清单并保留原有私有配置",
+              override.is_file() and yaml.safe_load(override.read_text(encoding="utf-8")) == expected)
+        if label == "full":
+            setup = _cli(repo, env, "--auto")
+            check("显式首次引导仍会正常初始化基础配置",
+                  setup.returncode == 0 and config.is_file()
+                  and _cli(repo, env, "--check-deploy").returncode == 0)
+
+
 def test_deploy_pair(wiz, home, *, shared):
     """两个真实命令在最终巡检处会合，覆盖链接和独立副本的发布窗口。"""
     if not shared and wiz.config_manager.yaml is None:
@@ -1511,6 +1560,8 @@ def run_cases(isolated):
         test_safe_diagnostics(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_previous_purge(wiz, pathlib.Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        test_connect_without_base(wiz, pathlib.Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         test_embedded_link(pathlib.Path(tmp))
 

@@ -133,6 +133,132 @@ class AtomicConfig(unittest.TestCase):
                                         _CACHE={"key": None, "cfg": None},
                                         _LOAD_ERRORS={}, _LOAD_ERROR_SIG={}))
 
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_preserve_missing_base_writes_only_selected_private_branches(self):
+        self.target.parent.mkdir()
+        self.base.parent.mkdir()
+        sample = self.base.with_name("config.example.yaml")
+        sample.write_text("persona:\n  talk_like_girlfriend:\n    default_enabled: true\n"
+                          "private_sync:\n  auto_push: false\nagent_connections:\n  template_value: enabled\n",
+                          encoding="utf-8")
+        self.target.write_text('saved: &hosts\n  connected_agents: [old]\n  sibling: "off"\n'
+                               '  optional: null\nagent_connections: *hosts\nother: *hosts\n'
+                               'original: "on"\nflag: off\nnested:\n  keep: null\n', encoding="utf-8")
+        with cm.preserve_missing_base(), patch.object(cm, "_prepare_base", side_effect=AssertionError("created")):
+            def add_client(previous):
+                previous.append("new")
+                return previous
+            with cm.preserve_missing_base():
+                self.assertTrue(cm.update_value("agent_connections.connected_agents", add_client))
+            self.assertTrue(cm.update_values({"nested.sample": "on", "nested.second": None}))
+            self.assertFalse(self.base.exists())
+            self.assertEqual(list(self.base.parent.iterdir()), [sample])
+            private = cm._read_override_mapping()
+            self.assertEqual(set(private), {"saved", "agent_connections", "other", "original", "flag", "nested"})
+            self.assertIs(private["saved"], private["other"])
+            self.assertEqual(private["saved"]["connected_agents"], ["old"])
+            self.assertEqual(private["agent_connections"],
+                             {"connected_agents": ["old", "new"], "sibling": "off", "optional": None})
+            self.assertEqual(private["original"], "on")
+            self.assertIs(private["flag"], False)
+            self.assertEqual(private["nested"], {"sample": "on", "keep": None, "second": None})
+            self.assertIsNone(cm.get_value("persona.talk_like_girlfriend.default_enabled"))
+        # 同一解释器内紧接着正常加载，必须按范本初始化，不能命中只读的默认快照。
+        cfg = cm.load_config()
+        self.assertEqual(self.base.read_text(encoding="utf-8"), sample.read_text(encoding="utf-8"))
+        self.assertTrue(cfg["persona"]["talk_like_girlfriend"]["default_enabled"])
+        self.assertFalse(cfg["private_sync"]["auto_push"])
+        self.assertEqual(cfg["agent_connections"]["template_value"], "enabled")
+        self.assertEqual(cfg["agent_connections"]["connected_agents"], ["old", "new"])
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_deferred_base_context_is_local_and_resets_on_exception(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with self.assertRaisesRegex(RuntimeError, "done"), cm.preserve_missing_base():
+            self.assertFalse(cm.is_read_only())
+            self.assertTrue(cm.update_value("agent_connections.connected_agents", lambda old: old + ["one"]))
+            self.assertEqual(cm._read_override_mapping(), {"agent_connections": {"connected_agents": ["one"]}})
+            with cm.read_only_config(), cm.preserve_missing_base():
+                self.assertFalse(cm.set_value("unexpected", 1))
+            cm.load_config()
+            self.assertFalse(self.base.parent.exists())
+            raise RuntimeError("done")
+        cm.load_config()
+        self.assertTrue(self.base.is_file())
+        self.base.unlink()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            workers.submit(lambda: None).result(timeout=5)
+            with cm.preserve_missing_base():
+                cm.load_config()
+                self.assertFalse(self.base.exists())
+                workers.submit(cm.load_config).result(timeout=10)
+                self.assertTrue(self.base.is_file())
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_deferred_base_keeps_broken_and_changed_files(self):
+        self.target.parent.mkdir()
+        self.base.parent.mkdir()
+        sample = self.base.with_name("config.example.yaml")
+        self.target.write_text("local: keep\n", encoding="utf-8")
+        for damaged in (sample, self.base, self.target):
+            broken = "broken: 1\nbroken: 2\n"
+            damaged.write_text(broken, encoding="utf-8")
+            before = self.target.read_bytes()
+            with self.subTest(layer=damaged.name), cm.preserve_missing_base(), redirect_stderr(io.StringIO()):
+                self.assertFalse(cm.set_value("new", "not saved"))
+                self.assertEqual(self.target.read_bytes(), before)
+                self.assertEqual(damaged.read_text(encoding="utf-8"), broken)
+            damaged.unlink()
+
+        self.target.write_text("local: keep\n", encoding="utf-8")
+        def external_edit(previous):
+            self.target.write_text("other_process: changed\n", encoding="utf-8")
+            return previous
+
+        with cm.preserve_missing_base(), redirect_stderr(io.StringIO()):
+            self.assertFalse(cm.update_value("local", external_edit))
+            self.assertEqual(cm._read_override_mapping(), {"other_process": "changed"})
+            self.assertFalse(self.base.exists())
+            self.assertTrue(cm.set_value("local", "restored"))
+            self.assertEqual(cm._read_override_mapping(), {"other_process": "changed", "local": "restored"})
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_preserve_missing_base_does_not_change_existing_layer_behavior(self):
+        self.base.parent.mkdir()
+        self.base.write_text("explicit_setting: sample\n", encoding="utf-8")
+        before = self.base.read_bytes()
+        with cm.preserve_missing_base():
+            self.assertTrue(cm.set_value("nested.local", True))
+        private = cm._read_override_mapping()
+        self.assertEqual(private["explicit_setting"], "sample")
+        self.assertTrue(private["nested"]["local"])
+        self.assertEqual(self.base.read_bytes(), before)
+
+    @unittest.skipUnless(cm.yaml, "需要 PyYAML")
+    def test_warm_cache_cannot_hide_unreadable_layers_from_a_deferred_update(self):
+        self.base.parent.mkdir()
+        self.target.parent.mkdir()
+        read = cm._read_config_text
+        for denied in (self.base, self.base.with_name("config.example.yaml"), self.target):
+            denied.write_text("local: valid\n", encoding="utf-8")
+
+            def stop(path, *args, **kwargs):
+                if path == denied:
+                    raise PermissionError("sensitive-marker")
+                return read(path, *args, **kwargs)
+
+            with self.subTest(file=denied.name), cm.preserve_missing_base():
+                cm.load_config()
+                originals = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+                with patch.object(cm, "_read_config_text", side_effect=stop), redirect_stderr(io.StringIO()) as err:
+                    self.assertFalse(cm.set_value("agent_connections.connected_agents", ["not-saved"]))
+                self.assertNotIn("sensitive-marker", err.getvalue())
+                self.assertEqual(originals, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+                with cm.read_only_config():
+                    cm.load_config()
+                    self.assertFalse(cm._LOAD_ERRORS)
+            denied.unlink()
+
     def test_quiet_read_does_not_redirect_other_threads_or_hide_a_later_warning(self):
         from concurrent.futures import ThreadPoolExecutor
 

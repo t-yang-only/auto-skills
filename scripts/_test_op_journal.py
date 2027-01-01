@@ -178,6 +178,15 @@ def main() -> int:
             sample.write_bytes(raw)
             check("日志读取保留 UTF-8 BOM 和尾行，跳过有歧义、溢出及字节损坏的记录",
                   [r["event"] for r in oj.read_raw()] == ["one", "five"] and sample.read_bytes() == raw)
+        invalid_dir = tmp / "invalid-amount"
+        with mock.patch.dict(os.environ, {ENV: str(invalid_dir)}):
+            rejected = [oj.record("local.demo", nested={"value": n})
+                        for n in (float("nan"), float("inf"), float("-inf"))]
+            check("拒绝非有限数值且不产生空目录和日志",
+                  rejected == [False] * 3 and not invalid_dir.exists(), rejected)
+            check("拒绝无效记录后仍能保留合法小数",
+                  oj.record("local.demo", nested={"value": 2.5})
+                  and [r["nested"] for r in oj.read_raw()] == [{"value": 2.5}])
         before_pull = paths["v1"].read_bytes()
         check("显式本机快进不生成待同步操作，可与历史回执联合查询",
               oj.record("repo.pull", local_only=True, ok=True, after="ab12345", files=1)

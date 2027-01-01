@@ -765,6 +765,7 @@ def _merge_override(base: Dict[str, Any], ov_sig: Any) -> Dict[str, Any]:
 
 _READ_ONLY_CONFIG = ContextVar("auto_skills_read_only_config", default=False)
 _QUIET_CONFIG = ContextVar("auto_skills_quiet_config", default=False)
+_PRESERVE_MISSING_BASE = ContextVar("auto_skills_preserve_missing_base", default=False)
 
 
 def _read_notice(message: str) -> None:
@@ -785,8 +786,22 @@ def read_only_config(*, quiet: bool = False):
         _READ_ONLY_CONFIG.reset(token)
 
 
+@contextmanager
+def preserve_missing_base():
+    """分发后记录连接状态时不补建基础配置。若基础层缺失，只向覆盖层写明确修改的键。"""
+    token = _PRESERVE_MISSING_BASE.set(True)
+    try:
+        yield
+    finally:
+        _PRESERVE_MISSING_BASE.reset(token)
+
+
 def is_read_only() -> bool:
     return _READ_ONLY_CONFIG.get()
+
+
+def _defer_base_initialization() -> bool:
+    return is_read_only() or _PRESERVE_MISSING_BASE.get()
 
 
 def _cache_key(sig: tuple, sample_sig=None) -> tuple:
@@ -796,7 +811,7 @@ def _cache_key(sig: tuple, sample_sig=None) -> tuple:
     # 预览可以重用尚未初始化的配置，常规调用必须重新走首次初始化。
     # 范本只在没有基础层时影响预检；修复范本后下次调用要能看到。
     if sig[0] is None:
-        return ("startup", is_read_only(), bool(yaml), sig, sample_sig)
+        return ("startup", _defer_base_initialization(), bool(yaml), sig, sample_sig)
     if is_read_only() and not yaml:
         return ("preview", False, sig)
     return sig
@@ -812,7 +827,7 @@ def load_config() -> Dict[str, Any]:
     if _reject_untrusted_root():
         return get_default_config()
 
-    base_dir_sig = _dir_sig(CONFIG_DIR) if is_read_only() or not yaml else _prepare_base()
+    base_dir_sig = _dir_sig(CONFIG_DIR) if _defer_base_initialization() or not yaml else _prepare_base()
     # 文件签名必须在初始化后、解析前采样，解析期间变化留待下次重读。
     base_sig = _file_sig(CONFIG_FILE)
     base = _load_base()
@@ -1275,6 +1290,36 @@ def update_values(changes: Dict[str, Any]) -> bool:
     return _update_batch({key: (lambda _, value=value: value) for key, value in changes.items()})
 
 
+def _load_for_update() -> Optional[Dict[str, Any]]:
+    # 分发前的只读预检可能已预热缓存。权限变化不一定改变文件签名，
+    # 记录客户端连接时应实际验证可访问性，也不能把一次临时拒绝留在缓存中。
+    refresh = _PRESERVE_MISSING_BASE.get()
+    if refresh:
+        invalidate_config_cache()
+    cfg = load_config()
+    if _reject_bad_snapshot():
+        if refresh:
+            invalidate_config_cache()
+        return None
+    return cfg
+
+
+def _update_signature() -> tuple:
+    sig = _config_sig()
+    return sig + (_file_sig(EXAMPLE_CONFIG) if sig[0] is None else None,)
+
+
+def _patch_override(target: dict, parts: list[str], value: Any) -> None:
+    # 只复制目标分支，避免写入 YAML 别名时连带修改指向同一映射的其余键。
+    for part in parts[:-1]:
+        child = target.get(part)
+        if child is not None and not isinstance(child, dict):
+            raise ValueError("覆盖层上级键不是映射")
+        target[part] = dict(child or {})
+        target = target[part]
+    target[parts[-1]] = value
+
+
 @_serialized
 def _update_batch(updates: Dict[str, Callable[[Any], Any]]) -> bool:
     if is_read_only() or not yaml or not updates:
@@ -1290,15 +1335,25 @@ def _update_batch(updates: Dict[str, Callable[[Any], Any]]) -> bool:
             return False
         paths.append((parts, modifier))
     # 先走完整读取守卫，拒绝在不可信目录创建锁。首次读取出错也不能复用坏快照。
-    load_config()
-    if _reject_bad_snapshot():
+    if _load_for_update() is None:
         return False
     try:
         with _config_write_lock(EVOLUTION_OVERRIDE):
             # 等锁时其他写者可能已完成更新，必须重新检查磁盘签名。
-            cfg = load_config()
-            if _reject_bad_snapshot():
+            signature = _update_signature() if _PRESERVE_MISSING_BASE.get() else None
+            cfg = _load_for_update()
+            if cfg is None:
                 return False
+            private = None
+            if signature is not None and signature[0] is None:
+                # 内置默认值只用于本次取值，不能把它们写成覆盖层，压住以后首次加载的范本。
+                try:
+                    if _override_path_problem() or signature[-1] == ("unstatable",):
+                        raise OSError("配置路径不可用")
+                    private = _read_override_mapping() if signature[1] is not None else {}
+                except Exception as exc:
+                    print(f"[ERROR] 无法核实本机配置（{type(exc).__name__}），已停止更新。", file=sys.stderr)
+                    return False
             for parts, modifier in paths:
                 curr = cfg
                 for key in parts[:-1]:
@@ -1309,11 +1364,18 @@ def _update_batch(updates: Dict[str, Callable[[Any], Any]]) -> bool:
                         return False
                     curr = curr[key]
                 try:
-                    curr[parts[-1]] = modifier(curr.get(parts[-1]))
+                    value = modifier(curr.get(parts[-1]))
+                    if private is None:
+                        curr[parts[-1]] = value
+                    else:
+                        _patch_override(private, parts, value)
                 except Exception as e:
                     print(f"[ERROR] 处理配置更新失败：{type(e).__name__}。", file=sys.stderr)
                     return False
-            return save_config(cfg)
+            if signature is not None and _update_signature() != signature:
+                print("[ERROR] 更新期间配置发生变化，请核对后重试。", file=sys.stderr)
+                return False
+            return save_config(cfg if private is None else private)
     except OSError as e:
         print(f"[ERROR] 更新配置失败：{error_hint(e)}。", file=sys.stderr)
         return False

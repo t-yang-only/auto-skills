@@ -345,10 +345,11 @@ def _parse_row(text: str | bytes):
 
 def _record_rows(text: str):
     """逐行校验，不为大文件的全部行额外建列表。JSON 字符串内的 U+2028 不是行界。"""
+    decode = _module("runtime_io").StrictJSONDecoder().decode
     for match in re.finditer(r"[^\n]+", text):
         line = match.group()
         if line.strip():
-            yield _parse_row(line)
+            yield decode(line)
 
 
 def local_locator(value):

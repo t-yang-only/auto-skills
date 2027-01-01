@@ -276,6 +276,29 @@ def _status(rc: int, output: bytes) -> tuple[int, str]:
     return 0, "passed"
 
 
+_HINTS = {
+    "git_runtime_denied": "Git 的子进程被系统拒绝。请在同一解释器环境检查本地 Git 克隆和推送权限。",
+    "symlink_unavailable": "当前环境无法创建符号链接。请在支持文件链接的环境中复查未执行的分支。",
+    "snapshot_busy": "请将终端和编辑器的工作目录切回源码目录，关闭占用快照的程序，核对写入权限。",
+}
+
+
+def _hints(data: bytes) -> list[str]:
+    """Only report observed conditions. Never copy fixture paths or arbitrary output into summaries."""
+    found = []
+    if b"NtCreateDirectoryObject(" in data and b"0xc0000022" in data.lower():
+        found.append("git_runtime_denied")
+    if b"WinError 1314" in data or any(
+        b"[SKIP]" in line and (b"symlink" in line.lower() or "符号链接".encode() in line)
+        for line in data.splitlines()
+    ):
+        found.append("symlink_unavailable")
+    if any(b"PermissionError" in line and "切回源码目录".encode() in line and b"[OK]" not in line
+           for line in data.splitlines()):
+        found.append("snapshot_busy")
+    return found
+
+
 def _save_log(folder: Path, name: str, data: bytes) -> str:
     _check_directory(folder, create=True)
     fd, path = tempfile.mkstemp(prefix=name + "-", suffix=".log", dir=folder)
@@ -320,6 +343,8 @@ def run_one(name: str, files: dict[Path, bytes], log_dir: Path | None) -> dict:
         code, reason = 1, "fixture_error:" + type(exc).__name__
     result = {"suite": name, "exit_code": code, "child_code": rc,
               "reason": reason, "seconds": round(time.perf_counter() - start, 3)}
+    if code and (hints := _hints(data)):
+        result["hints"] = hints
     if code and log_dir is not None:
         try:
             result["log"] = _save_log(log_dir, name, data or (reason + "\n").encode("utf-8"))
@@ -401,6 +426,8 @@ def main(argv=None) -> int:
             if "log" in item:
                 extra += " " + item["log"]
             print(f"[{label}] {item['suite']} {item['seconds']:.2f}s{extra}")
+        for hint in sorted({h for row in results for h in row.get("hints", [])}):
+            print(f"[{hint}] {_HINTS[hint]}")
         print(f"共 {report['total']} 套，通过 {report['passed']}，失败 {report['failed']}，"
               f"跳过 {report['skipped']}，耗时 {report['seconds']:.2f} 秒")
     return report["exit_code"]

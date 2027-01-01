@@ -200,6 +200,35 @@ print('private-value')
         self.assertEqual(len(list(self.logs.iterdir())), 3)
         self.assertIn(b"private-value", (self.logs / entry["log"]).read_bytes())
 
+    def test_environment_hints_do_not_hide_failures_or_echo_child_output(self):
+        self.add_suite("denied", "print('sh.exe NtCreateDirectoryObject(private-value) 0xC0000022')\n"
+                                 "print('[SKIP] symlink WinError 1314')\nraise SystemExit(7)")
+        self.add_suite("insufficient", "print('[SKIP] cannot create a symlink: private-value')")
+        self.add_suite("unrelated", "print('private-value 0xC0000022')\nraise SystemExit(2)")
+        self.add_suite("pass", "print('WinError 1314 handled completely')")
+        report = self.invoke("--jobs", "3", code=1)
+        rows = {item["suite"]: item for item in report["results"]}
+        self.assertEqual((report["failed"], report["skipped"], report["passed"]), (2, 1, 1))
+        self.assertEqual(rows["denied"]["child_code"], 7)
+        self.assertEqual(rows["denied"]["reason"], "suite_failed")
+        self.assertEqual(rows["denied"]["hints"], ["git_runtime_denied", "symlink_unavailable"])
+        self.assertEqual(rows["insufficient"]["hints"], ["symlink_unavailable"])
+        self.assertNotIn("hints", rows["unrelated"])
+        self.assertNotIn("hints", rows["pass"])
+        self.assertFalse(self.logs.exists())
+        proc = subprocess.run([sys.executable, "-B", "-X", "utf8", "scripts/run_checks.py"],
+                              cwd=self.root, capture_output=True, timeout=60, encoding="utf-8")
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("private-value", proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.count("[git_runtime_denied]"), 1)
+        self.assertEqual(proc.stdout.count("[symlink_unavailable]"), 1)
+
+    def test_snapshot_guidance_requires_the_matching_diagnostic(self):
+        self.assertEqual(checks._hints("PermissionError  切回源码目录".encode()), ["snapshot_busy"])
+        for line in ("PermissionError", "切回源码目录", "[OK] PermissionError 切回源码目录",
+                     "PermissionError\n无关提示，请切回源码目录"):
+            self.assertEqual(checks._hints(line.encode()), [])
+
     def test_no_suite_is_never_reported_as_success(self):
         report = self.invoke(code=3)
         self.assertEqual(report["total"], 0)

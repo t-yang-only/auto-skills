@@ -3569,9 +3569,7 @@ def case_deep_path_self_loop() -> None:
     import config_manager as cm
     td = Path(tempfile.mkdtemp())
     r = td / "r"
-    deep = r
-    for _i in range(72):
-        deep = deep / "a"          # 72 段单字符名：段数 > 64，总长仍远小于 260
+    deep = r.joinpath(*(["a"] * 72))
     saved = (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG,
              cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG),
              dict(cm._CACHE), cm._BASELINE_ROOT_RESOLVED, cm._BASELINE_ROOT_EXISTED)
@@ -3581,13 +3579,16 @@ def case_deep_path_self_loop() -> None:
         cm.bind_skill_root(deep, rebind_paths=True)     # 基线不存在
         ck("T80-pre 基线应记为「不存在」", cm._BASELINE_ROOT_EXISTED is False,
            "EXISTED=%r" % (cm._BASELINE_ROOT_EXISTED,))
-        ck("T80-pre2 路径段数必须超过旧的 64 步上限",
-           len(deep.parts) > 70 and (os.name != "nt" or len(str(deep)) < 260),
-           "parts=%d len=%d" % (len(deep.parts), len(str(deep))))
+        # TEMP 的绝对长度由宿主决定。先验同一条未建链的路径，排除路径过长产生的假阳性。
+        ck("T80-pre2 顶层入口必须位于旧的 64 步上限之外",
+           len(deep.relative_to(r).parts) == 72)
+        ck("T80-pre2b 深路径在建立自环前应可正常解析前缀",
+           not cm._unresolvable_prefix(deep), "len=%d" % len(str(deep)))
         rc = _fixture_link(r, r)
         made_link = rc.returncode == 0
         if not made_link:
-            skip("无法创建自环目录链接，跳过 T80")
+            hint = "，请核对目录链接权限（Windows 权限错误 1314）" if os.name == "nt" else ""
+            skip("无法创建自环目录链接，跳过 T80" + hint)
             return
         ck("T80-pre3 已建立真实的自环目录链接", _real_directory_link(r))
         ck("T80 深路径顶层自环必须被判为「解析不了的前缀」",

@@ -1588,11 +1588,13 @@ def connect_agents(agent_names: Optional[List[str]] = None, *, copies_only=False
         return merged
 
     try:
-        # 过滤后的增量更新必须在同一把锁内完成读、改、写。
-        if agent_names is None:
-            saved = config_manager.set_value(key, connected)
-        else:
-            saved = config_manager.update_value(key, merge)
+        # 分发已经完成，此时初始化公共配置会让新入口立刻陈旧。
+        # 缺基础层时只写私有连接清单，保留显式 --auto 的首次初始化行为。
+        with config_manager.preserve_missing_base():
+            if agent_names is None:
+                saved = config_manager.set_value(key, connected)
+            else:
+                saved = config_manager.update_value(key, merge)
         if saved is False:
             raise RuntimeError("保存失败")
     except Exception as error:

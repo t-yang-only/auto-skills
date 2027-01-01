@@ -96,7 +96,8 @@ nm-skills 的台账（`agent_word/`）记的是**本机本仓库**的认领与�
 from __future__ import annotations
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure
+    from .runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
+                              file_lock, note_optional_failure)
     from . import private_sync_policy as _policy
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
@@ -106,7 +107,8 @@ else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys
             _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
             for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure
+    from runtime_io import (StrictJSONDecoder, checked_jsonl_opener, configure_cli_streams,
+                              file_lock, note_optional_failure)
     import private_sync_policy as _policy
 from functools import lru_cache
 
@@ -3539,12 +3541,13 @@ def register_event(
             projects, alias_index = _index_paths(root, host_key())
             if legacy:
                 # 旧快照只读，新别名去重依据本机已写入的增量索引。
+                decode = StrictJSONDecoder().decode
                 for line in _tail_lines(alias_index, 500):
                     try:
-                        row = _policy._parse_row(line)
+                        row = decode(line)
                         if isinstance(row, dict) and row.get("pid") == pid:
                             known.add(str(row.get("alias") or ""))
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
             if first_sight or not projects.exists() or new_stream:
                 _append_jsonl(projects, {"at": event["at"], "pid": pid, "shard": shard,
@@ -3638,12 +3641,13 @@ def _events_of(pdir: Path, limit: int = 200, full: bool = False, *, strict=False
     recs: List[Dict[str, Any]] = []
     # 缓存只在一次读取内有效，后续调用仍会重新读取并检查所有历史事件。
     seen = set()
+    decode = StrictJSONDecoder().decode
     try:
         for p in _event_files(pdir, strict=strict):
             lines = _all_lines(p, strict=strict) if full else _tail_lines(p, limit)
             for ln in lines:
                 try:
-                    r = _policy._parse_row(ln)
+                    r = decode(ln)
                 except (ValueError, RecursionError):
                     if strict:
                         raise ValueError("invalid-event") from None
@@ -3942,10 +3946,11 @@ def _read_jsonl_index(pattern: str, max_lines: int = 50000) -> List[Dict[str, An
     idx = registry_dir() / "index"
     if _is_link_like(idx) or not idx.is_dir():
         return out
+    decode = StrictJSONDecoder().decode
     for p in sorted(idx.glob(pattern)):
         for ln in _tail_lines(p, max_lines, max_bytes=8 * 1024 * 1024):
             try:
-                rec = _policy._parse_row(ln)
+                rec = decode(ln)
             except Exception:
                 continue
             if isinstance(rec, dict):
@@ -4099,6 +4104,7 @@ def _scrub_one_event_file(p: Path) -> Tuple[int, int, bool]:
     out: List[bytes] = []
     changed = bad = 0
     seen = set()
+    decode = StrictJSONDecoder().decode
     with open(p, "rb", opener=checked_jsonl_opener) as stream:
         initial = os.fstat(stream.fileno())
         for number, raw in enumerate(stream):
@@ -4109,7 +4115,7 @@ def _scrub_one_event_file(p: Path) -> Tuple[int, int, bool]:
                 out.append(raw)
                 continue
             try:
-                row = _policy._parse_row(content.decode("utf-8"))
+                row = decode(content.decode("utf-8"))
                 if not isinstance(row, dict):
                     raise ValueError("invalid-event")
                 clean = _redact_tree(row, _REDACT_LIMITS, _seen=seen)
@@ -4470,11 +4476,12 @@ def _manual_receipt_due(files: List[Path], last_at: str, until: str) -> bool:
         return False
 
     covered = 0.0
+    decode = StrictJSONDecoder().decode
     for path in sorted(files, key=_stream_order, reverse=True):
         for line in reversed(_tail_lines(path, 500)):
             try:
-                event = _policy._parse_row(line)
-            except ValueError:
+                event = decode(line)
+            except (ValueError, RecursionError):
                 continue
             if not isinstance(event, dict):
                 continue
@@ -4624,10 +4631,11 @@ def _legacy_binding(pdir, record):
     host = host_key()
     activity = pdir / ("events-%s.jsonl" % host)
     if not _is_link_like(activity) and activity.is_file() and activity.stat().st_nlink == 1:
+        decode = StrictJSONDecoder().decode
         for line in _tail_lines(activity, 100):
             try:
-                item = _policy._parse_row(line)
-            except ValueError:
+                item = decode(line)
+            except (ValueError, RecursionError):
                 continue
             if (isinstance(item, dict) and item.get("pid") == pid
                     and isinstance(item.get("machine"), dict) and item["machine"].get("host") == host):
