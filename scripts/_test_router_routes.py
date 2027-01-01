@@ -25,9 +25,14 @@ import tempfile
 from pathlib import Path
 
 # 必须在 import auto_router 之前：技能调用账本会按这些环境变量决定落点。
-_ISOLATED = tempfile.mkdtemp(prefix="router-test-")
+_SANDBOX = tempfile.TemporaryDirectory(prefix="router-test-")
+_ISOLATED = _SANDBOX.name
+sys.dont_write_bytecode = True
 os.environ["AUTO_SKILLS_STATS_DIR"] = _ISOLATED
-os.environ.setdefault("AUTO_SKILLS_DB_ISOLATE", _ISOLATED)
+os.environ["AUTO_SKILLS_DB_ISOLATE"] = str(Path(_ISOLATED) / "router.sqlite")
+os.environ["AUTO_SKILLS_JOURNAL_DIR"] = str(Path(_ISOLATED) / "journal")
+os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(Path(_ISOLATED) / "registry")
+os.environ["AUTO_SKILLS_SYNC_DISABLE"] = "1"
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -157,6 +162,9 @@ EXPECT = [
     # 记忆与并发（nm-skills 是协同中枢，允许与 baseline 同时出现在全流程里）
     ("整理一下记忆，合并重复条目", "memory-consolidate"),
     ("整理一下这次的记忆，已经攒了很多", "memory-consolidate"),
+    # 反向语序：旧词表只认「整理+记忆」，`记忆` 在前时整段失配（实测落到 direct_reply）
+    ("把记忆整理一下", "memory-consolidate"),
+    ("记忆去重", "memory-consolidate"),
     # 显式人格口令（Fast-Path 曾整批丢掉它们，pipeline 为空）
     ("/gf", "talk-like-girlfriend"),
     ("/caveman", "caveman"),
@@ -412,7 +420,9 @@ CONTAINS = [
     ("把pdf转成图片，别丢失", "find-skills"),
     ("排查完，做个报错弹窗", "brainstorming"),
     ("做个新系统，再跑e2e", "brainstorming"),
-    ("帮我找段代码，再写个skill", "find-skills"),
+    # 「找段代码」的宾语是代码不是技能：造技能判定生效后 find-skills 不该再被派出
+    # （agy 第 34 轮 R7 的连带修正）。
+    ("帮我找段代码，再写个skill", "writing-for-agents"),
     # ── agy 第 48 轮 P1：复合句里子句干净命中必须保留（曾被整句否决整批吃掉）──
     ("审一下这段代码，再查接口报错", "code-review"),
     ("审一下这段代码，再查接口报错", "systematic-debugging"),
@@ -775,30 +785,65 @@ TIER = [
 ]
 
 
+@ar.config_manager.read_only_config()
 def main() -> int:
+    from _test_runtime_helpers import add_missing_optional_fixtures, isolated_script_copy
+    fixtures = add_missing_optional_fixtures(ar, _ISOLATED)
+    if fixtures:
+        print(f"  [INFO] 未安装的可选项只使用临时元数据测试路由：{fixtures}")
     members = ar.get_all_members()
     missing = []
     for m in members:
         path, _origin = ar.resolve_member_path(m[0])
         if path is None or not path.exists():
             missing.append(m[0])
-    check(f"{len(members)} 个成员全部可解析到 SKILL.md", not missing, missing)
+    check(f"{len(members)} 个声明全部可解析到 SKILL.md（临时可选元数据 {len(fixtures)} 项）", not missing, missing)
 
-    # 每个成员的 frontmatter 必须「朴素解析也读得懂」：折叠标量会被宿主读成字面 ">"
+    # 每个**我们交付的**成员，frontmatter 必须「朴素解析也读得懂」：折叠标量会被
+    # 宿主读成字面 ">"，技能在 agent 的目录里等于没有描述 —— 这是「技能存在但调不动」
+    # 的一种，路由命中率再高也发现不了。
+    #
+    # 判定范围只到「本仓 + 同级母技能目录」（SKILL_ROOT 与 SKILL_ROOT.parent = 技能库）：
+    # 别的 harness 里装的**他人副本**不是我们的交付物，改不动、也不该由本判据拉着整个
+    # 套件变红。agy 第 37 轮 B 就是这么红的 —— 冻结快照里没有同级母技能，解析回落到
+    # `~/.codex/skills/hacker-skills` 的安装副本（`description: >`），822 条全绿变 821。
+    # 这些副本仍逐条打成 [WARN] 输出，不隐瞒、也不算通过。
     BAD_DESC = (">", ">-", ">+", "|", "|-", "|+", "")
-    bad_desc = []
+
+    def _is_delivered(p: Path) -> bool:
+        """成员文件是否落在我们的技能库里（本仓或同级母技能目录）。"""
+        try:
+            rp = p.resolve()
+        except OSError:
+            return False
+        for base in (ar.SKILL_ROOT, ar.SKILL_ROOT.parent):
+            try:
+                rp.relative_to(base.resolve())
+                return True
+            except (ValueError, OSError):
+                continue
+        return False
+
+    bad_desc, warn_desc = [], []
     for m in members:
         path, _origin = ar.resolve_member_path(m[0])
         if path is None:
             continue
         desc = naive_description(path)
         if desc is None:
-            bad_desc.append((m[0], "无 frontmatter"))
+            why = "无 frontmatter"
         elif desc.strip() in BAD_DESC:
-            bad_desc.append((m[0], f"描述不可用: {desc!r}"))
+            why = f"描述不可用: {desc!r}"
         elif len(desc) < 20:
-            bad_desc.append((m[0], f"描述过短: {desc[:20]!r}"))
-    check(f"{len(members)} 个成员的 description 都是宿主读得懂的单行标量", not bad_desc, bad_desc)
+            why = f"描述过短: {desc[:20]!r}"
+        else:
+            continue
+        (bad_desc if _is_delivered(path) else warn_desc).append((m[0], why, str(path)))
+    for _n, _why, _p in warn_desc:
+        print(f"  [WARN] 外部安装副本的 description 宿主读不懂（非本仓交付物，不计失败）"
+              f": {_n} {_why}  ({_p})")
+    check(f"{len(members)} 个成员的 description 都是宿主读得懂的单行标量"
+          f"（外部安装副本只告警：{len(warn_desc)} 个）", not bad_desc, bad_desc)
 
     # Fast-Path 必须取「命中最长」而不是「列表里第一个命中的」
     _tier, names = route("这个分支做完了，准备合并收尾")
@@ -935,6 +980,10 @@ def main() -> int:
             ("find a skill for code review, debug this error", ["find-skills", "systematic-debugging"], []),
             ("find a skill for PPT, audit security", ["find-skills", "security-best-practices"], []),
             ("帮我弄一个能做代码评审的skill", ["find-skills"], ["writing-for-agents", "code-review"]),
+    # 定语里的造技能动词不许绕开「找技能」否决：`写单测的` 是**被找对象的定语**
+    # （写的是单测，不是 skill），agy 第 37 轮 B 实证曾泄漏 writing-for-agents。
+    ("帮我修个bug，顺手找个写单测的skill", ["find-skills"], ["writing-for-agents"]),
+    ("先修这个空指针，再找个写单测的skill", ["find-skills"], ["writing-for-agents"]),
             ("请帮我来一个能自动做代码评审的skill", ["find-skills"], ["writing-for-agents", "code-review"]),
             ("我想问一下有没有能写单元测试的skill", ["find-skills"], ["writing-for-agents", "test-driven-development"]),
             ("有没有能做代码评审的skill，顺便帮我建个worktree", ["find-skills", "using-git-worktrees"], ["writing-for-agents", "code-review"]),
@@ -1166,18 +1215,25 @@ def main() -> int:
     check("有命中时 pipeline_empty_reason 为 None",
           _hit.get("pipeline_empty_reason") is None, _hit.get("pipeline_empty_reason"))
 
-    _cli = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "auto_router.py"), ""],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    # 保留真实 CLI 和正式派发，首次引导、更新配置与登记都不能落在当前安装目录。
+    _sandbox = Path(tempfile.mkdtemp(dir=_ISOLATED, prefix="cli-"))
+    _repo, _offline = isolated_script_copy(_sandbox)
+    _script = str(_repo / "scripts/auto_router.py")
+
+    def run_cli(*args, env=None):
+        return subprocess.run([sys.executable, "-B", "-X", "utf8", _script, *args], cwd=_repo,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              env=_offline if env is None else env, stdin=subprocess.DEVNULL, timeout=90)
+
+    _cli = run_cli("")
     check("空查询必须非零退出（入口曾丢弃 main() 的返回值，恒 rc=0）",
           _cli.returncode != 0, _cli.returncode)
 
     # 上面那条走的是 argparse 自己的 SystemExit(2)，测不到「main() 返回值被丢弃」。
     # 子命令 aoci verify 在资产缺失时 return 1（auto_router.py 的 `return aoci_cognition.main(...)`），
     # 空目录必然缺资产 ⇒ 稳定非零；入口若丢掉返回值，这里就会读成 0。这是真链路，不是字符串匹配。
-    _empty_root = tempfile.mkdtemp(prefix="aoci-empty-")
-    _sub = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "auto_router.py"),
-                           "aoci", "verify", "--root", _empty_root],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    _empty_root = tempfile.mkdtemp(dir=_ISOLATED, prefix="aoci-empty-")
+    _sub = run_cli("aoci", "verify", "--root", _empty_root)
     check("子命令 return 非零必须体现为进程退出码（入口不许丢弃 main() 返回值）",
           _sub.returncode != 0, _sub.returncode)
 
@@ -1186,12 +1242,9 @@ def main() -> int:
     # 长度（agy 第 46 轮第 1 项）。这里读 CLI 真实输出，不看函数内部行为。
     # 必须隔离账本：CLI 调用会真的写一条 route.dispatch 到真实
     # .evolution/stats/，跑一次判据污染一行（本轮实测把账本从 167KB 推到 312KB）。
-    _rt_env = {**os.environ,
-               "AUTO_SKILLS_STATS_DIR": tempfile.mkdtemp(prefix="route-cli-stats-")}
-    _rt = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "auto_router.py"),
-                          "--mode", "fast", "route", "更新 README 的安装说明"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace",
-                         env=_rt_env)
+    _rt_env = {**_offline,
+               "AUTO_SKILLS_STATS_DIR": tempfile.mkdtemp(dir=_ISOLATED, prefix="route-cli-stats-")}
+    _rt = run_cli("--mode", "fast", "route", "更新 README 的安装说明", env=_rt_env)
     try:
         import json as _json
         _rq = str(_json.loads((_rt.stdout or "").strip()).get("query", ""))
@@ -1200,20 +1253,23 @@ def main() -> int:
     check("--mode fast route 必须剥掉 route 前缀",
           not _rq.startswith("route ") and _rq == "更新 README 的安装说明", _rq)
 
+    if ar.config_manager.yaml:
+        check("正式派发只写临时 CLI 夹具中的 SQLite 与使用统计",
+              _rt.returncode == 0 and Path(_rt_env["AUTO_SKILLS_DB_ISOLATE"]).is_file()
+              and any(Path(_rt_env["AUTO_SKILLS_STATS_DIR"]).glob("skill-usage-*.jsonl")),
+              _rt.returncode)
+
     # 缺 PyYAML 时 config_manager 曾把 4 处提示打到 stdout，直接污染 `route` 的 JSON
     # （codex 独立复核 P4）。这里不测"函数里有没有 file=sys.stderr"，而是真实跑一次
     # CLI：stdout 必须仍能被 json.loads 解析，且 stderr 里要能看到那条提示——
     # 两头都断，才排除"把警告删掉冒充修好"。
-    _noyaml_dir = tempfile.mkdtemp(prefix="no-yaml-")
+    _noyaml_dir = tempfile.mkdtemp(dir=_ISOLATED, prefix="no-yaml-")
     Path(_noyaml_dir, "yaml.py").write_text(
         "raise ImportError('pyyaml 不可用（判据构造）')\n", encoding="utf-8")
-    _env_noyaml = {**os.environ,
-                   "AUTO_SKILLS_STATS_DIR": tempfile.mkdtemp(prefix="route-noyaml-stats-"),
-                   "PYTHONPATH": _noyaml_dir + os.pathsep + os.environ.get("PYTHONPATH", "")}
-    _rt2 = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "auto_router.py"),
-                           "route", "帮我审一下这段代码"],
-                          capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          env=_env_noyaml)
+    _env_noyaml = {**_offline,
+                   "AUTO_SKILLS_STATS_DIR": tempfile.mkdtemp(dir=_ISOLATED, prefix="route-noyaml-stats-"),
+                   "PYTHONPATH": _noyaml_dir + os.pathsep + _offline["PYTHONPATH"]}
+    _rt2 = run_cli("route", "帮我审一下这段代码", env=_env_noyaml)
     try:
         import json as _json2
         _plan2 = _json2.loads((_rt2.stdout or "").strip())
@@ -1231,7 +1287,7 @@ def main() -> int:
     # 解析失败 / 覆盖层解析失败 / 保存失败），只测 CLI 抓不到——缺 PyYAML 那条走的是
     # 「未配置 → 向导」路径，YAML 损坏时配置能读出来、向导不触发，泄漏就直达 stdout。
     # 这里用子进程直接调 load_config，两种损坏一起钉。
-    _cfgprobe = tempfile.mkdtemp(prefix="cfg-stdout-")
+    _cfgprobe = tempfile.mkdtemp(dir=_ISOLATED, prefix="cfg-stdout-")
     _probe_py = Path(_cfgprobe, "probe.py")
     _probe_py.write_text(
         "import sys\n"
@@ -1245,7 +1301,7 @@ def main() -> int:
         "cm.invalidate_config_cache()\n"
         "cm.CONFIG_FILE = Path(r'%s')\n"
         "cm.load_config()\n"
-        % (str(Path(__file__).resolve().parent),
+        % (str(_repo / "scripts"),
            str(Path(_cfgprobe, 'bad_base.yaml')),
            str(Path(_cfgprobe, 'ok.yaml')),
            str(Path(_cfgprobe, 'ok2.yaml'))),
@@ -1253,8 +1309,9 @@ def main() -> int:
     Path(_cfgprobe, "bad_base.yaml").write_text("a: [unclosed\n", encoding="utf-8")
     Path(_cfgprobe, "ok.yaml").write_text("b: {unclosed\n", encoding="utf-8")
     Path(_cfgprobe, "ok2.yaml").write_text("c: [unclosed\n", encoding="utf-8")
-    _r3 = subprocess.run([sys.executable, "-X", "utf8", str(_probe_py)],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    _r3 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(_probe_py)], cwd=_repo, env=_offline,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         stdin=subprocess.DEVNULL, timeout=60)
     check("YAML 损坏（基础层/覆盖层）时 config_manager 的 stdout 必须为空",
           (_r3.stdout or "") == "", repr((_r3.stdout or "")[:240]))
     check("YAML 损坏时 stderr 要有 WARN 留痕（不许静默吞）",
@@ -1353,7 +1410,7 @@ def main() -> int:
     # 用户换个自然说法就路由不到、继续落回 find-skills（目标后半句的断点）。
     # 这里用临时 registry 端到端验三条来源：目录名 / registry.keywords（中文）/
     # SKILL.md description 里的英文技术词；并反向验无关句不被它抢走。
-    _ps_root = Path(tempfile.mkdtemp(prefix="priv-skill-"))
+    _ps_root = Path(tempfile.mkdtemp(dir=_ISOLATED, prefix="priv-skill-"))
     _ps_dir = _ps_root / "vault-publisher"
     _ps_dir.mkdir(parents=True, exist_ok=True)
     (_ps_dir / "SKILL.md").write_text(
@@ -1516,8 +1573,10 @@ def main() -> int:
             ("有没有能再审一下并且优化一下代码的 skill，顺便帮我建个 worktree",
              ["find-skills", "using-git-worktrees"], ["code-review"]),
             # 4 项末条：find 支不许跨并列词把造技能动词吃进来
+            # 「搜索日志」是方式状语，本轮只有一件事＝写技能：既不许只派 find-skills
+            # （旧期望的过渡态），也不许掉成空流水线（agy 第 34 轮 R7）。
             ("帮我搜索日志并写一个能分析日志的 skill",
-             ["find-skills", "writing-for-agents"], []),
+             ["writing-for-agents"], ["find-skills"]),
             # 5 项：请求前缀（能 / 先 / 帮我直接）
             ("请问能帮我找个能审代码的 skill吗", ["find-skills"], ["code-review"]),
             ("先帮我找个能审代码的 skill", ["find-skills"], ["code-review"]),
@@ -1731,6 +1790,155 @@ def main() -> int:
         _got = ar._make_extra_members(_q, ar._match_text(_q))
         check(f"r64 _make_extra_members({_q!r}) == set()", _got == frozenset(), _got)
 
+    # ── r152：agy 第 34 轮独立复核实证（15 条复现，逐条固化）──
+    for _q, _must, _bad in (
+            ("不要用 /ponytail 和 /retro，直接修bug", [], ["retro"]),
+            ("不用 /gf 和 /caveman，修bug", [], ["caveman"]),
+            ("不用 skillnet，也别找 skill 了，直接审一下这段代码",
+             ["code-review"], ["find-skills"]),
+            (r"帮我用 /code-review 看下 D:\project\报错\a.py", [], ["systematic-debugging"]),
+            (r"用 /talk-like-girlfriend 看下 D:\project\退出女友\a.py",
+             ["talk-like-girlfriend"], []),
+            ("写个 skill，顺便帮我建个 git worktree", ["using-git-worktrees"], []),
+            ("写个 skill，顺便排查一下线上500报错", ["systematic-debugging"], []),
+            ("帮我审一下这段代码，顺手找个做 PPT 的 skill",
+             ["code-review", "find-skills"], []),
+            ("检查下这段代码有没有信息泄露", ["security-best-practices"], []),
+            ("帮我搜索日志并写一个能分析日志的 skill",
+             ["writing-for-agents"], ["find-skills"]),
+            ("用搜索结果写个skill", ["writing-for-agents"], ["find-skills"]),
+            ("find a skill for code review, then create a worktree",
+             ["find-skills", "using-git-worktrees"], ["ponytail", "code-review"]),
+            ("find a skill for code review。顺便帮我建个 worktree",
+             ["find-skills", "using-git-worktrees"], ["ponytail", "code-review"]),
+            ("这次先别用 /retro，直接修bug", [], ["retro"]),
+    ):
+        _names, _tier = _route_auto(_q)
+        _ok = (all(x in _names for x in _must)
+               and not any(x in _names for x in _bad))
+        check(f"r152 第34轮复核：{_q}", _ok, (_q, _tier, _names, _must, _bad))
+
+    # r152：并列否定 `A 和 /B` 只否掉前一个是本轮修的 High；
+    # 「不用 /gf 和 /caveman」的同义形态再压一次。
+    _names, _ = _route_auto("别用 /retro 和 /caveman，直接改代码")
+    check("r152 并列否定同义形态", "retro" not in _names and "caveman" not in _names, _names)
+
+    # r152：被否决成员不得把极速档顶成完整流程（根因是字数，不是否决顺序）
+    _p = ar.build_smart_plan("这次先别用 /retro，直接修bug", "auto")
+    check("r152 否决片段不计入档位字数",
+          _p["task_tier"] == "FAST_PATH", (_p["task_tier"], _p["tier_reason"]))
+
+    # r152：persona_off 必须覆盖成员侧已支持的中文说法
+    _p = ar.build_smart_plan("关闭女友模式，用 /code-review", "auto")
+    check("r152 persona_off 覆盖扩展说法", _p["persona_off"] is True, _p["persona_off"])
+
+    # r152：安全问句既不许掉成空流水线，也不许把「审代码问泄露」整段让位掉
+    for _q in ("帮我 review 一下防越权和泄露问题的代码",
+               "检查下这段代码有没有信息泄露",
+               "审一下这段代码有没有可能信息泄露"):
+        _names, _tier = _route_auto(_q)
+        check(f"r152 安全问句非空：{_q}", bool(_names), (_q, _tier, _names))
+
+    # 模拟 YAML 返回的原始类型。控制默认注入，不得影响用户明确的点名或否决。
+    from unittest.mock import patch
+    for _raw, _want in (("false", False), ("off", False), ("No", False), ("0", False),
+                        (False, False), (0, False), (" YES ", True), ("1", True),
+                        (True, True), (1, True), (None, True)):
+        _cfg = {"nm_skills": {"always_enable_project_ledger": _raw}}
+        with patch.object(ar.config_manager, "load_config", return_value=_cfg):
+            for _q, _expected in (("审查这份变更", _want), ("用 /nm-skills 认领任务", True),
+                                  ("不用 /nm-skills，审查这份变更", False)):
+                _p = ar.build_smart_plan(_q, "full", dry_run=True)
+                _names = [item["skill"] for item in _p["pipeline"]]
+                check(f"协同配置 {_raw!r} {_q}", _p["coordination"]["always_enabled"] is _want
+                      and _names.count("nm-skills") == int(_expected), _names)
+
+    # 并行意图仅用于推荐成员。明确要求单人处理或在谈程序的并发行为时不得推荐。
+    _parallel = "dispatching-parallel-agents"
+    _verify = "verification-before-completion"
+    _intent_cases = (
+        (_parallel, True, (
+            "2并发进行优化任务", "三路并发推进优化", "分成 3 路并发处理这几项工作",
+            "继续用 3 并发进行回归测试和文档优化任务", "用三路并行，分开处理任务",
+            "分成 4 路并发处理文档优化与回归测试工作", "2 组并发执行集成测试以及文档更新",
+            "2路并发处理单元测试及文档编写", "测试并发行为后，再用三路并发进行回归测试和文档优化",
+            "请将开发拆成 3 路并发任务", "让两个代理并发调查并汇总", "用 3 路并行推进优化",
+            "分别并行做这三个任务", "同时开几个代理分别做文档和测试",
+            "Please use parallel agents for the independent tasks",
+            "三路同时优化这几个模块", "4 并发推进优化任务，不要执行部署", "请并行处理这几个任务",
+            "Dispatch three agents to this issue", "请用三个代理分别修复编译报错",
+            "三个代理分别改三处", "希望三路同时优化，最后由我合并", "让两个 AI 助手分头做测试和文档",
+            "3 路同时处理这个升级任务", "3 并发进行优化任务", "请用三位代理分别写文档和测试",
+            "让三个 Agent 并发排查三处报错", "用 parallel agents 检查为什么程序崩溃",
+            "解释并行任务是什么，随后用 /dispatching-parallel-agents 实际分派",
+            "Please assign three agents to separate tasks", "Use two agents in parallel to review these patches",
+            "Can you use three parallel agents to debug this issue?", "Please review this code using parallel agents",
+            "Please use @dispatching-parallel-agents to debug parallel agents crashing",
+        )),
+        (_parallel, False, (
+            "排查线程并发缺陷", "把并发数设为3", "把并行任务的并发数设为3",
+            "测试并发行为", "优化下载器并发设置", "把下载器设为 3 并发进行下载任务",
+            "3 并发进行下载器压力测试任务", "将线程池调成 4 并发执行回归测试和文档优化任务",
+            "评估 3 并发进行回归测试和文档优化任务的耗时", "先别用三路并发进行回归测试和文档优化",
+            "先别并行，三个代理并行做任务", "单人做这些并行任务",
+            "不使用 /dispatching-parallel-agents，三路并发推进优化",
+            "不要三路并发推进任务，先审查代码", "别帮我开三个并行代理",
+            "并发执行多个请求时出现错误", "并发执行多个 SQL 查询",
+            "调成3并发下载依赖", "同时开几个终端", "同时开多个任务页面",
+            "写个脚本并行执行多个任务", "写一个并发执行多个任务的调度器",
+            "排查并行任务的线程并发缺陷", "排查并发执行多个任务时的竞态",
+            "三项互不依赖的任务只由你来做", "不要派其他代理，按顺序完成三个互不依赖的任务",
+            "Do not use parallel agents for this task", "Can you explain what parallel agents are?",
+            "Parallel agents failed on the queue. Please debug that.",
+            "别并发", "解释为什么不并行", "不想用并行代理，就自己干", "我不希望用并行代理处理任务",
+            "三个代理分别叫什么名字？", "不要真的启动并行代理，只讲流程", "别并发，三个代理分别改三处只是示例",
+            "调整程序，允许并行处理多个任务", "并行处理多个任务时经常卡住", "为什么并行做三个任务时会出错",
+            "给并发执行多个任务的函数补测试", "并发执行多个任务的代码报错了，帮我排查",
+            "如何使用 parallel agents 处理任务", "分析 parallel agents 的调用开销", "并行做这几个任务需要几个代理？",
+            "希望三路同时优化视频的编码参数", "三路同时处理音频和视频",
+            "三路同时播放视频", "让三个代理分别改代码是什么意思", "三路同时优化是怎么实现的",
+            "只用 1 个代理并行处理三个任务", "请单个 agent 执行三个任务，并行处理任务时注意日志",
+            "请写一个程序让三个代理分别处理任务", "改掉三个代理分别改代码时的报错",
+            "Use only one agent, not parallel agents", "Dispatch an agent to this issue",
+            "Please write code to assign three agents to separate tasks",
+            "Never use parallel agents", "Skip @dispatching-parallel-agents for this job",
+            "Parallel agents keep crashing on startup", "Please debug parallel agents in this project",
+            "How can I use parallel agents?", "What would parallel agents do on this task?",
+            "Build a scheduler for parallel agents", "Please write a script that runs three agents in parallel",
+            "Do not assign three agents to separate tasks",
+        )),
+        (_verify, True, (
+            "对当前变更做最终验证", "给本次改动做最后一次验证", "先对这次补丁做最终核验",
+            "验证这些改动后再交付",
+        )),
+        (_verify, False, (
+            "不要对当前变更做最终验证，只看代码", "解释交付前验证的流程",
+            "最终验证失败，排查报错", "先不用做最终验证，直接审查代码",
+            "不使用 /verification-before-completion，对当前变更做最终验证",
+        )),
+    )
+    for _name, _want, _cases in _intent_cases:
+        for _q in _cases:
+            for _mode in ("auto", "fast", "full"):
+                _p = ar.build_smart_plan(_q, _mode, dry_run=True)
+                _names = [item["skill"] for item in _p["pipeline"]]
+                _focus = _p["primary_focus"]
+                _valid = (_names.count(_name) == int(_want) and len(_names) == len(set(_names))
+                          and (_focus == "direct_reply" or _focus in _names))
+                check(f"意图判定 {_mode} {_q}", _valid, (_names, _focus))
+
+    for _mode in ("auto", "fast", "full"):
+        _q = "请用 /code-review 和三个代理分别检查三个独立补丁"
+        _p = ar.build_smart_plan(_q, _mode, dry_run=True)
+        _names = [item["skill"] for item in _p["pipeline"]]
+        check(f"显式点名优先于并行推荐 {_mode}", _p["primary_focus"] == "code-review"
+              and _names.count("code-review") == 1 and (_mode != "full" or _parallel in _names), _names)
+
+    for _mode in ("auto", "fast", "full"):
+        _p = ar.build_smart_plan("用 /code-review 审查代码，审查后再用 @code-review 复查", _mode, dry_run=True)
+        _names = [item["skill"] for item in _p["pipeline"]]
+        check(f"重复点名只保留一个步骤 {_mode}", _names.count("code-review") == 1, _names)
+
     # 账本不得写到仓库的真实 stats 目录
     check("技能调用账本写到隔离目录（不污染 .evolution/stats）",
           os.environ.get("AUTO_SKILLS_STATS_DIR") == _ISOLATED, os.environ.get("AUTO_SKILLS_STATS_DIR"))
@@ -1747,4 +1955,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import db_sync
+    with _SANDBOX:
+        try:
+            sys.exit(main())
+        finally:
+            db_sync.close_db_pool()

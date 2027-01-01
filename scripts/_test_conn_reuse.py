@@ -43,6 +43,22 @@ def check(name, ok, detail=""):
                            ("  —— " + str(detail)[:140]) if (detail and not ok) else ""))
 
 
+def _skip_exit(reason):
+    """前置条件缺失 → 判据未执行，三态退出。
+
+    旧写法是 print 一行 [SKIP] + RESULT: SKIP + return 0：门禁把 rc=0
+    读成「通过」，而实际上一条判据都没跑。现在默认 rc=3（NOT PASS），
+    只有显式加 --allow-skip 才按放行处理。
+    """
+    print("\nRESULT: NOT PASS（判据未执行）")
+    if "--allow-skip" in sys.argv:
+        print("  [WARN] --allow-skip：按放行处理（%s）" % reason)
+        return 0
+    print("  NOT PASS: %s —— 判据未执行，不计入通过"
+          "（确认本机确实无法满足可加 --allow-skip 放行）" % reason)
+    return 3
+
+
 def main():
     # 隔离：本测试真的会调 record_tool_trace_db 验连接复用，写临时库。
     # 必须在载入 db_sync 之前设置，后面的 is_db_enabled /
@@ -55,21 +71,18 @@ def main():
         spec.loader.exec_module(ds)
     except Exception as e:
         print("  [SKIP] 无法载入 db_sync（%s: %s）" % (type(e).__name__, e))
-        print("\nRESULT: SKIP (1/1)")
-        return 0
+        return _skip_exit("无法载入 db_sync")
 
     # 库没开或连不上时跳过（这是环境问题，不是回归）
     try:
         if not ds.is_db_enabled():
             print("  [SKIP] database.enabled=false")
-            print("\nRESULT: SKIP (1/1)")
-            return 0
+            return _skip_exit("database.enabled=false")
         probe = ds._get_db_connection_raw()
         probe.close()
     except Exception as e:
         print("  [SKIP] 库不可达（%s: %s）" % (type(e).__name__, str(e)[:80]))
-        print("\nRESULT: SKIP (1/1)")
-        return 0
+        return _skip_exit("库不可达")
 
     # ---- 计数器：统计真实新建连接的次数 ----
     counter = {"n": 0}
@@ -106,7 +119,22 @@ def main():
             cur.execute("SELECT 1")
             v = cur.fetchone()[0]
         check("复用连接可执行查询（cursor 透传）", v == 1, v)
-        check("autocommit 属性透传", hasattr(c3, "autocommit"))
+        # 透传的正确判据是「包装不吞掉底层驱动提供的属性」，不是「一定有这个属性」：
+        # pymysql 的连接有 autocommit，而 Python 3.11 的 sqlite3.Connection 没有。
+        # 无条件 hasattr 在隔离库（SQLite）下必红，在 MySQL 下又测不出吞掉。
+        _cnt_saved = counter["n"]
+        _raw3 = ds._get_db_connection_raw()
+        try:
+            _raw_has = hasattr(_raw3, "autocommit")
+        finally:
+            try:
+                _raw3.close()
+            except Exception:
+                pass
+            counter["n"] = _cnt_saved
+        check("autocommit 属性透传（与底层驱动能力一致）",
+              hasattr(c3, "autocommit") == _raw_has,
+              "raw=%r wrapped=%r" % (_raw_has, hasattr(c3, "autocommit")))
         check("ping 方法透传", callable(getattr(c3, "ping", None)))
         c3.close()
 

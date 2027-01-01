@@ -1,77 +1,73 @@
-# auto-skills 50 大核心成员能力映射矩阵 (Capability Map v2.6)
+# 成员与适用场景
 
-> auto-skills 采用母 Skill 架构，内部 `tools/` 完整收拢 50 个顶尖高星通用成员技能。
-> 具备 6 级多根自适应寻址机制，兼顾本地独立自洽与系统级跨环境调用。
-> 本表的权威数据源是 `tools/registry.json`（由 `scripts/tool_onboarder.py --scan` 生成）。
+路由表声明 52 个成员，随仓提供 50 个工具目录。`scripts/skill_catalog.py` 维护路由名称。`tools/registry.json` 维护仓库内各工具的分类和触发条件。最后两项是可选的外部入口。使用前运行 `python scripts/auto_router.py --list` 核对本机状态。
 
----
+## 怎么选
 
-## 1. 50 大成员能力全景矩阵
+用户指定技能时，先定位它的 `SKILL.md`。用户只描述任务时，从下表挑与当前阶段最相关的成员。先查原因再修改，验证实际结果再交接。下表按成员编号排列，编号不决定调用顺序。
 
-| 序号 | 成员 Skill | 生命周期阶段 | 核心定位与职责 |
-|---|---|---|---|
-| 01 | `using-superpowers` | `general` | **全局基准**：每次动作前强制全盘扫描可用技能，输出声明 |
-| 02 | `skills-manager-cli` | `implement` | 驱动 `skm` 工具，完成全平台软链接纳管、跨端同步与修复 |
-| 03 | `codex-memory-guard` | `handoff` | 跨轮任务边界防护、关键记忆写入与上下文压缩守卫 |
-| 04 | `nm-skills` | `handoff` | 多 Agent 原子任务排他认领、防同号冲突与工作台账 (v2.0) |
-| 05 | `find-skills` | `acquire` | 「有没有技能做 X」：调用 npx skills 快速安装社区技能 |
-| 06 | `skill-discovery` | `acquire` | 社区技能多维对比、选型评估与质量审查 |
-| 07 | `skillnet` | `acquire` | 技能供应链：将现有代码/文档/日志/轨迹逆向沉淀为标准技能 |
-| 08 | `codebase-onboarding` | `understand` | 陌生仓库系统侦察，输出架构映射、入口目录与上手指南 |
-| 09 | `grill-me` | `design` | 方案质询、压力测试、反例深挖，极限暴露需求漏洞 |
-| 10 | `brainstorming` | `design` | **硬门禁**：意图与设计深度对话，未获用户批准严禁编码 |
-| 11 | `markdown-viewer` | `design` | 架构可视化：Mermaid 流程图/时序图、Vega 交互图表生成与渲染 |
-| 12 | `test-driven-development` | `verify` | TDD 红绿重构铁律：先写失败测试用例，再写业务实现 |
-| 13 | `ponytail` | `implement` | 极简代码哲学：YAGNI、标准库优先、严控新依赖与代码冗余 |
-| 14 | `cli-creator` | `implement` | 将 API、本地脚本或后台服务封装为标准工业级 CLI 命令行工具 |
-| 15 | `jupyter-notebook` | `implement` | 交互式数据科学、算法原型探索与 Jupyter (.ipynb) 脚手架 |
-| 16 | `systematic-debugging` | `verify` | 4 步系统性根因诊断环：确定性复现 -> 逆向溯源 -> 单点微创修复 -> 防退化 |
-| 17 | `code-review` | `verify` | 5 轴代码严审：逻辑正确性、安全防御、架构开闭、复杂度与可测性 |
-| 18 | `verification-before-completion` | `verify` | **证据先于断言**：未跑新鲜验证命令不得声称完成（吸收 obra/superpowers） |
-| 19 | `receiving-code-review` | `verify` | 逐条回应 review 意见：分类处理、不辩解、不同意要说理并附证据 |
-| 20 | `diagnosing-skills` | `verify` | 会话/技能故障诊断：查轨迹表定位断点，行级证据 + 脱敏导出 |
-| 21 | `security-best-practices` | `verify` | 语言与框架特定安全漏洞审计（XSS/注入/密钥泄露）与加固 |
-| 22 | `authorized-pentest-guard` | `verify` | 合法授权渗透、漏洞 PoC 验证与防误拒技术守卫 |
-| 23 | `playwright` | `verify` | 真实无头浏览器端到端自动化测试、表单录制、截图走查与数据采集 |
-| 24 | `gh-fix-ci` | `verify` | GitHub Actions CI/CD 流水线报错诊断、日志审查与自愈修复 |
-| 25 | `codex-project-closeout` | `handoff` | 工程交付收尾归档、交付物核验与知识库落盘 |
-| 26 | `team-handoff` | `handoff` | 多 Agent 任务移交协议、状态断点保存与复盘检查点 |
-| 27 | `memory-consolidate` | `handoff` | 长期记忆梳理、合并去重、冲突裁决与项目事实归档 |
-| 28 | `talk-like-girlfriend` | `persona` | 显式口令 `/gf` 激活亲昵女友人格层（与底层代码逻辑严格解耦） |
-| 29 | `caveman` | `persona` | 显式口令 `/caveman` 激活洞穴人极限压缩模式（降低 65% token） |
-| 30 | `no-negative-echo` | `persona` | 消除此地无银三百两式的纠错痕迹与多余解释，保持干净交付 |
-| 31 | `incremental-implementation` | `implement` | **增量实现**：薄垂直切片（改一点/验一点/提交一点），禁止大爆炸式改动 |
-| 32 | `using-git-worktrees` | `implement` | **物理隔离**：并行 Agent 各用一个 worktree，与 nm-skills 认领锁互补 |
-| 33 | `requesting-code-review` | `verify` | **请人审查**：交可验证上下文与自审结果，与 receiving-code-review 成对 |
-| 34 | `writing-plans` | `design` | **写计划**：把已定方向拆成可验证、可提交的步骤，减少执行时的决策 |
-| 35 | `finishing-a-development-branch` | `handoff` | **分支收尾**：合并前清单、合并形状选择、清理 worktree 与认领，放弃时留记录 |
-| 36 | `resolving-merge-conflicts` | `verify` | **解冲突**：追第一手来源定意图，能并存就并存，绝不 --abort |
-| 37 | `writing-for-agents` | `design` | **元技能**：指针措辞决定触发，禁止是失败模式，引领词锚定执行 |
-| 38 | `research` | `understand` | **调研**：一手来源回溯，查无果的路径也记下来 |
-| 39 | `domain-modeling` | `design` | **领域**：术语表 + ADR 三条件，就地更新不攒批 |
-| 40 | `git-guardrails` | `verify` | **防护**：拦破坏性 git 命令，必须同时验证拦截与放行 |
-| 41 | `wizard` | `implement` | **向导**：生成人工步骤脚本，值必须有来源与落点 |
-| 42 | `retro` | `verify` | **复盘**：从会话倒推环境改进点；机械性违规建检查，判断题才写标准 |
-| 43 | `investigation-first` | `understand` | **调查**：先出「事实/推断/未知」三栏再下判断；走马观花不算调查，调查有预算 |
-| 44 | `contradiction-analysis` | `understand` | **矛盾**：主要矛盾只能有一个；因果/根源/阶段三检验判定，并列监控转化风险 |
-| 45 | `100x` | `implement` | **原型流水线**：一句话→经形式验证(verify/ledger.tsv)、截图取证与第二模型评审的原型；`100x finish` 拒绝无证据的完成声明 |
-| 46 | `100x-judge` | `verify` | **第二模型评审**：换一个模型只问「能上线吗，别客气」，逐条 triage（accept/reject/defer 均须带可核对证据） |
-| 47 | `100x-solo` | `implement` | **单模型全流程**：禁子代理与第二模型，以成文自我挑战代替评审，报告必须声明「没有第二个模型看过」 |
-| 48 | `executing-plans` | `implement` | **计划执行**：本会话按顺序实施，适用于选了内联执行或无子代理工具 |
-| 49 | `dispatching-parallel-agents` | `implement` | **并行分派**：2+ 互不依赖、无共享状态的任务并行分给多个代理 |
-| 50 | `subagent-driven-development` | `implement` | **子代理开发**：子代理承接计划里的独立任务，逐项验收 |
+| 序号 | 成员 | 分类 | 何时使用 |
+| --- | --- | --- | --- |
+| 01 | `using-superpowers` | `general` | 判断当前任务需要哪些技能与流程 |
+| 02 | `skills-manager-cli` | `implement` | 用本机技能管理器检查安装、链接和同步 |
+| 03 | `codex-memory-guard` | `handoff` | 长任务换轮次前保留目标、进度与未决问题 |
+| 04 | `nm-skills` | `coordination` | 认领任务、续约、核对文件范围并登记交接 |
+| 05 | `find-skills` | `acquire` | 按需求查找现有的社区技能 |
+| 06 | `skill-discovery` | `acquire` | 比较技能候选的适用范围、依赖和维护成本 |
+| 07 | `skillnet` | `acquire` | 把可以复用的经验整理成技能，核验来源 |
+| 08 | `codebase-onboarding` | `understand` | 定位陌生仓库的入口、模块、依赖与测试 |
+| 09 | `grill-me` | `design` | 通过有针对性的问题澄清需求约束 |
+| 10 | `brainstorming` | `design` | 改动前探索方案并确定验收标准 |
+| 11 | `markdown-viewer` | `design` | 预览 Markdown 排版 |
+| 12 | `test-driven-development` | `verify` | 为行为变更先写可复现的失败用例 |
+| 13 | `ponytail` | `implement` | 精简实现，减少当前需求用不到的代码 |
+| 14 | `cli-creator` | `implement` | 设计命令行参数、帮助文本、输出和退出码 |
+| 15 | `jupyter-notebook` | `implement` | 创建或整理可复现实验笔记本 |
+| 16 | `systematic-debugging` | `verify` | 复现故障、验证原因并检查修复 |
+| 17 | `code-review` | `verify` | 检查变更中的正确性、兼容性与测试缺口 |
+| 18 | `verification-before-completion` | `verify` | 交付前复跑检查并保留结果 |
+| 19 | `receiving-code-review` | `implement` | 核对评审意见并处理成立的问题 |
+| 20 | `diagnosing-skills` | `verify` | 排查技能触发、说明文件和依赖问题 |
+| 21 | `security-best-practices` | `verify` | 审查默认设置、权限和敏感信息处理 |
+| 22 | `authorized-pentest-guard` | `verify` | 核实安全工作的授权范围与限制 |
+| 23 | `playwright` | `verify` | 在浏览器中验证页面与用户路径 |
+| 24 | `gh-fix-ci` | `verify` | 定位 GitHub Actions 检查失败的原因 |
+| 25 | `codex-project-closeout` | `handoff` | 汇总完成项、验证结果和项目交付物 |
+| 26 | `team-handoff` | `handoff` | 写清交接进度、阻塞项与接手步骤 |
+| 27 | `memory-consolidate` | `handoff` | 合并经确认的长期信息并清理重复条目 |
+| 28 | `talk-like-girlfriend` | `persona` | 按用户明确选择调整表达风格 |
+| 29 | `caveman` | `persona` | 按需使用精简表达 |
+| 30 | `no-negative-echo` | `persona` | 避免重复用户的负面措辞 |
+| 31 | `incremental-implementation` | `implement` | 把改动拆成可独立验证的小步骤 |
+| 32 | `using-git-worktrees` | `implement` | 为并行开发隔离 Git 工作目录 |
+| 33 | `requesting-code-review` | `verify` | 准备评审所需的范围、上下文和验收条件 |
+| 34 | `writing-plans` | `design` | 把已确认的方案拆成有依赖关系的执行步骤 |
+| 35 | `finishing-a-development-branch` | `handoff` | 验证开发分支并按授权集成或清理 |
+| 36 | `resolving-merge-conflicts` | `verify` | 核对冲突双方的意图，解决后复跑测试 |
+| 37 | `writing-for-agents` | `design` | 编写供其他智能体执行的任务说明 |
+| 38 | `research` | `understand` | 按问题查证来源、核对证据并说明不确定性 |
+| 39 | `domain-modeling` | `design` | 澄清领域术语、边界与业务规则 |
+| 40 | `git-guardrails` | `verify` | 检查 Git 操作可能影响的分支与本地改动 |
+| 41 | `wizard` | `implement` | 引导配置与工具初次使用 |
+| 42 | `retro` | `verify` | 复盘结果并提取可复用的改进项 |
+| 43 | `investigation-first` | `understand` | 验证现状、复现条件和影响范围 |
+| 44 | `contradiction-analysis` | `understand` | 对照互相冲突的观察与前提 |
+| 45 | `100x` | `implement` | 需要独立运行包的原型开发入口 |
+| 46 | `100x-judge` | `verify` | 需要独立运行包的评审入口 |
+| 47 | `100x-solo` | `implement` | 需要独立运行包的单人执行入口 |
+| 48 | `executing-plans` | `implement` | 按已确认计划逐步执行并检查结果 |
+| 49 | `dispatching-parallel-agents` | `implement` | 在允许并行的独立任务间分配工作 |
+| 50 | `subagent-driven-development` | `implement` | 按独立任务委派实现并核对交付结果 |
+| 51 | `hacker-skills` | `security` | 可选的外部安全工程入口 |
+| 52 | `ppt-skill` | `presentation` | 可选的演示文稿制作与排版入口 |
 
----
+## 常见组合
 
-## 2. 编排流水线与阶段流转规则
+- **修复回归**。用 `systematic-debugging` 定位触发条件，保存失败用例，修复后用 `verification-before-completion` 核对结果。
+- **跨模块改动**。先用 `codebase-onboarding` 确认模块和入口，再用 `writing-plans` 拆出可独立验证的步骤。多人并行时按文件范围认领任务。
+- **接手未完成的工作**。用 `nm-skills` 查看占用范围，用 `team-handoff` 核对已验证的内容、剩余风险和复现命令。
+- **评估组件是否可用**。能找到 `SKILL.md` 只表示存在说明。仍需按成员说明核对运行包、客户端和项目权限。`100x` 系列共用单独的运行包，仓库中的适配入口可以独立存在。
 
-Pre-flight -> Manage -> Acquire -> Understand -> Clarify -> Design (Gate) -> Implement (TDD/YAGNI) -> Verify (Debug/Review/Security) -> Handoff (Closeout)
+## 更新清单
 
-1. **绝对前置**：`using-superpowers` 永远作为执行序列的第 0 步，不可跳过。
-2. **硬性门禁**：在创造性或重构任务中，`brainstorming` 拥有绝对否决权——未获用户明确批准，绝不开启实施阶段。
-3. **实施准则**：优先执行 `test-driven-development` 确认失败测试，再交由 `ponytail` 以最小充分方式通过测试；跨多文件的改动按 `incremental-implementation` 切成薄垂直切片，并行作业时按 `using-git-worktrees` 隔离工作树。
-4. **质量防线**：任何代码提交前，先经由 `systematic-debugging` 排除潜在隐患，再通过 `code-review` 与 `security-best-practices` 完成安全与质量闭环。
-5. **完成纪律**：声称任何「完成 / 修好 / 通过」之前，必须走 `verification-before-completion` 的验证闸门（跑命令、读输出、留证据）。
-6. **反馈纪律**：收到审查意见时按 `receiving-code-review` 逐条分类回应；会话异常时用 `diagnosing-skills` 查轨迹表定位断点。
-7. **人格解耦**：`talk-like-girlfriend` / `caveman` 仅覆盖自然语言表达层，代码实现与技术判断严格执行底层工程纪律。
-
+增删成员后，检查路由声明、目录、`SKILL.md` 元数据、台账和本表中的名称与分类。`python scripts/sync_skill_counts.py --check` 只核对文字中的数字。确认锚点唯一后可去掉 `--check` 执行修正。运行 `python scripts/run_checks.py --suite registry --suite doc_tree_guards --suite member_contract` 复核实际目录、负向用例和成员契约。

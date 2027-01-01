@@ -27,16 +27,10 @@ import tempfile
 SCRIPT = pathlib.Path(__file__).resolve().parent / "obsidian_bridge.py"
 PASS, FAIL = [], []
 
-# 隔离：本测试会真跑 import_skills_from_obsidian，而它在 2026-11-12 之后会写
-# 「操作日志」（skill.download）。不隔离的话，每跑一次就往要跨端同步的
-# journal/ops-<主机>.jsonl 灌 5 条假的「下载了技能」——与本项目刚根治的
-# 「测试污染生产库」是同一类问题，只是换了个落点。
+# 操作日志只写临时夹具。隔离助手不可用时直接中止。
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-try:
-    from _test_isolation import isolate_journal
-    isolate_journal("obsidian-import")
-except Exception:                     # 隔离不可用时宁可红，也不要静默污染
-    pass
+from _test_isolation import isolate_journal
+isolate_journal("obsidian-import")
 
 
 def check(name, ok, detail=""):
@@ -77,11 +71,26 @@ def _setup(ob, tmp, notes):
     return vault, custom
 
 
+def _skip_exit(reason):
+    """前置条件缺失 → 判据未执行，三态退出。
+
+    旧写法是 print 一行 [SKIP] + RESULT: SKIP + return 0：门禁把 rc=0
+    读成「通过」，而实际上一条判据都没跑。现在默认 rc=3（NOT PASS），
+    只有显式加 --allow-skip 才按放行处理。
+    """
+    print("\nRESULT: NOT PASS（判据未执行）")
+    if "--allow-skip" in sys.argv:
+        print("  [WARN] --allow-skip：按放行处理（%s）" % reason)
+        return 0
+    print("  NOT PASS: %s —— 判据未执行，不计入通过"
+          "（确认本机确实无法满足可加 --allow-skip 放行）" % reason)
+    return 3
+
+
 def main():
     if not SCRIPT.exists():
         print("  [SKIP] 找不到 %s" % SCRIPT)
-        print("\nRESULT: SKIP (1/1)")
-        return 0
+        return _skip_exit("找不到 %s" % SCRIPT)
 
     # ---- 1. 模块必须真的能跑（这条直接钉死「漏 import re」那类缺陷）----
     ob = _load()
@@ -109,20 +118,23 @@ def main():
         })
         _capture(lambda: ob.import_skills_from_obsidian(str(vault)))
         f = custom / "quote" / "SKILL.md"
-        ok = False
-        if f.exists():
-            raw = f.read_text(encoding="utf-8")
-            try:
-                import yaml
-                yaml.safe_load(raw.split("---")[1])
-                ok = True
-            except Exception as e:
-                ok = False
-                detail = "%s: %s" % (type(e).__name__, e)
+        raw = f.read_text(encoding="utf-8") if f.is_file() else ""
+        expected = '他说"你好"，然后转身离开'
+        header = raw.split("---", 2)
+        check("含引号的首行完整写入描述",
+              len(header) == 3 and "description: " + json.dumps(expected, ensure_ascii=False)
+              in header[1].splitlines())
+        yaml_missing = importlib.util.find_spec("yaml") is None
+        if yaml_missing:
+            print("  [SKIP] 校验整个 frontmatter 需要 PyYAML")
         else:
-            detail = "文件没生成"
-        check("首行含引号时 frontmatter 仍是合法 YAML", ok,
-              detail if not ok else "")
+            import yaml
+            try:
+                meta = yaml.safe_load(header[1])
+                check("首行含引号时 frontmatter 仍是合法 YAML",
+                      isinstance(meta, dict) and meta.get("description") == expected)
+            except (IndexError, yaml.YAMLError) as exc:
+                check("首行含引号时 frontmatter 仍是合法 YAML", False, type(exc).__name__)
 
     # ---- 3. 归一化撞名必须点名，不能静默覆盖 ----
     ob = _load()
@@ -175,7 +187,7 @@ def main():
         jdir = os.environ.get("AUTO_SKILLS_JOURNAL_DIR", "")
         got = []
         if jdir and pathlib.Path(jdir).exists():
-            for f in pathlib.Path(jdir).glob("*.jsonl"):
+            for f in (pathlib.Path(jdir) / "local").glob("ops-*.jsonl"):
                 for ln in f.read_text(encoding="utf-8", errors="replace").splitlines():
                     try:
                         o = json.loads(ln)
@@ -185,11 +197,41 @@ def main():
                         got.append(o)
         check("操作日志记下了 skill.download（导入路径的 wiring 真的通）",
               bool(got), "隔离日志目录 %r 里没有 skill.download" % (jdir,))
-        check("日志带来源目录与导入条数",
-              bool(got) and int(got[-1].get("imported") or 0) >= 1 and "vault" in got[-1],
+        check("仅本机详情日志保留来源目录与导入条数",
+              bool(got) and int(got[-1].get("imported") or 0) >= 1
+              and pathlib.Path(got[-1]["vault"]).samefile(vault)
+              and not list((pathlib.Path(jdir) / "v1").glob("ops-*.jsonl")),
               json.dumps(got[-1], ensure_ascii=False)[:160] if got else "无记录")
 
+    # 目录标记与隐藏文件只按相对于所选知识库的路径判断。
+    # 复现安装目录在 skills/ 下、测试目录在隐藏工作目录下的两种真实布局。
+    for ancestor in (".workspace", "skills"):
+        ob = _load()
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = pathlib.Path(tmp) / ancestor
+            parent.mkdir()
+            vault, custom = _setup(ob, parent, {
+                "plain.md": "普通内容",
+                "active.md": "#agent-skill\n有效技能",
+                ".hidden.md": "#skill\n隐藏文件",
+            })
+            (vault / ".obsidian").mkdir()
+            (vault / ".obsidian" / "config.md").write_text("#skill", encoding="utf-8")
+            (vault / "Skills").mkdir()
+            (vault / "Skills" / "FolderNote.md").write_text("靠目录识别", encoding="utf-8")
+            out, raised = _capture(lambda: ob.import_skills_from_obsidian(str(vault)))
+            names = {p.parent.name for p in custom.glob("*/SKILL.md")}
+            check(f"{ancestor} 外层目录不影响标记和隐藏规则", raised is None and
+                  names == {"active", "foldernote"}, (names, str(raised), out[-120:]))
+            note = custom / "foldernote" / "SKILL.md"
+            rel = json.dumps(str(pathlib.Path("Skills") / "FolderNote.md"), ensure_ascii=False)
+            check(f"{ancestor} 嵌套笔记保留库内相对路径",
+                  note.exists() and "vault_rel_path: " + rel in note.read_text(encoding="utf-8"), rel)
+
     print()
+    if yaml_missing and not FAIL:
+        print(f"已执行 {len(PASS)} 项判据，跳过 1 项")
+        return _skip_exit("缺少 PyYAML")
     total = len(PASS) + len(FAIL)
     print("RESULT: %s (%d/%d)" % ("ALL_PASS" if not FAIL else "HAS_FAIL",
                                   len(PASS), total))

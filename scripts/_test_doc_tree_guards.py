@@ -21,43 +21,36 @@ _test_registry.py 的第 7/8/9 段（文档目录树覆盖顶层、tools/ 成员
 from __future__ import annotations
 
 import argparse
-import os
+import importlib.util
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+if __package__:
+    from . import run_checks
+else:
+    import run_checks
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY_TEST = "scripts/_test_registry.py"
 WATCHED = ["SKILL.md", "README.md", "references/capability-map.md"]
 
 
-def _run_registry_test(cwd: Path) -> tuple[int, list[str]]:
-    env = dict(os.environ)
+def _run_registry_test(cwd: Path, env: dict[str, str]) -> tuple[int, list[str]]:
     # 明确告知被调用方「这跑在隔离副本里」：_test_registry.py 里有只对真实
     # 仓库根才成立的断言（部署同步——那是机器事实，与临时副本无关），
     # 不声明就会在噪声用例里误报，进而掩盖真正失效的守卫。
     env["AUTOSKILLS_SANDBOX"] = "1"
     proc = subprocess.run(
-        [sys.executable, REGISTRY_TEST],
+        [sys.executable, "-B", "-X", "utf8", REGISTRY_TEST],
         cwd=str(cwd), capture_output=True, text=True,
-        encoding="utf-8", errors="replace", env=env,
+        encoding="utf-8", errors="replace", env=env, timeout=120, stdin=subprocess.DEVNULL,
     )
     out = (proc.stdout or "") + (proc.stderr or "")
     fails = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("FAIL:")]
     return proc.returncode, fails
-
-
-def _make_sandbox() -> Path:
-    """把仓库复制到临时目录（跳过 .git / .evolution / __pycache__），返回副本根。"""
-    tmp = Path(tempfile.mkdtemp(prefix="doctree-guard-"))
-    shutil.copytree(
-        ROOT, tmp / "repo",
-        ignore=shutil.ignore_patterns(".git", ".evolution", "__pycache__", "*.pyc"),
-    )
-    return tmp / "repo"
 
 
 def _head_re(block: str) -> re.Pattern:
@@ -115,7 +108,7 @@ def _add_noise(repo: Path) -> list[Path]:
     made = []
     bak = repo / "SKILL.md.bak-guardcheck"
     swp = repo / ".guard-check.swp"
-    shutil.copy2(repo / "SKILL.md", bak)
+    bak.write_bytes((repo / "SKILL.md").read_bytes())
     swp.write_text("x", encoding="utf-8")
     made += [bak, swp]
     return made
@@ -141,17 +134,39 @@ def _tamper_ledger_description(repo: Path) -> bool:
 
 def _break_count_anchor(repo: Path) -> bool:
     """改掉 sync_skill_counts 的一条锚点前缀，模拟「文档措辞变了、RULES 没跟着改」。"""
-    f = repo / "scripts" / "sync_skill_counts.py"
+    import ast
     try:
-        s = f.read_text(encoding="utf-8")
-        old = '("SKILL.md", "Bundles ", " top-tier")'
-        if old not in s:
+        module = ast.parse((repo / "scripts" / "sync_skill_counts.py").read_text(encoding="utf-8"))
+        rules = next(ast.literal_eval(n.value) for n in module.body if isinstance(n, ast.Assign)
+                     and any(getattr(t, "id", None) == "RULES" for t in n.targets))
+        rel, prefix, suffix = rules[0][:3]
+        f = repo / rel
+        before = f.read_text(encoding="utf-8")
+        after, count = re.subn(re.escape(prefix) + "(?=[0-9]+" + re.escape(suffix) + ")", "BROKEN ", before)
+        if count != 1:
             return False
-        f.write_text(s.replace(old, '("SKILL.md", "BundlesZZ ", " top-tier")'),
-                     encoding="utf-8", newline="\n")
+        f.write_text(after, encoding="utf-8", newline="\n")
         return True
-    except Exception:
+    except (OSError, SyntaxError, ValueError, StopIteration, IndexError):
         return False
+
+
+def _drop_count_rule(repo: Path) -> bool:
+    """移除一条本可正确匹配的规则，其余规则应仍然全部匹配。"""
+    import ast
+    file = repo / "scripts" / "sync_skill_counts.py"
+    source = file.read_text(encoding="utf-8")
+    assign = next((node for node in ast.parse(source).body if isinstance(node, ast.Assign)
+                   and any(getattr(t, "id", "") == "RULES" for t in node.targets)), None)
+    if not assign:
+        return False
+    rules = ast.literal_eval(assign.value)
+    if not rules:
+        return False
+    lines = source.splitlines(keepends=True)
+    lines[assign.lineno - 1:assign.end_lineno] = [f"RULES = {rules[1:]!r}\n"]
+    file.write_text("".join(lines), encoding="utf-8", newline="\n")
+    return True
 
 
 CASES = [
@@ -169,13 +184,31 @@ CASES = [
      _tamper_ledger_description),
     ("改掉计数同步器的一条锚点（模拟文档措辞变了、RULES 没跟着改）",
      _break_count_anchor),
+    ("删掉一条有效计数规则，保留原文档", _drop_count_rule),
 ]
+
+
+# 只接受指定断言的失败。其它检查意外变红不能替代本用例。
+EXPECTED = (
+    "SKILL.md 脚本树覆盖全部 .py",
+    "README.md 工具树成员数等于台账",
+    "SKILL.md 脚本树覆盖全部 .py",
+    "SKILL.md 目录树覆盖全部顶层",
+    "矩阵行数等于成员数",
+    "台账 description 与 SKILL.md 一致",
+    "计数同步器的锚点全部命中",
+    "计数同步器覆盖三份文档的成员数与分发数",
+)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="验证文档树守卫是否真的会拦截脱节")
-    ap.add_argument("--case", type=int, help="只跑指定用例序号（从 1 起）")
+    ap.add_argument("--case", type=int, choices=range(1, len(CASES) + 1),
+                    help="只跑指定用例序号（从 1 起）")
     args = ap.parse_args()
+    if importlib.util.find_spec("yaml") is None:
+        print("[SKIP] 缺少 PyYAML，无法运行文档与登记表校验")
+        return 3
 
     print("=" * 72)
     print("  守卫的守卫：文档树断言有效性验证（破坏 → 必须变红 → 还原）")
@@ -185,14 +218,15 @@ def main() -> int:
     selected = [(i + 1, n, f) for i, (n, f) in enumerate(CASES)
                 if args.case is None or args.case == i + 1]
 
+    source = run_checks.snapshot(ROOT)
     for idx, name, mutate in selected:
-        repo = _make_sandbox()
-        try:
+        with tempfile.TemporaryDirectory(prefix="doctree-guard-") as tmp:
+            repo, env = run_checks._fixtures(Path(tmp), source, "doc_tree_guards")
             if not mutate(repo):
                 print(f"[SKIP] #{idx} {name} —— 锚点未命中（文档结构可能已变）")
                 failures.append(f"#{idx} {name}: 锚点未命中")
                 continue
-            rc, fails = _run_registry_test(repo)
+            rc, fails = _run_registry_test(repo, env)
             if rc == 0:
                 print(f"[FAIL] #{idx} {name} —— 破坏了却没变红，守卫已失效")
                 failures.append(f"#{idx} {name}: 未拦截")
@@ -203,30 +237,30 @@ def main() -> int:
                 print(f"[FAIL] #{idx} {name} —— rc={rc} 但没有任何 FAIL 行："
                       f"被测脚本崩了，判据未执行，不能算守卫有效")
                 failures.append(f"#{idx} {name}: 被测脚本崩溃（无 FAIL 行）")
+            elif not any(EXPECTED[idx - 1] in line for line in fails):
+                print(f"[FAIL] #{idx} {name}  指定断言未拦截，实际报错 {fails[0][:120]}")
+                failures.append(f"#{idx} {name}  未触发指定断言")
             else:
-                first = fails[0]
+                first = next(s for s in fails if EXPECTED[idx - 1] in s)
                 print(f"[ OK ] #{idx} {name}")
                 # 演示行必须与"真失败"在输出上可区分：直接重打 "FAIL:" 会让
                 # "rc=0 但输出含 FAIL:" 成为无法机器判定的状态，而"只看 rc"正是
-                # 被绕过的判据。改用独立前缀后，门禁可以要求"rc==0 时不得有裸 FAIL:"。
+                # 被绕过的判据（grok 评审 B2）。改用独立前缀后，门禁可以要求
+                # "rc==0 时输出不得含任何裸 FAIL:"，同时保留演示证据。
                 print(f"         EXPECT-FAIL: {first[len('FAIL:'):].strip()[:100]}")
-        finally:
-            shutil.rmtree(repo.parent, ignore_errors=True)
 
     # 噪声用例：加了 .bak / .swp 不应触发断言
-    repo = _make_sandbox()
-    try:
+    with tempfile.TemporaryDirectory(prefix="doctree-clean-") as tmp:
+        repo, env = run_checks._fixtures(Path(tmp), source, "doc_tree_guards")
         _add_noise(repo)
-        rc, fails = _run_registry_test(repo)
-        if rc == 0:
+        rc, fails = _run_registry_test(repo, env)
+        if rc == 0 and not fails:
             print("[ OK ] 噪声文件（*.bak / *.swp）不触发断言")
         else:
             print("[FAIL] 噪声文件触发了断言，负向测试会被它掩盖")
             for f in fails[:2]:
                 print(f"         {f[:110]}")
             failures.append("噪声用例: 误报")
-    finally:
-        shutil.rmtree(repo.parent, ignore_errors=True)
 
     print("=" * 72)
     if failures:

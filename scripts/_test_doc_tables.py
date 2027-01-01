@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
-import re
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -24,6 +23,7 @@ dt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dt)
 
 FAILS: list[str] = []
+SKIPS: list[str] = []
 TOTAL = 0
 
 
@@ -32,6 +32,12 @@ def check(name: str, cond: bool, extra: str = "") -> None:
     TOTAL += 1
     if not cond:
         FAILS.append(name + (" :: " + extra if extra else ""))
+
+
+def skip(name: str, reason: str) -> None:
+    # 可选依赖缺失时不许让判据「凭空消失」：记一项未执行，尾部并入退出码。
+    SKIPS.append("%s :: %s" % (name, reason))
+    print("[SKIP] " + name + " :: " + reason)
 
 
 def n_tables(text: str) -> int:
@@ -790,13 +796,22 @@ def _identity_ok(text):
                 or dt.parse_tables(text)[2])
 
 
-check("T116a 空行隔开的两张表：起始行逐一对上", _identity_ok("| a |\n| - |\n\ntext\n\n| b |\n| - |\n"))
-check("T116b 相邻两张表（空行分隔、中间夹段落）起始行不串位",
-      _identity_ok("| a |\n| - |\n\npara\n\n| b |\n| - |\n\npara\n\n| c |\n| - |\n"))
-check("T116c 幽灵表与真表相抵的场景不得算通过（数量相等才算盲区）",
-      _identity_ok("- a\n\n  ```x```\n| a |\n| - |\n"))
-check("T116d 引用表（G1 报出）+ 顶格真表：数量不等，交由守卫判据",
-      _identity_ok("> | a |\n> | - |\n\n| b |\n| - |\n"))
+if _md_starts("| a |\n| - |\n") is None:
+    # 缺 markdown_it 时 _identity_ok 恒返回 True —— 这 4 条会变成恒真放行。
+    # 可选依赖缺失不等于判据通过（agy 第 41 轮 F02 / codex F001）。
+    for _t116 in ("T116a 空行隔开的两张表：起始行逐一对上",
+                  "T116b 相邻两张表（空行分隔、中间夹段落）起始行不串位",
+                  "T116c 幽灵表与真表相抵的场景不得算通过（数量相等才算盲区）",
+                  "T116d 引用表（G1 报出）+ 顶格真表：数量不等，交由守卫判据"):
+        skip(_t116, "本机缺 markdown_it，md 真值对拍未执行")
+else:
+    check("T116a 空行隔开的两张表：起始行逐一对上", _identity_ok("| a |\n| - |\n\ntext\n\n| b |\n| - |\n"))
+    check("T116b 相邻两张表（空行分隔、中间夹段落）起始行不串位",
+          _identity_ok("| a |\n| - |\n\npara\n\n| b |\n| - |\n\npara\n\n| c |\n| - |\n"))
+    check("T116c 幽灵表与真表相抵的场景不得算通过（数量相等才算盲区）",
+          _identity_ok("- a\n\n  ```x```\n| a |\n| - |\n"))
+    check("T116d 引用表（G1 报出）+ 顶格真表：数量不等，交由守卫判据",
+          _identity_ok("> | a |\n> | - |\n\n| b |\n| - |\n"))
 
 # ---- 第 117 轮：裸表行是**段落**（Type 7 不能打断），完整表不是 ---------------
 # `| a | b |` 后面没有分隔行时它只是一段文字：随后的 `<span>` 不能开 HTML 块，
@@ -1058,7 +1073,8 @@ try:
             or (_m >= 1 and _o == 0 and bool(any(_guards(_s))))
             or (_m == 0 and _o == 1 and bool(any(_guards(_s)))))
 except ImportError:
-    pass
+    # T127n 一组 18 条对拍判据在缺依赖时整批消失，套件仍会打印 ALL_PASS。
+    skip("T127n md 真值对拍（18 条）", "本机缺 markdown_it，对拍判据未执行")
 
 
 # 第 137 轮：列表项内的引用段里，围栏开启行写在**列表标记那一行**（`- > ``` `）。
@@ -1230,4 +1246,12 @@ if FAILS:
         print("[FAIL] " + f)
     print("RESULT: FAIL %d" % len(FAILS))
     sys.exit(1)
+if SKIPS:
+    for s in SKIPS:
+        print("[SKIP] " + s)
+    print("RESULT: NOT PASS（%d 条判据未执行，不计入通过）" % len(SKIPS))
+    if "--allow-skip" in sys.argv:
+        print("[WARN] --allow-skip：跳过项按放行处理")
+        sys.exit(0)
+    sys.exit(3)
 print("RESULT: ALL_PASS (%d 条)" % TOTAL)

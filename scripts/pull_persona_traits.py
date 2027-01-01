@@ -3,42 +3,30 @@
 """
 pull_persona_traits.py — 从知识库自适应拉取女友人格定义与温情特性的同步模块
 ============================================================================
-功能：
-1. 解析要读的知识库位置——**唯一权威来源是 `.evolution/obsidian_sync/config.json`
-   的 `vault_path`**（由 `obsidian_bridge.py --set-vault` 写入），其次是几个常见
-   目录候选。早期文档曾写“检查配置中的知识库端点”，但配置里的
-   `persona.talk_like_girlfriend.kb_source_url_or_path` / `kb_api_token`
-   **从来没有被任何代码读过**（全仓与全机范围内零消费者），已于 2026-10-02 删除，
-   以免留下“配了却不生效”的假开关；
-2. 尝试从知识库中检索与“女友/人格/伴侣/沟通习惯”相关的定义与个性化偏好；
-3. 将特性萃取沉淀到本地 `.evolution/profile/persona_girlfriend.json`；
-4. 保证在开启女友模式时，AI 表达具有人情味与同理心，同时保持代码与工程的绝对严谨。
+按显式路径、已保存的 Obsidian 目录、系统常用位置的顺序读取本地笔记。
+未找到匹配笔记时保留内置基线。导入模块和显示帮助均不读取或生成配置。
 """
 
+import json
 import os
 import sys
-import json
+import tempfile
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any
+
+if __package__:
+    from .runtime_io import checked_jsonl_opener, configure_cli_streams
+    from . import private_sync_policy as _policy
+else:
+    from runtime_io import checked_jsonl_opener, configure_cli_streams
+    import private_sync_policy as _policy
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
-PROFILE_DIR = SKILL_ROOT / ".evolution" / "profile"
-
-
-try:
-    from config_manager import configured_path
-except ImportError as exc:
-    # 单文件运行仍可使用默认缓存位置。
-    print(f"[WARN] 配置模块不可用（{type(exc).__name__}），使用默认特性缓存。", file=sys.stderr)
-    TRAITS_FILE = PROFILE_DIR / "persona_girlfriend.json"
-else:
-    TRAITS_FILE = configured_path("persona.talk_like_girlfriend.traits_cache_file",
-                                  SKILL_ROOT, PROFILE_DIR / "persona_girlfriend.json")
-SYNC_CFG = SKILL_ROOT / ".evolution" / "obsidian_sync" / "config.json"
-
-# 知识库路径一律动态解析，绝不硬编码某个人的磁盘布局。
-# 顺序：显式传入 > .evolution/obsidian_sync/config.json 的 vault_path > 常见候选目录。
+EVOLUTION_DIR = SKILL_ROOT / ".evolution"
+PROFILE_DIR = EVOLUTION_DIR / "profile"
+TRAITS_FILE = PROFILE_DIR / "persona_girlfriend.json"
+SYNC_CFG = EVOLUTION_DIR / "obsidian_sync" / "config.json"
 DEFAULT_CANDIDATES = [
     Path.home() / "Documents" / "Obsidian Vault",
     Path.home() / "Obsidian",
@@ -46,21 +34,99 @@ DEFAULT_CANDIDATES = [
 ]
 
 
+def _cache_path() -> Path:
+    """校验私有目录后才获取配置。没有配置文件时沿用内置默认值。"""
+    _policy.validate_evolution_root(EVOLUTION_DIR)
+    try:
+        if __package__:
+            from . import config_manager
+        else:
+            import config_manager
+    except ImportError:
+        return TRAITS_FILE
+    with config_manager.read_only_config():
+        return config_manager.configured_path(
+            "persona.talk_like_girlfriend.traits_cache_file", SKILL_ROOT, TRAITS_FILE)
+
+
+def _check_cache(path: Path) -> None:
+    _policy.validate_evolution_root(EVOLUTION_DIR)
+    for parent in path.parents:
+        if parent == EVOLUTION_DIR or parent == SKILL_ROOT:
+            break
+        if _policy._root_link(parent):
+            raise ValueError("特性缓存目录不可通过链接指向其他位置")
+    if os.path.lexists(path) and (
+            _policy._root_link(path) or not path.is_file() or path.lstat().st_nlink != 1):
+        raise ValueError("特性缓存需要独立普通文件")
+
+
+def _save_cache(path: Path, traits: Dict[str, Any]) -> None:
+    _check_cache(path)
+    raw = json.dumps(traits, ensure_ascii=False, indent=2).encode("utf-8")
+    if path.is_file() and path.read_bytes() == raw:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".traits-", suffix=".tmp",
+                                         dir=path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(raw)
+        _check_cache(path)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def resolve_kb_path(explicit: str = "") -> Path | None:
-    """按 显式传入 > 已保存配置 > 候选目录 的顺序解析本地知识库路径；找不到返回 None。"""
+    """解析本地知识库。读取已有配置时不触发首次初始化或改写。"""
     if explicit:
         return Path(explicit)
-    try:
-        if SYNC_CFG.exists():
-            saved = str(json.loads(SYNC_CFG.read_text(encoding="utf-8")).get("vault_path") or "").strip()
-            if saved:
-                return Path(saved)
-    except Exception:
-        pass
-    for cand in DEFAULT_CANDIDATES:
-        if cand.is_dir():
-            return cand
-    return None
+    _policy.validate_evolution_root(EVOLUTION_DIR)
+    if _policy._root_link(SYNC_CFG.parent):
+        raise ValueError("Obsidian 配置目录不可通过链接指向其他位置")
+    if os.path.lexists(SYNC_CFG):
+        if (_policy._root_link(SYNC_CFG) or not SYNC_CFG.is_file()
+                or SYNC_CFG.lstat().st_nlink != 1):
+            raise ValueError("Obsidian 配置需要独立普通文件")
+        try:
+            with open(SYNC_CFG, "rb", opener=checked_jsonl_opener) as stream:
+                cfg = _policy._parse_row(stream.read())
+        except (ValueError, RecursionError):
+            raise ValueError("Obsidian 配置格式无效") from None
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("vault_path", ""), (str, type(None))):
+            raise ValueError("Obsidian 配置格式无效")
+        saved = (cfg.get("vault_path") or "").strip()
+        if saved:
+            return Path(saved)
+    return next((p for p in DEFAULT_CANDIDATES if p.is_dir()), None)
+
+
+def _first_note(vault: Path) -> Path | None:
+    """按既有关键词优先级只遍历一次。隐藏目录和链接不作为笔记来源。"""
+    best = None
+    words = ("girlfriend", "女友", "persona", "沟通")
+    for folder, dirs, files in os.walk(vault):
+        parent = Path(folder)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not _policy._root_link(parent / d))
+        for name in sorted(files):
+            if name.startswith(".") or not name.casefold().endswith(".md"):
+                continue
+            rank = next((i for i, word in enumerate(words) if word in name.casefold()), None)
+            if rank is None or (best is not None and rank >= best[0]):
+                continue
+            path = parent / name
+            try:
+                if _policy._root_link(path) or not path.is_file() or path.lstat().st_nlink != 1:
+                    continue
+            except OSError:
+                continue
+            if rank == 0:
+                return path
+            best = (rank, path)
+    return best[1] if best else None
 
 
 def get_default_girlfriend_traits() -> Dict[str, Any]:
@@ -88,7 +154,8 @@ def get_default_girlfriend_traits() -> Dict[str, Any]:
 
 
 def pull_and_sync_traits(kb_path_or_url: str = "", token: str = "") -> Dict[str, Any]:
-    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    cache = _cache_path()
+    _check_cache(cache)
     traits = get_default_girlfriend_traits()
 
     # 1. 尝试从本地知识库检索
@@ -97,31 +164,31 @@ def pull_and_sync_traits(kb_path_or_url: str = "", token: str = "") -> Dict[str,
         print("[*] 未配置本地知识库路径，本次只使用内置人格基线。")
         print("    设置方法: python scripts/obsidian_bridge.py --set-vault '<你的知识库路径>'")
     elif local_kb.exists() and local_kb.is_dir():
-        print(f"[*] 正在从本地知识库 [{local_kb}] 检索人格定义与沟通偏好...")
-        # 搜索潜在的相关笔记
-        matched_notes = []
-        for pat in ["*girlfriend*", "*女友*", "*persona*", "*沟通*"]:
-            matched_notes.extend(list(local_kb.glob(f"**/{pat}.md")))
-
-        if matched_notes:
-            first_note = matched_notes[0]
-            print(f"[+] 找到个性化笔记: {first_note.name}")
-            try:
-                content = first_note.read_text(encoding="utf-8", errors="ignore")
-                lines = [l.strip("- *").strip() for l in content.splitlines() if l.strip().startswith(("-", "*", "1.", "2.", "3."))]
+        print("[*] 正在从本地知识库检索沟通偏好")
+        first_note = _first_note(local_kb)
+        if first_note:
+            print("[+] 已找到本地个性化笔记")
+            with first_note.open("r", encoding="utf-8-sig", errors="replace") as note:
+                lines = []
+                for line in note:
+                    item = line.strip()
+                    if item.startswith(("-", "*", "1.", "2.", "3.")):
+                        item = item.strip("- *").strip()
+                        if item:
+                            lines.append(item)
+                            if len(lines) == 5:
+                                break
                 if lines:
-                    traits["core_traits"].extend(lines[:5])
+                    traits["core_traits"].extend(lines)
                     traits["source"] = f"Obsidian Local Vault: {first_note.name}"
-            except Exception:
-                pass
 
-    # 2. 落盘到 .evolution/profile/
-    TRAITS_FILE.write_text(json.dumps(traits, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"[OK] 女友人格特性已成功就绪并沉淀至: {TRAITS_FILE}")
+    _save_cache(cache, traits)
+    print("[OK] 本机特性缓存已就绪")
     return traits
 
 
 if __name__ == "__main__":
+    configure_cli_streams()
     argv = sys.argv[1:]
     # -h/--help 必须**短路**：这个脚本原先把 `--help` 当成"知识库路径"参数，
     # 于是"看一眼用法"会真的跑一次拉取、并**覆写**特性缓存文件。
@@ -146,4 +213,8 @@ if __name__ == "__main__":
         sys.exit(0)
     kb = argv[0] if len(argv) > 0 else ""
     tok = argv[1] if len(argv) > 1 else ""
-    pull_and_sync_traits(kb, tok)
+    try:
+        pull_and_sync_traits(kb, tok)
+    except (OSError, ValueError, RuntimeError, _policy.PolicyError) as exc:
+        print(f"[ERROR] 未更新特性缓存（{type(exc).__name__}），请检查本机配置与目录。", file=sys.stderr)
+        sys.exit(1)

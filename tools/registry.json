@@ -188,7 +188,7 @@
     "nm-skills": {
       "name": "nm-skills",
       "description": "多 Agent 原子任务认领、互斥排他锁与台账协调引擎 (v2.1)。在项目根目录自动建立并维护 agent_word/。 核心解决：多 Agent 并发同步时抢跑同一任务的竞争冲突 (Race Condition)、同号序号冲突及文件覆盖。 提供原子任务认领 (claim)、租约排他锁 (Lease with TTL)、文件防撞检查 (check-file)、 状态看板 (board)、租约续期 (renew) 与完成归档 (done)。 当用户要求 NM skills、牛马技能、工作登记、Agent 台账、多 Agent 协作排他锁、防重复任务或跨客户端同步时使用。",
-      "category": "handoff",
+      "category": "coordination",
       "path": "tools/nm-skills",
       "has_skill_md": true
     },
@@ -216,7 +216,7 @@
     "receiving-code-review": {
       "name": "receiving-code-review",
       "description": "Handle code review feedback without defensiveness: read all of it first, classify each item (real issue / misread / partly right / style preference), fix what is real, explain what is not with evidence, and reply per item. Use when receiving review comments on a PR or diff, when a reviewer or user points out problems in your code, or when asked to address review findings. 触发场景：收到代码审查意见、PR review 反馈、用户指出代码问题、被要求处理 review 结论时。",
-      "category": "verify",
+      "category": "implement",
       "path": "tools/receiving-code-review",
       "has_skill_md": true
     },

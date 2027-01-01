@@ -1,6 +1,7 @@
 ---
 name: receiving-code-review
 description: "Handle code review feedback without defensiveness: read all of it first, classify each item (real issue / misread / partly right / style preference), fix what is real, explain what is not with evidence, and reply per item. Use when receiving review comments on a PR or diff, when a reviewer or user points out problems in your code, or when asked to address review findings. 触发场景：收到代码审查意见、PR review 反馈、用户指出代码问题、被要求处理 review 结论时。"
+x-category: implement
 ---
 
 # Receiving Code Review（接收代码审查反馈）

@@ -11,7 +11,7 @@ skill_usage.py — 内部子技能调用计数（auto-skills 把任务派发给�
 
 - 落点：.evolution/stats/skill-usage-<host>.jsonl
 - 一机一文件（与 journal 同纪律）：多端各自只追加自己的文件，git 不会互相覆盖。
-- 在 .evolution 私有库里，随 sync_private_evolution 一起推送到私有库
+- 位于 .evolution 时，是否同步取决于 sync_stats 开关和私有库逐文件审核
   （.evolution/.gitignore 未排除 stats/，实测 git check-ignore 不命中）。
 - 隔离：AUTO_SKILLS_STATS_DIR 覆盖目录——回归用例指到临时目录，
   别往真账本里灌 T-* 探针（这条纪律来自生产库被测试污染的历史）。
@@ -23,28 +23,30 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
-
-if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
-else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
-    import os as _os
-    import sys as _sys
-    _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
-        _sys.path.insert(0, _here)
-    from runtime_io import append_jsonl, event_header, hostname as _hostname, note_optional_failure
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+from typing import Any, Dict, Iterable, Iterator, List, Optional
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+
+if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
+    from .runtime_io import (
+        EvolutionRootError, StrictJSONDecoder, append_jsonl, checked_isolation_state, checked_jsonl_opener,
+        configure_cli_streams, event_header, hostname as _hostname,
+        is_link_stat, note_optional_failure, validate_evolution_root,
+    )
+else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
+    if str(SCRIPT_DIR) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SCRIPT_DIR for entry in sys.path):
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from runtime_io import (
+        EvolutionRootError, StrictJSONDecoder, append_jsonl, checked_isolation_state, checked_jsonl_opener,
+        configure_cli_streams, event_header, hostname as _hostname,
+        is_link_stat, note_optional_failure, validate_evolution_root,
+    )
+
 SKILL_ROOT = SCRIPT_DIR.parent
 EVOLUTION_DIR = SKILL_ROOT / ".evolution"
 
@@ -57,7 +59,25 @@ STATS_DIR_ENV = "AUTO_SKILLS_STATS_DIR"
 # 与 memory/ 层同一个口径（那一层默认还不随私有库走）。只留长度做量级参考。
 
 
-def stats_dir() -> Path:
+def _default_stats_dir() -> Path:
+    try:
+        return validate_evolution_root(EVOLUTION_DIR) / "stats"
+    except EvolutionRootError as exc:
+        raise ValueError("统计私有目录不可用") from exc
+
+
+def _stats_folder(path: Path) -> Path:
+    """显式指定的目录允许解析到本机外部路径，但不得经其下的 stats 链接继续跳转。"""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return path
+    if is_link_stat(st) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("技能统计目录不是普通目录")
+    return path
+
+
+def stats_dir(*, require_valid: bool = False) -> Path:
     """账本目录。优先级：显式统计目录 > 登记库 > 操作日志 > 绝对数据库路径 > 默认目录。
 
     为什么要「跟随日志隔离」：`_test_project_registry.py` 与 `_test_registry.py` 会真跑
@@ -77,41 +97,43 @@ def stats_dir() -> Path:
         if not raw:
             return None
         try:
-            return Path(raw).expanduser().resolve()
-        except Exception:
-            return None
-
-    def _abs(val):
-        raw = (val or "").strip()
-        if not raw:
-            return None
-        try:
-            p = Path(raw).expanduser()
-            return p if p.is_absolute() else None
-        except Exception:
-            return None
+            path = Path(raw).expanduser()
+            if os.path.lexists(path) and not path.is_dir():
+                raise ValueError("统计目录不可用")
+            return path.resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            # 显式隔离失效时必须停止；回退到默认账本会把测试写进真实统计。
+            raise ValueError("技能统计隔离目录无法解析") from exc
 
     override = _dir_path(os.environ.get(STATS_DIR_ENV))
     if override:
-        return override
+        return _stats_folder(override)
     # 登记库隔离也必须跟随：_test_registry.py 只设 AUTO_SKILLS_REGISTRY_DIR 就跑 route，
     # 不跟随的话探针会写进真实账本，还会触发一次真实的私有库推送。
     reg_override = _dir_path(os.environ.get("AUTO_SKILLS_REGISTRY_DIR"))
     if reg_override:
-        return reg_override / "stats"
+        return _stats_folder(reg_override / "stats")
     journal_override = _dir_path(os.environ.get("AUTO_SKILLS_JOURNAL_DIR"))
     if journal_override:
-        return journal_override / "stats"
+        return _stats_folder(journal_override / "stats")
     # 第三道：跟随数据库隔离。`AUTO_SKILLS_DB_ISOLATE` 是本仓最通用的「我在测试里」信号
     # （_test_registry.py 只设它、不设日志目录，却会真跑 route）。
-    db_isolate = _abs(os.environ.get("AUTO_SKILLS_DB_ISOLATE"))
-    if db_isolate:
-        return db_isolate.parent / "stats"
-    return EVOLUTION_DIR / "stats"
+    raw = (os.environ.get("AUTO_SKILLS_DB_ISOLATE") or "").strip()
+    if raw:
+        try:
+            state = checked_isolation_state(Path(raw))
+        except (OSError, ValueError):
+            # 保留旧 stats_dir() 的目录查询语义。真正读写一律要求有效落点，
+            # 防止数据库隔离路径无效时触碰实际用户的统计。
+            if require_valid:
+                raise
+        else:
+            return _stats_folder(state.parent / "stats")
+    return _stats_folder(_default_stats_dir())
 
 
 def stats_file() -> Path:
-    return stats_dir() / f"skill-usage-{_hostname()}.jsonl"
+    return stats_dir(require_valid=True) / f"skill-usage-{_hostname()}.jsonl"
 
 
 def _sync_engine_installed() -> bool:
@@ -120,13 +142,12 @@ def _sync_engine_installed() -> bool:
 
 
 def maybe_auto_sync(source: str = "invoke") -> bool:
-    """把私有库推上去（用户 2026-11-30：调用每轮都要上传私有库）。
+    """在路由、名册及项目登记等本地写入结束后，至多调度一次私有库自动同步。
 
-    刻意**不**挂在 record_invocation 里：记账发生在 hook_* 写登记库之前，
-    从记账点派生上传，子进程 git add -A 时本轮登记事件还没落盘，结果要么漏推、
-    要么靠补轮多推一次（实测一次调用产生两个提交）。调用方应在所有 hook_* 之后调。
-
-    失败一律吞掉：上传是副产品，不能把调用方拖下水。
+    调用方先完成所有登记，再调用这里。若从 record_invocation 提前调度，
+    本轮后续记录可能还没落盘。同步层检查本机 private_sync.auto_push、
+    AUTO_SKILLS_SYNC_DISABLE、隔离目录、部署来源和私有远端，逐文件审核变更。
+    返回 True 仅表示已安排后台检查。正常跳过或调度失败都不阻断主调用。
     """
     try:
         if __package__:  # python -m scripts.<x> / from scripts import x：包内相对导入
@@ -149,6 +170,22 @@ def maybe_auto_sync(source: str = "invoke") -> bool:
         return False
 
 
+def _skill_names(skills: Iterable[str]) -> List[str]:
+    """读写共用同一口径。每个非空字符串在同一次派发内只记一次，保留首次出现顺序。"""
+    if isinstance(skills, str):
+        skills = (skills,)
+    names: List[str] = []
+    seen = set()
+    for item in skills or ():
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
 def record_invocation(
     skills: Iterable[str],
     tier: str = "",
@@ -168,18 +205,7 @@ def record_invocation(
     「写账本不抛」是本模块对调用方的唯一承诺（非 UTF-8 的 agent 输入是真实存在的）。
     """
     try:
-        names: List[str] = []
-        for s in (skills or []):
-            # 只收字符串：把任意对象 str() 成技能名等于往账本里写垃圾键
-            # （早期版本会记下 "{'not': 'a string'}" 这种条目，被回归抓到）。
-            if not isinstance(s, str):
-                continue
-            name = s.strip()
-            # 去重但保序：同一个技能在一次流水线里出现两次只记一次，
-            # 否则「调用次数」会变成「流水线槽位次数」，跟用户的直觉不是一回事。
-            if name and name not in names:
-                names.append(name)
-
+        names = _skill_names(skills)
         entry = event_header("route.dispatch")
         entry.update({
             "source": source or None,
@@ -208,87 +234,138 @@ def record_route(
         skills, tier=tier, mode=mode, focus=focus, source=source, query=query)
 
 
-def read_rows(since: Optional[datetime] = None) -> List[Dict[str, Any]]:
-    """读本机账本的全部可用行。坏行跳过——一行半截 JSON 不该拖垮整份统计。"""
-    path = stats_file()
-    if not path.exists():
-        return []
-    rows: List[Dict[str, Any]] = []
+def _read_stats_file(errors: Optional[List[str]] = None) -> Optional[Path]:
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                raw = raw.strip()
-                if not raw:
+        return stats_file()
+    except (OSError, RuntimeError, ValueError) as exc:
+        if errors is None:
+            note_optional_failure("解析技能统计目录", exc)
+        else:
+            errors.append(type(exc).__name__)
+        return None
+
+
+def _book_items(path: Optional[Path], since: Optional[datetime] = None,
+                errors: Optional[List[str]] = None) -> Iterator[Optional[Dict[str, Any]]]:
+    """单遍遍历，空行跳过，坏行返回 None。日期筛选只对能解析时间的记录生效。"""
+    if path is None:
+        return
+    cutoff_utc = None
+    try:
+        decode = StrictJSONDecoder().decode
+        # 保留换行兼容性并逐行识别损坏的 UTF-8，避免替换字节后计入伪技能。
+        with open(path, "r", encoding="utf-8", errors="surrogateescape", opener=checked_jsonl_opener) as stream:
+            first = True
+            for raw in stream:
+                if first:
+                    # 兼容旧 BOM，残缺的 UTF-8 前缀仍作为坏行报告。
+                    raw = raw.removeprefix("\ufeff")
+                    first = False
+                if not raw or raw.isspace():
                     continue
                 try:
-                    obj = json.loads(raw)
-                except Exception:
-                    continue
+                    if not raw.isascii():
+                        # surrogateescape 暂存的非法字节不能重新编码为 UTF-8，整行按坏行统计。
+                        raw.encode("utf-8")
+                    obj = decode(raw)
+                except (ValueError, RecursionError):
+                    obj = None
                 if not isinstance(obj, dict):
+                    yield None
                     continue
                 if since is not None:
                     ts = _parse_ts(obj.get("ts"))
-                    if ts is not None and ts < since:
-                        continue
-                rows.append(obj)
-    except Exception:
-        return rows
-    return rows
+                    if ts is not None:
+                        if ts.tzinfo is None and since.tzinfo is None:
+                            if ts < since:
+                                continue
+                        else:
+                            # 无偏移量的旧记录按当时的本机时区解释，混合记录统一比较 UTC。
+                            try:
+                                if cutoff_utc is None:
+                                    cutoff_utc = since.astimezone(timezone.utc)
+                                if ts.astimezone(timezone.utc) < cutoff_utc:
+                                    continue
+                            except (OSError, OverflowError, ValueError):
+                                # 超出平台本地时间范围的旧记录，沿用未知时间不滤掉的规则。
+                                pass
+                yield obj
+    except FileNotFoundError:
+        # 新机器没有统计文件，等同于空账本。
+        return
+    except OSError as exc:
+        if errors is None:
+            note_optional_failure("读取技能统计", exc)
+        else:
+            errors.append(type(exc).__name__)
+
+
+def read_rows(since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """保留既有列表接口。大文件的聚合直接使用迭代器，避免常驻整份账本。"""
+    return [row for row in _book_items(_read_stats_file(), since) if row is not None]
 
 
 def bad_lines() -> int:
-    """账本里有多少行读不出来（并发/写回事故留下的坏行）。
-
-    读侧会跳过它们——一行半截 JSON 不该拖垮整份统计；但**不能让它们静默消失**：
-    不做可见计数，账本少了几行而没人会发现（实测过一次：一行只剩尾段
-    ` s"], "n_skills": 2…`，统计照常出数字，看起来一切正常）。
-    """
-    path = stats_file()
-    if not path.exists():
-        return 0
-    bad = 0
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                s = raw.strip()
-                if not s:
-                    continue
-                try:
-                    if isinstance(json.loads(s), dict):
-                        continue
-                except Exception:
-                    pass
-                bad += 1
-    except Exception:
-        return bad
-    return bad
+    """独立查询坏行数，口径与报告一致。"""
+    return sum(row is None for row in _book_items(_read_stats_file()))
 
 
 def _parse_ts(value: Any) -> Optional[datetime]:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
+    stamp = value.strip()
     try:
-        return datetime.strptime(str(value)[:19], "%Y-%m-%dT%H:%M:%S")
-    except Exception:
+        if len(stamp) >= 19 and stamp[10] in "Tt ":
+            if stamp.endswith(("Z", "z")):
+                stamp = stamp[:-1] + "+00:00"
+            try:
+                return datetime.fromisoformat(stamp)
+            except ValueError:
+                # Python 3.10 只接受固定小数位数和带冒号的偏移量。
+                import re
+                match = re.fullmatch(r"(?:[.,]([0-9]+))?(?:([+-][0-9]{2}):?([0-9]{2}))?", stamp[19:])
+                if not match:
+                    return None
+                digits, hour, minute = match.groups()
+                extra = "." + digits[:6].ljust(6, "0") if digits else ""
+                offset = f"{hour}:{minute}" if hour else ""
+                return datetime.fromisoformat(stamp[:19] + extra + offset)
+        return datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S")
+    except (ValueError, OverflowError):
         return None
 
 
 def _day_of(row: Dict[str, Any]) -> str:
-    ts = str(row.get("ts") or "")
-    return ts[:10] if len(ts) >= 10 else "?"
+    value = row.get("ts")
+    if not isinstance(value, str) or len(value) < 10:
+        return "?"
+    if len(value) > 19:
+        ts = _parse_ts(value)
+        if ts is not None and ts.tzinfo is not None:
+            try:
+                return ts.astimezone().date().isoformat()
+            except (OSError, ValueError, OverflowError):
+                pass
+    return value[:10]
 
 
 def report(days: Optional[int] = None) -> Dict[str, Any]:
     """
     聚合报告。`total_skill_calls` 才是「调用内部技能的次数」——
-    它是所有路由的 n_skills 之和，而 total_routes 是「发生了多少次派发」。
+    它按每条账本内的有效技能名去重计数，total_routes 是「发生了多少次派发」。
     两者刻意分开：一次完整流程会派发多个技能，只看路由数会低估实际工作量。
     """
     since = None
     if days and days > 0:
-        since = datetime.now() - timedelta(days=int(days))
+        try:
+            since = datetime.now() - timedelta(days=int(days))
+        except OverflowError:
+            since = datetime.min
 
-    rows = read_rows(since=since)
+    errors: List[str] = []
+    book = _read_stats_file(errors)
+    total_routes = 0
+    malformed = 0
 
     by_skill: Dict[str, int] = {}
     by_tier: Dict[str, int] = {}
@@ -296,14 +373,16 @@ def report(days: Optional[int] = None) -> Dict[str, Any]:
     by_mode: Dict[str, int] = {}
     total_calls = 0
 
-    for row in rows:
-        skills = row.get("skills") or []
-        if not isinstance(skills, list):
-            skills = []
-        total_calls += len(skills)
-        for name in skills:
-            name = str(name or "").strip()
-            if name:
+    for row in _book_items(book, since, errors):
+        if row is None:
+            malformed += 1
+            continue
+        total_routes += 1
+        raw_skills = row.get("skills")
+        if isinstance(raw_skills, (list, str)):
+            skills = _skill_names(raw_skills)
+            total_calls += len(skills)
+            for name in skills:
                 by_skill[name] = by_skill.get(name, 0) + 1
         tier = str(row.get("tier") or "UNKNOWN")
         by_tier[tier] = by_tier.get(tier, 0) + 1
@@ -323,12 +402,14 @@ def report(days: Optional[int] = None) -> Dict[str, Any]:
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         "host": _hostname(),
-        "book": str(stats_file()),
+        "book": str(book) if book is not None else None,
         "window_days": int(days) if days else None,
-        "total_routes": len(rows),
+        "bad_lines": malformed,
+        **({"read_error": errors[0]} if errors else {}),
+        "total_routes": total_routes,
         "total_skill_calls": total_calls,
         "unique_skills": len(by_skill),
-        "avg_skills_per_route": round(total_calls / len(rows), 2) if rows else 0.0,
+        "avg_skills_per_route": round(total_calls / total_routes, 2) if total_routes else 0.0,
         "by_skill": _ranked(by_skill),
         "by_tier": _ranked_int(by_tier),
         "by_mode": _ranked_int(by_mode),
@@ -354,10 +435,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--json", action="store_true", help="输出 JSON，便于脚本消费")
     a = ap.parse_args(args)
 
+    if a.days < 0:
+        ap.error("--days 必须为非负数")
     rep = report(days=a.days)
-    # 坏行数必须出现在输出里（含 --json）：读侧跳过它们是对的，但静默跳过等于
-    # 让「账本少了记录」这件事永远不可见。
-    rep["bad_lines"] = bad_lines()
+    if "read_error" in rep:
+        print(f"[ERROR] 读取技能调用统计失败（{rep['read_error']}），结果可能不完整。", file=sys.stderr)
+        if a.json:
+            print(json.dumps(rep, ensure_ascii=False, indent=2))
+        return 1
 
     if a.json:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
@@ -403,4 +488,5 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    configure_cli_streams(json_output="--json" in sys.argv[1:])
     sys.exit(main())

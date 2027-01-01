@@ -19,16 +19,21 @@ from pathlib import Path
 # git 提交在测试里必须与机器配置无关（否则「没配 user.email」会被当成逻辑失败）
 for _k, _v in (("GIT_AUTHOR_NAME", "pr-test"), ("GIT_AUTHOR_EMAIL", "pr@test.invalid"),
                ("GIT_COMMITTER_NAME", "pr-test"), ("GIT_COMMITTER_EMAIL", "pr@test.invalid")):
-    os.environ.setdefault(_k, _v)
+    os.environ[_k] = _v
 
 TMP = Path(tempfile.mkdtemp(prefix="pr_test_"))
 MEM = TMP / "memory"
 (MEM / "daily").mkdir(parents=True)
 (TMP / "stats").mkdir(parents=True)
-(TMP / "journal").mkdir(parents=True)
+(TMP / "journal" / "v1").mkdir(parents=True)
+(TMP / "journal" / "local").mkdir()
 # 提醒状态文件显式指到私有库之外：既是「不落进私有库」这条契约的落点，也让隔离环境下的
 # 提醒路径可测（隔离变量本身会抑制提醒，显式指定状态文件表示「这次是专门测它」）。
 NOTICE_DIR = Path(tempfile.mkdtemp(prefix="pr_notice_"))
+os.environ.update({"GIT_CONFIG_GLOBAL": str(NOTICE_DIR / "gitconfig"),
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
+                   "GIT_TERMINAL_PROMPT": "0", "AUTO_SKILLS_SYNC_DISABLE": "1",
+                   "LOCALAPPDATA": str(NOTICE_DIR / "local-data")})
 os.environ["AUTO_SKILLS_NOTICE_STATE"] = str(NOTICE_DIR / "private-repo-notice-testhost")
 
 # 故意用「离今天很远」的固定日期：页脚自带今天日期，用今天当断言会让判据恒真。
@@ -49,12 +54,13 @@ for i in range(1, 15):
         {"ts": D3 + "T11:00:00", "skills": ["code-review", "security-best-practices"], "n_skills": 2},
         {"ts": D1 + "T09:00:00", "skills": ["debugging"], "n_skills": 1},
     )) + "\n", encoding="utf-8")
-(TMP / "journal" / "ops-test.jsonl").write_text(
-    "\n".join(json.dumps({"ts": D3 + "T12:00:00", "event": "x"},
-                         ensure_ascii=False) for _ in range(2)) + "\n", encoding="utf-8")
-# 另一台机器的流水也必须被算进来（私有库是多端的）
-(TMP / "journal" / "ops-otherhost.jsonl").write_text(
-    json.dumps({"ts": D3 + "T13:00:00", "event": "y"}, ensure_ascii=False) + "\n", encoding="utf-8")
+_v1_line = json.dumps({"ts": D3 + "T12:00:00.000001", "event": "repo.push",
+                       "commit": "abcdef1", "files": 1, "ok": True, "pushed": True}) + "\n"
+(TMP / "journal" / "v1" / "ops-test.jsonl").write_text(_v1_line * 2, encoding="utf-8")
+(TMP / "journal" / "v1" / "ops-otherhost.jsonl").write_text(_v1_line, encoding="utf-8")
+# 旧事件与本机详情都不能进入可同步时间线，即便行内容碰巧符合新版结构。
+for _folder in (TMP / "journal", TMP / "journal" / "local"):
+    (_folder / "ops-test.jsonl").write_text(_v1_line, encoding="utf-8")
 
 os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(MEM)
 # 本套件 import 了 wizard_setup 并在子进程里跑 auto_router —— 按账本隔离契约必须带隔离记号，
@@ -63,7 +69,25 @@ os.environ["AUTO_SKILLS_STATS_DIR"] = str(TMP / "stats_iso")
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 
+from _test_isolation import git_fixture_diagnostic, make_directory_link, remove_directory_link
+
 RESULTS = []
+SKIPS = []
+
+
+def _skip_case(name, reason):
+    SKIPS.append(name)
+    print(f"  [SKIP] {name}: {reason}")
+
+
+def _mklink(link, target):
+    if not make_directory_link(link, target):
+        _skip_case("目录链接夹具", "本机无法创建真实目录链接，后续判据未执行")
+        sys.exit(3)
+
+
+def _link_present(link):
+    return link.is_symlink() or wz2._is_junction(link)
 
 
 def check(name, ok, detail=None):
@@ -71,12 +95,37 @@ def check(name, ok, detail=None):
     print(("  [PASS] " if ok else "  [FAIL] ") + name + ("" if ok else "  <- %r" % (detail,)))
 
 
-REAL_EVO = SCRIPTS.parent / ".evolution"
-REAL_MEM = REAL_EVO / "memory"
-# 两份入口 2026-12-05 已搬到 .evolution 根目录。这里必须跟着改：比对不存在的路径
-# 会让「真实文件被测试改写」这条检查恒绿（None == None）——agy 第 68 轮指出。
-REAL_DOCS = {"PROJECT.md": REAL_EVO / "PROJECT.md", "TIMELINE.md": REAL_EVO / "TIMELINE.md"}
-REAL_DIAG = REAL_EVO / ".private-repo-notice"
+import agent_memory as am
+import private_repo as pr
+
+# 真实生成一个独立的默认私有库，再给被测操作启用第二个目录。两边都有内容，
+# 即使从未运行过本工具，比较默认库的字节和时间戳也有实际意义。
+CONTROL_EVO = NOTICE_DIR / "reference-install" / ".evolution"
+CONTROL_MEM = CONTROL_EVO / "memory"
+CONTROL_DOCS = {name: CONTROL_EVO / name for name in ("PROJECT.md", "TIMELINE.md")}
+CONTROL_DIAG = CONTROL_EVO / ".private-repo-notice"
+CONTROL_EVO.mkdir(parents=True)
+am.DEFAULT_MEMORY_DIR = CONTROL_MEM
+_saved_control = os.environ.pop("AUTO_SKILLS_MEMORY_DIR")
+try:
+    if pr.private_root() != CONTROL_EVO:
+        raise RuntimeError("测试用默认私有库目录未生效")
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(CONTROL_EVO),
+                   check=True, capture_output=True, timeout=60)
+    am.ensure_layout()
+    if not pr._ensure_gitignore(CONTROL_EVO):
+        raise RuntimeError("未创建测试用忽略规则")
+    _control_docs = [pr.build_project(), pr.build_timeline(sync_scope=pr.policy.Scope())]
+    _control_commit = pr.stage_and_commit(CONTROL_EVO, "initialize test documents")
+    _control_tree = subprocess.run(["git", "ls-tree", "-r", "--name-only", "HEAD"],
+                                   cwd=str(CONTROL_EVO), check=True, capture_output=True,
+                                   text=True, timeout=60).stdout.splitlines()
+    check("对照私有库实际生成并提交两份入口文档",
+          _control_docs == list(CONTROL_DOCS.values()) and _control_commit.get("committed")
+          and set(CONTROL_DOCS).issubset(_control_tree)
+          and all(p.stat().st_size > 0 for p in CONTROL_DOCS.values()), _control_tree)
+finally:
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_control
 
 
 def _digest(p):
@@ -87,21 +136,22 @@ def _digest(p):
         return None
 
 
-_real_before = {n: _digest(p) for n, p in REAL_DOCS.items()}
-_real_names_before = sorted(p.name for p in REAL_MEM.glob("*")) if REAL_MEM.exists() else []
-_real_diag_before = REAL_DIAG.exists()
-
-import agent_memory as am          # noqa: E402
-import private_repo as pr         # noqa: E402
+_control_before = {n: _digest(p) for n, p in CONTROL_DOCS.items()}
+_control_names_before = sorted(p.name for p in CONTROL_MEM.glob("*")) if CONTROL_MEM.exists() else []
+_control_diag_before = CONTROL_DIAG.exists()
 
 _saved_ns = os.environ.pop("AUTO_SKILLS_NOTICE_STATE", None)
 try:
-    REAL_NOTICE = pr.notice_state_path()      # 默认落点（%LOCALAPPDATA%/auto-skills/...）
+    CONTROL_NOTICE = pr.notice_state_path()      # 默认落点（%LOCALAPPDATA%/auto-skills/...）
 finally:
     if _saved_ns is not None:
         os.environ["AUTO_SKILLS_NOTICE_STATE"] = _saved_ns
-_real_notice_before = (_digest(REAL_NOTICE),
-                       REAL_NOTICE.stat().st_mtime_ns if REAL_NOTICE.exists() else None)
+if not CONTROL_NOTICE.resolve().is_relative_to(NOTICE_DIR.resolve()):
+    raise RuntimeError("测试提醒状态未指向隔离目录")
+CONTROL_NOTICE.parent.mkdir(parents=True, exist_ok=True)
+CONTROL_NOTICE.write_text("2000-01-01", encoding="utf-8")
+_control_notice_before = (_digest(CONTROL_NOTICE),
+                       CONTROL_NOTICE.stat().st_mtime_ns if CONTROL_NOTICE.exists() else None)
 
 # 1) 隔离生效
 check("隔离：memory_dir() 跟着 AUTO_SKILLS_MEMORY_DIR",
@@ -167,7 +217,7 @@ def _git(repo, *args):
 
 _work = TMP / "pushwork"
 _work.mkdir()
-_git(_work, "init")
+_git(_work, "init", "-b", "main")
 _git(_work, "commit", "--allow-empty", "-m", "init")
 _res_no = pr._push_and_report(_work)
 check("推送回报：没有远端时 pushed=False 且带错误",
@@ -177,6 +227,8 @@ _bare = TMP / "bare.git"
 _bare.mkdir()
 _git(_bare, "init", "--bare")
 _git(_work, "remote", "add", "origin", str(_bare))
+_local_check = _git(_work, "ls-remote", "--heads", "--", str(_bare))
+check("本地裸库可查询引用", _local_check.returncode == 0, git_fixture_diagnostic(_local_check))
 _check_ok = pr._push_and_report(_work)
 check("推送回报：有本地远端时 pushed=True 且无错误",
       _check_ok.get("pushed") is True and _check_ok.get("error") is None, _check_ok)
@@ -186,15 +238,15 @@ check("推送回报：有本地远端时 pushed=True 且无错误",
 # `git commit` 提交的是索引，索引里早先被别的路径暂存的 memory/ 改动照样进提交。
 _scope = TMP / "scope_work"
 _scope.mkdir()
-_git(_scope, "init")
+_git(_scope, "init", "-b", "main")
 _git(_scope, "config", "user.email", "a@b.c")
 _git(_scope, "config", "user.name", "t")
 (_scope / "PROJECT.md").write_text("v1\n", encoding="utf-8")
 _git(_scope, "add", "-A")
 _git(_scope, "commit", "-m", "init")
 (_scope / "memory").mkdir()
-(_scope / "memory" / "LEAK.txt").write_text("secret\n", encoding="utf-8")
-_git(_scope, "add", "memory/LEAK.txt")        # 模拟别的路径留下的暂存
+(_scope / "memory" / "MEMORY.md").write_text("secret\n", encoding="utf-8")
+_git(_scope, "add", "memory/MEMORY.md")        # 模拟别的路径留下的暂存
 (_scope / "TIMELINE.md").write_text("day1\n", encoding="utf-8")
 
 _saved_sync = pr._sync_enabled
@@ -207,13 +259,13 @@ try:
     check("提交范围：本次该交的 TIMELINE.md 必须真的进了提交",
           "TIMELINE.md" in _names_off, _names_off)
     check("提交范围：memory/ 的工作树内容仍在（既没删也没提交）",
-          (_scope / "memory" / "LEAK.txt").exists(), None)
+          (_scope / "memory" / "MEMORY.md").exists(), None)
 
     # 幂等：只有 memory/ 有改动时，diff 判断若不跟着收窄就会判「有改动」→
     # 空提交 → 非零 → 幂等重跑被误报成 git-commit-failed。
     _head0 = _git(_scope, "rev-parse", "HEAD").stdout.strip()
-    (_scope / "memory" / "LEAK2.txt").write_text("more\n", encoding="utf-8")
-    _git(_scope, "add", "memory/LEAK2.txt")
+    (_scope / "memory" / "USER.md").write_text("more\n", encoding="utf-8")
+    _git(_scope, "add", "memory/USER.md")
     _r_idem = pr.stage_and_commit(_scope, "chore: again")
     _head1 = _git(_scope, "rev-parse", "HEAD").stdout.strip()
     check("提交范围：只有 memory/ 有改动时不产生空提交、HEAD 不变",
@@ -223,17 +275,21 @@ try:
     # 对照：sync 打开时 memory/ 必须照常进提交（不能排除成「永远不同步」）
     _on = TMP / "scope_on"
     _on.mkdir()
-    _git(_on, "init")
+    _git(_on, "init", "-b", "main")
     _git(_on, "config", "user.email", "a@b.c")
     _git(_on, "config", "user.name", "t")
     (_on / "memory").mkdir()
-    (_on / "memory" / "KEEP.txt").write_text("keep\n", encoding="utf-8")
+    (_on / "memory" / "MEMORY-archive.md").write_text("keep\n", encoding="utf-8")
+    (_on / "memory" / "attachment.bin").write_bytes(b"not a note")
+    (_on / "private-note.txt").write_text("not selected", encoding="utf-8")
     (_on / "PROJECT.md").write_text("v1\n", encoding="utf-8")
     pr._sync_enabled = lambda: True
     _r_on = pr.stage_and_commit(_on, "chore: init")
     _names_on = _git(_on, "show", "--name-only", "--format=", "HEAD").stdout
     check("提交范围：sync 打开时 memory/ 必须照常进提交（不是永远排除）",
-          _r_on.get("ok") is True and "memory/KEEP.txt" in _names_on, (_r_on, _names_on))
+          _r_on.get("ok") is True and "memory/MEMORY-archive.md" in _names_on, (_r_on, _names_on))
+    check("记忆开启时也不接收任意附件和私人草稿",
+          "attachment.bin" not in _names_on and "private-note.txt" not in _names_on, _names_on)
 finally:
     pr._sync_enabled = _saved_sync
 
@@ -276,7 +332,7 @@ check("TIMELINE.md：条目被截断时告知「还有几条」", "还有 2 条"
       [ln for ln in tl.splitlines() if "还有" in ln][:2])
 check("TIMELINE.md：账本口径标为「路由派发」而不是含糊的「技能调用」",
       "路由派发" in tl, None)
-check("TIMELINE.md：他机流水也计入（私有库是多端的）",
+check("TIMELINE.md：只计入本机与他机的 v1 流水，不计旧日志或本机详情",
       "操作流水 3 条" in tl, [ln for ln in tl.splitlines() if "操作流水" in ln][:2])
 check("TIMELINE.md：无账本的日期不显示「0 次」冒充真实读数", "| 0 次 |" not in tl, None)
 
@@ -323,22 +379,22 @@ check("落点围栏：被拒后层外文件内容未被改写",
 _tl_path.unlink()
 pr.build_timeline()
 
-# 10) 真实记忆层未被污染（比内容哈希，不是只比文件名）
-_real_after = {n: _digest(p) for n, p in REAL_DOCS.items()}
-_real_names_after = sorted(p.name for p in REAL_MEM.glob("*")) if REAL_MEM.exists() else []
-check("隔离：真实 .evolution/{PROJECT,TIMELINE}.md 内容未被改写", _real_before == _real_after,
-      {k: (_real_before[k], _real_after[k]) for k in _real_before if _real_before[k] != _real_after[k]})
-check("隔离：真实防污染比对确实比到了文件（两边都不是 None，否则本条恒绿）",
-      all(v is not None for v in _real_before.values()), _real_before)
-_real_notice_after = (_digest(REAL_NOTICE),
-                      REAL_NOTICE.stat().st_mtime_ns if REAL_NOTICE.exists() else None)
-check("隔离：真实提醒状态文件（%LOCALAPPDATA%）未被改写（比内容哈希 + mtime，不只看存在）",
-      _real_notice_after == _real_notice_before,
-      (str(REAL_NOTICE), _real_notice_before, _real_notice_after))
-check("隔离：真实 .evolution/memory 顶层清单未变", _real_names_before == _real_names_after,
-      set(_real_names_after) ^ set(_real_names_before))
-check("隔离：真实 .evolution 未被写入提醒状态文件",
-      REAL_DIAG.exists() == _real_diag_before, str(REAL_DIAG))
+# 10) 默认对照库未受隔离目录中各项操作影响。
+_control_after = {n: _digest(p) for n, p in CONTROL_DOCS.items()}
+_control_names_after = sorted(p.name for p in CONTROL_MEM.glob("*")) if CONTROL_MEM.exists() else []
+check("隔离：默认对照库的 .evolution/{PROJECT,TIMELINE}.md 内容未被改写", _control_before == _control_after,
+      {k: (_control_before[k], _control_after[k]) for k in _control_before if _control_before[k] != _control_after[k]})
+check("隔离：两份对照文档实际存在且两侧均可读",
+      all(v is not None for v in (*_control_before.values(), *_control_after.values())), _control_before)
+_control_notice_after = (_digest(CONTROL_NOTICE),
+                      CONTROL_NOTICE.stat().st_mtime_ns if CONTROL_NOTICE.exists() else None)
+check("隔离：默认对照库的提醒状态文件（%LOCALAPPDATA%）未被改写（比内容哈希 + mtime，不只看存在）",
+      _control_notice_after == _control_notice_before,
+      (str(CONTROL_NOTICE), _control_notice_before, _control_notice_after))
+check("隔离：默认对照库的 .evolution/memory 顶层清单未变", _control_names_before == _control_names_after,
+      set(_control_names_after) ^ set(_control_names_before))
+check("隔离：默认对照库的 .evolution 未被写入提醒状态文件",
+      CONTROL_DIAG.exists() == _control_diag_before, str(CONTROL_DIAG))
 
 # 11) 建库全链路：先写文件 → 首次提交 → 再建远端 → 再推送（干净根目录，bare 当远端，gh 用桩）
 #
@@ -443,6 +499,9 @@ check("init（sync 关闭）：两份入口文档仍进私有库",
       (_r_off, _off_files[:200]))
 check("init（sync 关闭）：memory/ 不进私有库（与 sync_evolution 同一 pathspec 口径）",
       "memory/" not in _off_files, _off_files[:300])
+_off_timeline = _git(BARE3, "show", "refs/heads/main:TIMELINE.md").stdout
+check("关闭记忆同步时，时间线不得间接带出日记内容",
+      "只在本地" not in _off_timeline and "omit-daily" in _off_timeline, _off_timeline[:100])
 
 # 12) 接入点与 CLI 的退出码（pushed=False 必须非零）
 _saved_init = pr.init
@@ -555,39 +614,76 @@ _wz_fail = subprocess.run([sys.executable, str(SCRIPTS / "wizard_setup.py"), "--
 check("wizard CLI：私有库建失败时进程退出码非 0（不再被 __main__ 吞掉）",
       _wz_fail.returncode == 1, (_wz_fail.returncode, _wz_fail.stderr[-200:]))
 
-# 13.6) 迁到私有库根目录后：junction 必须被拦、旧位置副本必须清掉
+# 13.6) 根目录迁移后保留旧副本，记忆层不得通过预置链接指向别处。
 JUNC = Path(tempfile.mkdtemp(prefix="pr_junc_"))
 _tgt = JUNC / "real" / "memory"
 _tgt.mkdir(parents=True)
 _link = JUNC / "vault" / "memory"
 _link.parent.mkdir(parents=True)
-_mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(_link), str(_tgt)],
-                     capture_output=True, text=True)
+_mklink(_link, _tgt)
 _saved_mem2 = os.environ["AUTO_SKILLS_MEMORY_DIR"]
 os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_link)
 try:
     _why_link = pr.unsafe_root_reason()
 finally:
     os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem2
-if _mk.returncode == 0:
-    check("unsafe_root：记忆层是 junction 时拒绝建库（要在 resolve 之前查词法路径）",
-          _why_link is not None and "链接" in str(_why_link), _why_link)
-else:
-    check("unsafe_root：junction 判据（本机无法建 junction，SKIP 不算通过）", False, _mk.stderr[:120])
+check("unsafe_root：记忆层是目录链接时拒绝建库，须在解析前检查原路径",
+      _why_link is not None and "链接" in str(_why_link), _why_link)
+remove_directory_link(_link)
 
 (MEM / "PROJECT.md").write_text("stale-copy", encoding="utf-8")
 pr.build_project()
-check("迁移：旧位置 memory/PROJECT.md 会被清掉（不留静默过期副本）",
-      not (MEM / "PROJECT.md").exists(), (MEM / "PROJECT.md").exists())
+_legacy_files = list(MEM.glob(".legacy-PROJECT.md-*.bak"))
+check("迁移：旧位置不再有过期入口，本机备份完整保留旧内容",
+      not (MEM / "PROJECT.md").exists() and len(_legacy_files) == 1
+      and _legacy_files[0].read_bytes() == b"stale-copy", len(_legacy_files))
 
-# 14) auto_router 提醒只在真派发时触发（--list / --help 不写状态文件）
-_ar_src = (SCRIPTS / "auto_router.py").read_text(encoding="utf-8")
-_pos_main = _ar_src.index("def main():")
-_pos_list = _ar_src.index("if args.list:", _pos_main)
-_pos_notice = _ar_src.index("notice_if_unconfigured", _pos_main)
-_pos_plan = _ar_src.index("plan = build_smart_plan", _pos_main)
-check("router：提醒调用在 --list 分支之后、build_smart_plan 之前（看一眼帮助不写盘）",
-      _pos_list < _pos_notice < _pos_plan, (_pos_list, _pos_notice, _pos_plan))
+# 14) 执行真实的 CLI 分支，用桩记录顺序。只读命令不提示，也不登记项目或调度上传。
+from unittest import mock as _mock14
+import auto_router as _router14
+
+
+def _route_events14(*argv):
+    events = []
+    out = io.StringIO()
+
+    def plan(_query, mode="auto", *, dry_run=False):
+        events.append("preview" if dry_run else "plan")
+        return {"mode": mode}
+
+    reg = _mock14.Mock()
+    usage = _mock14.Mock()
+    reg.hook_route.side_effect = lambda *a, **kw: events.append("register")
+    usage.maybe_auto_sync.side_effect = lambda *a: events.append("sync")
+    with _mock14.patch.object(sys, "argv", ["auto_router.py", *argv]), \
+            _mock14.patch.dict(sys.modules, {"project_registry": reg, "skill_usage": usage}), \
+            _mock14.patch.object(_router14.config_manager, "is_configured", return_value=True), \
+            _mock14.patch.object(_router14, "_ensure_setup", create=True), \
+            _mock14.patch.object(_router14, "cmd_list", return_value=0), \
+            _mock14.patch.object(_router14, "build_smart_plan", plan), \
+            _mock14.patch.object(pr, "notice_if_unconfigured",
+                                 side_effect=lambda: events.append("notice")), \
+            redirect_stdout(out), redirect_stderr(io.StringIO()):
+        try:
+            rc = _router14.main()
+        except SystemExit as exc:
+            rc = exc.code
+    return rc, events, out.getvalue()
+
+
+_help_rc14, _help_events14, _help_text14 = _route_events14("--help")
+_list_rc14, _list_events14, _ = _route_events14("--list")
+check("router：--list 与 --help 不触发私库提醒、派发或登记",
+      _help_rc14 == _list_rc14 == 0 and not _help_events14 and not _list_events14,
+      (_help_rc14, _list_rc14, _help_events14, _list_events14))
+if "--dry-run" in _help_text14:
+    _rc14, _events14, _ = _route_events14("--dry-run", "fixture")
+    check("router：--dry-run 仅生成预览，不提醒、登记或调度上传",
+          _rc14 == 0 and _events14 == ["preview"], (_rc14, _events14))
+_rc14, _events14, _ = _route_events14("fixture")
+check("router：真派发只提醒一次，在正式构建计划前提醒",
+      _rc14 == 0 and _events14[:2] == ["notice", "plan"] and _events14.count("notice") == 1,
+      (_rc14, _events14))
 
 # 15) 私有库 .gitignore 清单单一来源 + 链接守卫
 import sync_evolution as _se
@@ -637,6 +733,29 @@ else:
 
 # 16) agy 第 68 轮回归：输出路径、broken 退出码、init 中止、拒写不删旧副本
 import wizard_setup as wz2  # noqa: E402
+import atexit as _atexit
+from contextlib import ExitStack as _ExitStack
+
+# 部署回归中的整表写和增量写都只改内存。子集测试可单独替换 getter / setter。
+_wizard_patches = _ExitStack()
+_atexit.register(_wizard_patches.close)
+_wizard_values = {}
+
+
+def _wizard_set(key, value):
+    _wizard_values[key] = value
+    return True
+
+
+def _wizard_update(key, modifier):
+    cm = wz2.config_manager
+    return cm.set_value(key, modifier(cm.get_value(key))) is not False
+
+
+_wizard_patches.enter_context(_mock14.patch.object(wz2.config_manager, "get_value", _wizard_values.get))
+_wizard_patches.enter_context(_mock14.patch.object(wz2.config_manager, "set_value", _wizard_set))
+if hasattr(wz2.config_manager, "update_value"):
+    _wizard_patches.enter_context(_mock14.patch.object(wz2.config_manager, "update_value", _wizard_update))
 
 _saved_init = pr.init
 pr.init = lambda **k: {"created": True, "reason": "created",
@@ -715,16 +834,12 @@ _dir5.mkdir(parents=True, exist_ok=True)   # 那样这条判据就测不到「ju
 _j5 = _root5 / "PROJECT.md"
 if _j5.exists() or _j5.is_symlink():
     _j5.unlink()
-_mk5 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_j5), str(_dir5)],
-                      capture_output=True, text=True)
-if _mk5.returncode == 0:
-    check("落点：junction 指向目录时必须拒绝（Path.is_symlink 对 junction 恒 False）",
-          pr._repo_target("PROJECT.md") is None, str(pr._repo_target("PROJECT.md")))
-    _bj5 = pr.build_project()
-    check("落点：junction 被拒后 build_project 返回 None 而不是抛异常", _bj5 is None, repr(_bj5))
-    _j5.rmdir()          # 只删 junction 本身，目标目录留
-else:
-    check("落点：junction 判据（本机无法建 junction，SKIP 不算通过）", False, _mk5.stderr[:100])
+_mklink(_j5, _dir5)
+check("落点：目录链接指向库内目录时也必须拒绝",
+      pr._repo_target("PROJECT.md") is None, str(pr._repo_target("PROJECT.md")))
+_bj5 = pr.build_project()
+check("落点：目录链接被拒后 build_project 返回 None 而不是抛异常", _bj5 is None, repr(_bj5))
+remove_directory_link(_j5)
 os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(MEM)
 
 _side = MEM.parent / "stats"
@@ -820,8 +935,7 @@ _state = {"n": 0}
 
 _pb21 = TMP / "pb21"
 _pb21.mkdir(parents=True, exist_ok=True)
-_mklink_pre = subprocess.run(["cmd", "/c", "mklink", "/J", str(_pb21 / "auto-skills"),
-                              str(TMP / "gone21")], capture_output=True)
+_mklink(_pb21 / "auto-skills", TMP / "gone21")
 
 
 def _cd_stateful(verbose=True, **_kw):
@@ -933,11 +1047,41 @@ wz2.CONNECT_FAILURES.remove("PA: robocopy 返回 16")
 _pa = TMP / "pa_link"
 _pa.mkdir(parents=True, exist_ok=True)
 _saved_apl2 = wz2.KNOWN_AGENT_PATHS
-_saved_run = wz2.subprocess.run
 
 
-def _boom(*a, **k):
-    raise subprocess.CalledProcessError(1, a[0] if a else "mklink")
+_OLD_SKILL = "---\nname: auto-skills\n---\n# keep me"
+
+
+def _link_failure(snapshot, name, mode="link", after_create=False):
+    """只在真实建链步骤制造指定故障，避免预检提前失败导致误判。"""
+    snapshot.mkdir(parents=True, exist_ok=True)
+    doc = snapshot / "SKILL.md"
+    doc.write_text("# Snapshot", encoding="utf-8")
+    if hasattr(wz2, "_make_dir_link"):
+        owner, attr = wz2, "_make_dir_link"
+    elif os.name == "nt":
+        owner, attr = wz2.subprocess, "run"
+    else:
+        owner, attr = wz2.os, "symlink"
+    original = getattr(owner, attr)
+
+    def attempt(*args, **kwargs):
+        if not after_create:
+            raise OSError("test directory link")
+        original(*args, **kwargs)
+        doc.unlink()
+
+    with _mock14.patch.object(owner, attr, side_effect=attempt) as create:
+        outcome = wz2.link_agents(mode=mode, agent_names=[name])
+    check(f"{name} 真实到达建链阶段，未被预检提前拒绝",
+          create.call_count == 1 and doc.exists() != after_create, (outcome, create.call_count))
+    host = dict(wz2.KNOWN_AGENT_PATHS)[name]
+    old = host / "auto-skills"
+    if name != "PA":
+        check(f"{name} 建链失败保留原副本字节且无残余临时链接",
+              not _link_present(old) and (old / "SKILL.md").read_text(encoding="utf-8") == _OLD_SKILL
+              and not any(_link_present(item) for item in host.iterdir()), outcome)
+    return outcome
 
 
 _copy_calls = []
@@ -947,14 +1091,12 @@ wz2.KNOWN_AGENT_PATHS = [("PA", _pa)]
 # build_dist 必须指到临时目录：link_agents 内部会重建快照，用真实快照跑这条判据
 # 会把快照里指回真源的 .evolution 链接弄丢（本轮实测：deploy_guards 立刻红）。
 wz2.build_dist = lambda: TMP / "dist_pa"
-wz2.subprocess.run = _boom
 wz2.connect_agents = lambda **k: (_copy_calls.append(k) or True)   # 复制会「成功」——所以只能靠「没调用」判
 try:
-    _res_link = wz2.link_agents(mode="link", agent_names=["PA"])
+    _res_link = _link_failure(TMP / "dist_pa", "PA")
 finally:
     wz2.KNOWN_AGENT_PATHS = _saved_apl2
     wz2.build_dist = _saved_bd
-    wz2.subprocess.run = _saved_run
     wz2.connect_agents = _saved_ca
 check("--mode link：链接失败**根本不尝试**复制回退（copied 为空、errors 非空、connect 未被调用）",
       _res_link["copied"] == [] and bool(_res_link["errors"]) and _copy_calls == [],
@@ -1017,21 +1159,18 @@ check("--deploy：副本分发只作用于 copy_roots（不许把链接根/missi
 
 _pa11 = TMP / "pa11"
 (_pa11 / "auto-skills").mkdir(parents=True, exist_ok=True)
-(_pa11 / "auto-skills" / "SKILL.md").write_text("# keep me", encoding="utf-8")
+(_pa11 / "auto-skills" / "SKILL.md").write_text(_OLD_SKILL, encoding="utf-8")
 _saved_apl3 = wz2.KNOWN_AGENT_PATHS
 _saved_bd3 = wz2.build_dist
-_saved_run3 = wz2.subprocess.run
 _saved_ca3 = wz2.connect_agents
 wz2.KNOWN_AGENT_PATHS = [("PA11", _pa11)]
 wz2.build_dist = lambda: TMP / "dist_pa11"
 wz2.connect_agents = lambda **k: True
-wz2.subprocess.run = _boom
 try:
-    _res11 = wz2.link_agents(mode="link", agent_names=["PA11"])
+    _res11 = _link_failure(TMP / "dist_pa11", "PA11")
 finally:
     wz2.KNOWN_AGENT_PATHS = _saved_apl3
     wz2.build_dist = _saved_bd3
-    wz2.subprocess.run = _saved_run3
     wz2.connect_agents = _saved_ca3
 _bak11 = [p.name for p in _pa11.iterdir() if p.name.startswith(".auto-skills.bak")]
 check("--mode link：链接失败后原副本必须还原（不留空位、不留 .auto-skills.bak-*）",
@@ -1083,14 +1222,7 @@ check("重解析点：云占位（0x9000xxxx）不算链接；junction(0xA000000
       _tag_cloud is False and _tag_junction is True and _tag_symlink is True,
       (_tag_cloud, _tag_junction, _tag_symlink))
 
-# 22) agy 第 72 轮：robocopy 退出码 / 快照不完整 / 不打 [OK] / 悬空 junction / .git 链接 / 建链后失败还原
-def _mklink(kind, link, target):
-    return subprocess.run(["cmd", "/c", "mklink", kind, str(link), str(target)],
-                          capture_output=True, text=True).returncode
-
-
-# 22.1 robocopy 真失败必须进 CONNECT_FAILURES（真实 subprocess，不桩；旧实现经
-#      powershell -Command 把 16 压成 1，于是「>=8 才算失败」是死代码）
+# 22.1 目标被普通文件占用时，真实复制失败必须进 CONNECT_FAILURES。
 _r109 = TMP / "root109"
 _r109.mkdir(parents=True, exist_ok=True)
 (_r109 / "auto-skills").write_text("占位文件：让 robocopy 无法当目录用", encoding="utf-8")
@@ -1106,7 +1238,7 @@ finally:
     wz2.KNOWN_AGENT_PATHS = _saved_kap109
     wz2.config_manager.set_value = _saved_setval109
     wz2.CONNECT_FAILURES.clear()
-check("robocopy 真失败（目标被文件占位，rc=16）必须进 CONNECT_FAILURES，不得报「成功连接」",
+check("副本目标被文件占用时必须进 CONNECT_FAILURES，不得报成功连接",
       _got109 == [] and _fail109 == ["Fake109"], (_got109, _fail109))
 
 # 22.2 快照不完整（build_dist 关键链接失败）时 --deploy 不许打 [OK]、必须 rc≠0
@@ -1132,7 +1264,7 @@ check("--deploy：分发快照关键链接失败（BUILD_DIST_WARNINGS）必须 
 # 22.3 修复失败时 check_deployment 不得打印 [OK]（旧实现先打 [OK] 再 exit 1）
 _pa14 = TMP / "pa14"
 _pa14.mkdir(parents=True, exist_ok=True)
-_mklink("/J", _pa14 / "auto-skills", TMP / "gone14")     # 失效链接，路径真实存在
+_mklink(_pa14 / "auto-skills", TMP / "gone14")     # 失效链接，路径真实存在
 _st14 = {"n": 0}
 _kw14 = {}
 
@@ -1172,69 +1304,68 @@ check("check_deployment：没有 bad 行但调用方另有失败时（suppress_o
       "[OK] 全部根内容一致" not in _out20 and "尚未通过" in _out20,
       (_rows20, _out20[-160:]))
 
-if os.name == "nt":
-    # 22.4 祖先悬空 junction：init 必须拒绝，且**层外一个目录都不许建**
-    _anc15 = TMP / "anc15"
-    _ext15 = TMP / "ext15_missing"
-    _mklink("/J", _anc15, _ext15)
-    _saved_mem15 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_anc15 / "vault" / "memory")
-    try:
-        _why15 = pr.unsafe_root_reason()
-        _r15 = pr.init(consent=True)
-    finally:
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem15
-    check("init：祖先目录是悬空 junction 时必须判 unsafe-root（否则会在链接目标处建出库）",
-          bool(_why15) and _r15.get("reason") == "unsafe-root" and (not (_ext15 / "vault").exists()),
-          (_why15, _r15.get("reason"), (_ext15 / "vault").exists()))
+# 22.4 祖先悬空目录链接：init 必须拒绝，且**层外一个目录都不许建**
+_anc15 = TMP / "anc15"
+_ext15 = TMP / "ext15_missing"
+_mklink(_anc15, _ext15)
+_saved_mem15 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_anc15 / "vault" / "memory")
+try:
+    _why15 = pr.unsafe_root_reason()
+    _r15 = pr.init(consent=True)
+finally:
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem15
+check("init：祖先目录是悬空目录链接 时必须判 unsafe-root（否则会在链接目标处建出库）",
+      bool(_why15) and _r15.get("reason") == "unsafe-root" and (not (_ext15 / "vault").exists()),
+      (_why15, _r15.get("reason"), (_ext15 / "vault").exists()))
 
-    # 22.5 记忆层本身是悬空 junction：status/init 不许抛异常（要能说出「根不安全」）
-    _dj16 = TMP / "dj16"
-    _mklink("/J", _dj16, TMP / "ext16_missing")
-    _saved_mem16 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_dj16)
-    _errs16 = []
-    try:
-        _st16 = pr.status()
-        _r16 = pr.init(consent=True)
-        _rd16 = pr.init(dry_run=True)
-    except Exception as _e:                                  # noqa: BLE001
-        _errs16.append(repr(_e))
-        _st16, _r16, _rd16 = {}, {}, {}
-    finally:
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem16
-    check("status/init：记忆层是悬空 junction 时不许崩（返回 unsafe-root / unsafe_root 字段）",
-          not _errs16 and bool(_st16.get("unsafe_root"))
-          and _r16.get("reason") == "unsafe-root" and _rd16.get("reason") == "unsafe-root",
-          (_errs16, _st16.get("unsafe_root"), _r16.get("reason")))
+# 22.5 记忆层本身是悬空目录链接：status/init 不许抛异常（要能说出「根不安全」）
+_dj16 = TMP / "dj16"
+_mklink(_dj16, TMP / "ext16_missing")
+_saved_mem16 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_dj16)
+_errs16 = []
+try:
+    _st16 = pr.status()
+    _r16 = pr.init(consent=True)
+    _rd16 = pr.init(dry_run=True)
+except Exception as _e:                                  # noqa: BLE001
+    _errs16.append(repr(_e))
+    _st16, _r16, _rd16 = {}, {}, {}
+finally:
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem16
+check("status/init：记忆层是悬空目录链接 时不许崩（返回 unsafe-root / unsafe_root 字段）",
+      not _errs16 and bool(_st16.get("unsafe_root"))
+      and _r16.get("reason") == "unsafe-root" and _rd16.get("reason") == "unsafe-root",
+      (_errs16, _st16.get("unsafe_root"), _r16.get("reason")))
 
-    # 22.6 .git 是 junction：必须拒绝（有效链接会把提交推送到外部仓库）
-    _mem17 = TMP / "mem17" / "memory"
-    _mem17.mkdir(parents=True, exist_ok=True)
-    _extgit17 = TMP / "extgit17"
-    _extgit17.mkdir(parents=True, exist_ok=True)
-    _mklink("/J", TMP / "mem17" / ".git", _extgit17)
-    _saved_mem17 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_mem17)
-    try:
-        _why17 = pr.unsafe_root_reason()
-    finally:
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem17
-    check("init：私有库的 .git 是链接/junction 时必须拒绝（否则提交写进链接目标）",
-          bool(_why17), _why17)
+# 22.6 .git 是目录链接：必须拒绝（有效链接会把提交推送到外部仓库）
+_mem17 = TMP / "mem17" / "memory"
+_mem17.mkdir(parents=True, exist_ok=True)
+_extgit17 = TMP / "extgit17"
+_extgit17.mkdir(parents=True, exist_ok=True)
+_mklink(TMP / "mem17" / ".git", _extgit17)
+_saved_mem17 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_mem17)
+try:
+    _why17 = pr.unsafe_root_reason()
+finally:
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem17
+check("init：私有库的 .git 是链接/junction 时必须拒绝（否则提交写进链接目标）",
+      bool(_why17), _why17)
 
 # 22.7 link 建链成功后才失败：必须先清理本轮新建的链接、再还原原副本
 _pa18 = TMP / "pa18"
 (_pa18 / "auto-skills").mkdir(parents=True, exist_ok=True)
-(_pa18 / "auto-skills" / "SKILL.md").write_text("# keep me", encoding="utf-8")
+(_pa18 / "auto-skills" / "SKILL.md").write_text(_OLD_SKILL, encoding="utf-8")
 _dist18 = TMP / "dist_pa18"
-_dist18.mkdir(parents=True, exist_ok=True)          # 故意没有 SKILL.md
+_dist18.mkdir(parents=True, exist_ok=True)
 _saved_kap18 = wz2.KNOWN_AGENT_PATHS
 _saved_bd18 = wz2.build_dist
 wz2.KNOWN_AGENT_PATHS = [("PA18", _pa18)]
 wz2.build_dist = lambda: _dist18
 try:
-    _res18 = wz2.link_agents(mode="link", agent_names=["PA18"])
+    _res18 = _link_failure(_dist18, "PA18", after_create=True)
 finally:
     wz2.KNOWN_AGENT_PATHS = _saved_kap18
     wz2.build_dist = _saved_bd18
@@ -1242,15 +1373,17 @@ _bak18 = [p.name for p in _pa18.iterdir() if p.name.startswith(".auto-skills.bak
 _tgt18 = _pa18 / "auto-skills"
 check("--mode link：建链后才发现 SKILL.md 缺失时，新建链接必须被清掉并还原原副本",
       (_tgt18 / "SKILL.md").exists() and not _bak18
-      and not (os.path.lexists(str(_tgt18)) and wz2._is_junction(_tgt18)),
-      ((_tgt18 / "SKILL.md").exists(), _bak18, wz2._is_junction(_tgt18), _res18))
+      and not _link_present(_tgt18),
+      ((_tgt18 / "SKILL.md").exists(), _bak18, _link_present(_tgt18), _res18))
 
 # 22.8 build_dist 的关键链接失败必须被**记录**（只有 print 的话 --deploy 无从得知）
 _root19 = TMP / "root19"
 (_root19 / ".evolution").mkdir(parents=True, exist_ok=True)
 (_root19 / "README.md").write_text("x", encoding="utf-8")
+(_root19 / "SKILL.md").write_text("# Fixture", encoding="utf-8")
 _saved_root19 = wz2.SKILL_ROOT
 _saved_run19 = wz2.subprocess.run
+_saved_link19 = getattr(wz2, "_make_dir_link", None)
 _saved_bdw19 = list(wz2.BUILD_DIST_WARNINGS)
 
 
@@ -1260,17 +1393,37 @@ def _run19(cmd, *a, **k):
     return _saved_run19(cmd, *a, **k)
 
 
+def _link19(link, dest):
+    if link.name == ".evolution" and dest == _root19 / ".evolution":
+        raise OSError("test evolution")
+    return _saved_link19(link, dest)
+
+
 wz2.SKILL_ROOT = _root19
-wz2.subprocess.run = _run19
+if _saved_link19 is not None:
+    wz2._make_dir_link = _link19
+else:
+    wz2.subprocess.run = _run19
 try:
     _dist19 = wz2.build_dist()
     _warn19 = list(wz2.BUILD_DIST_WARNINGS)
 finally:
     wz2.SKILL_ROOT = _saved_root19
     wz2.subprocess.run = _saved_run19
+    if _saved_link19 is not None:
+        wz2._make_dir_link = _saved_link19
     wz2.BUILD_DIST_WARNINGS[:] = _saved_bdw19
 check("build_dist：.evolution 指回真源失败必须记进 BUILD_DIST_WARNINGS（不能只打印警告）",
       bool(_warn19) and "evolution" in " ".join(_warn19), _warn19)
+if _saved_link19 is not None:
+    _message19 = " ".join(_warn19)
+    if hasattr(wz2, "_deployment_error"):
+        _reported19 = (".evolution" in _message19 and "OSError" in _message19
+                       and "test evolution" not in _message19)
+    else:
+        _reported19 = "test evolution" in _message19
+    check("build_dist：记录关键链接错误且不发布损坏快照",
+          _reported19 and not os.path.lexists(_dist19), (_warn19, _dist19))
 
 # 23) agy 第 73 轮：auto 模式现场还原 / --link 计入快照警告 / 二次 build 刷新 / 非目录祖先 /
 #     dry-run 过安全闸 / status 不读外部 remote / check-deploy 残留与 .evolution / 悬空链接
@@ -1278,9 +1431,9 @@ check("build_dist：.evolution 指回真源失败必须记进 BUILD_DIST_WARNING
 #      还把结果记成 copied 且 errors=[]）
 _pa21 = TMP / "pa21"
 (_pa21 / "auto-skills").mkdir(parents=True, exist_ok=True)
-(_pa21 / "auto-skills" / "SKILL.md").write_text("# keep me", encoding="utf-8")
+(_pa21 / "auto-skills" / "SKILL.md").write_text(_OLD_SKILL, encoding="utf-8")
 _dist21 = TMP / "dist_pa21"
-_dist21.mkdir(parents=True, exist_ok=True)          # 故意没有 SKILL.md
+_dist21.mkdir(parents=True, exist_ok=True)
 _saved_kap21 = wz2.KNOWN_AGENT_PATHS
 _saved_bd21 = wz2.build_dist
 _saved_setval21 = wz2.config_manager.set_value
@@ -1288,7 +1441,7 @@ wz2.KNOWN_AGENT_PATHS = [("PA21", _pa21)]
 wz2.build_dist = lambda: _dist21
 wz2.config_manager.set_value = lambda *a, **k: None    # 绝不写真实配置
 try:
-    _res21 = wz2.link_agents(mode="auto", agent_names=["PA21"])
+    _res21 = _link_failure(_dist21, "PA21", mode="auto", after_create=True)
 finally:
     wz2.KNOWN_AGENT_PATHS = _saved_kap21
     wz2.build_dist = _saved_bd21
@@ -1382,57 +1535,57 @@ wz2.BUILD_DIST_WARNINGS[:] = _saved_bdw23
 check("--deploy：二次 build_dist 的失败警告必须刷新进退出码（captured 空表不得盖掉它）",
       _rc23 != 0, (_rc23, _calls23, _out23[-160:]))
 
-if os.name == "nt":
-    # 23.4 祖先是指向**普通文件**的符号链接：也必须判 unsafe-root（否则 mkdir 报 WinError 183）
-    _f24 = TMP / "plain24.txt"
-    _f24.write_text("x", encoding="utf-8")
-    _sym24 = TMP / "sym24"
+# 23.4 祖先是指向**普通文件**的符号链接：也必须判 unsafe-root（否则 mkdir 报 WinError 183）
+_f24 = TMP / "plain24.txt"
+_f24.write_text("x", encoding="utf-8")
+_sym24 = TMP / "sym24"
+try:
+    os.symlink(str(_f24), str(_sym24))     # 指向**普通文件**的符号链接
+except (OSError, NotImplementedError) as error:
+    _skip_case("23.4 文件符号链接", error)
+    _sym24 = None
+if _sym24 is not None:
+    _saved_mem24 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_sym24 / "vault" / "memory")
     try:
-        os.symlink(str(_f24), str(_sym24))     # 指向**普通文件**的符号链接
-    except (OSError, NotImplementedError):
-        _sym24 = None
-    if _sym24 is not None:
-        _saved_mem24 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_sym24 / "vault" / "memory")
-        try:
-            _why24 = pr.unsafe_root_reason()
-        finally:
-            os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem24
-        check("init：祖先重解析点指向普通文件时必须判 unsafe-root（不是 mkdir-failed）",
-              bool(_why24), _why24)
-
-    # 23.5 dry-run 也必须过安全闸（以前会打印一份「在链接目标处建库」的计划并 rc=0）
-    _anc25 = TMP / "anc25"
-    _mklink("/J", _anc25, TMP / "ext25_missing")
-    _saved_mem25 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_anc25 / "vault" / "memory")
-    try:
-        _rd25 = pr.init(dry_run=True)
+        _why24 = pr.unsafe_root_reason()
     finally:
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem25
-    check("init(dry_run=True)：祖先悬空 junction 时必须返回 unsafe-root（不得给出建库计划）",
-          _rd25.get("reason") == "unsafe-root" and not _rd25.get("plan"),
-          (_rd25.get("reason"), bool(_rd25.get("plan"))))
+        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem24
+    check("init：祖先重解析点指向普通文件时必须判 unsafe-root（不是 mkdir-failed）",
+          bool(_why24), _why24)
 
-    # 23.6 status 遇到 .git junction：不得读出外部 remote，unsafe_root 必须非空
-    _mem26 = TMP / "mem26" / "memory"
-    _mem26.mkdir(parents=True, exist_ok=True)
-    _extgit26 = TMP / "extgit26"
-    _extgit26.mkdir(parents=True, exist_ok=True)
-    _mklink("/J", TMP / "mem26" / ".git", _extgit26)
-    _saved_mem26 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
-    os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_mem26)
-    _saved_gr26 = pr.get_remote
-    _gr26 = []
-    pr.get_remote = lambda: (_gr26.append(1), "")[1]     # 间谍：安全闸前不许解引用 .git
-    try:
-        _st26 = pr.status()
-    finally:
-        pr.get_remote = _saved_gr26
-        os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem26
-    check("status：.git 是 junction 时 unsafe_root 非空，且**根本不调用** get_remote（不解引用 .git）",
-          bool(_st26.get("unsafe_root")) and _gr26 == [],
-          (_st26.get("unsafe_root"), len(_gr26)))
+# 23.5 dry-run 也必须过安全闸（以前会打印一份「在链接目标处建库」的计划并 rc=0）
+_anc25 = TMP / "anc25"
+_mklink(_anc25, TMP / "ext25_missing")
+_saved_mem25 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_anc25 / "vault" / "memory")
+try:
+    _rd25 = pr.init(dry_run=True)
+finally:
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem25
+check("init(dry_run=True)：祖先悬空目录链接 时必须返回 unsafe-root（不得给出建库计划）",
+      _rd25.get("reason") == "unsafe-root" and not _rd25.get("plan"),
+      (_rd25.get("reason"), bool(_rd25.get("plan"))))
+
+# 23.6 status 遇到 .git junction：不得读出外部 remote，unsafe_root 必须非空
+_mem26 = TMP / "mem26" / "memory"
+_mem26.mkdir(parents=True, exist_ok=True)
+_extgit26 = TMP / "extgit26"
+_extgit26.mkdir(parents=True, exist_ok=True)
+_mklink(TMP / "mem26" / ".git", _extgit26)
+_saved_mem26 = os.environ.get("AUTO_SKILLS_MEMORY_DIR")
+os.environ["AUTO_SKILLS_MEMORY_DIR"] = str(_mem26)
+_saved_gr26 = pr.get_remote
+_gr26 = []
+pr.get_remote = lambda: (_gr26.append(1), "")[1]     # 间谍：安全闸前不许解引用 .git
+try:
+    _st26 = pr.status()
+finally:
+    pr.get_remote = _saved_gr26
+    os.environ["AUTO_SKILLS_MEMORY_DIR"] = _saved_mem26
+check("status：.git 是目录链接 时 unsafe_root 非空，且**根本不调用** get_remote（不解引用 .git）",
+      bool(_st26.get("unsafe_root")) and _gr26 == [],
+      (_st26.get("unsafe_root"), len(_gr26)))
 
 # 23.7 --check-deploy 必须发现「快照里多出真源已删的文件」与「快照 .evolution 不可达」
 _src27 = TMP / "src27"
@@ -1445,7 +1598,7 @@ _snap27.mkdir(parents=True, exist_ok=True)
 (_snap27 / "obsolete_removed_from_src.py").write_text("old", encoding="utf-8")
 _agent27 = TMP / "agent27"
 _agent27.mkdir(parents=True, exist_ok=True)
-_mklink("/J", _agent27 / "auto-skills", _snap27)
+_mklink(_agent27 / "auto-skills", _snap27)
 _saved_root27 = wz2.SKILL_ROOT
 _saved_kap27 = wz2.KNOWN_AGENT_PATHS
 wz2.SKILL_ROOT = _src27
@@ -1470,7 +1623,7 @@ _saved_setval28 = wz2.config_manager.set_value
 wz2.KNOWN_AGENT_PATHS = [("Fake28", _root28)]
 wz2.config_manager.set_value = lambda *a, **k: None
 try:
-    _mklink("/J", _root28 / "auto-skills", TMP / "gone28")
+    _mklink(_root28 / "auto-skills", TMP / "gone28")
     wz2.CONNECT_FAILURES.clear()
     _got28 = wz2.connect_agents()
     _fail28 = list(wz2.CONNECT_FAILURES)
@@ -1481,13 +1634,13 @@ finally:
 check("connect_agents：悬空链接必须清掉后走真实复制（要么真复制成功，要么明确失败且不留链接）",
       (_got28 == ["Fake28"] and not _fail28
        and (_root28 / "auto-skills" / "SKILL.md").exists()
-       and not wz2._is_junction(_root28 / "auto-skills"))
+       and not _link_present(_root28 / "auto-skills"))
       or (_got28 == [] and _fail28 == ["Fake28"]
-          and not wz2._is_junction(_root28 / "auto-skills")),
-      (_got28, _fail28, wz2._is_junction(_root28 / "auto-skills")))
+          and not _link_present(_root28 / "auto-skills")),
+      (_got28, _fail28, _link_present(_root28 / "auto-skills")))
 
 # 24) agy 第 74 轮：幂等链接要验指向 / 排除口径统一 / 混合态不打 [OK] / 全 missing 提示 / --link 顺序
-# 24.1 既有 junction 指向**错误目录**（无 SKILL.md）时必须重建为正确的快照
+# 24.1 既有目录链接 指向**错误目录**（无 SKILL.md）时必须重建为正确的快照
 _pa31 = TMP / "pa31"
 (_pa31 / "auto-skills").parent.mkdir(parents=True, exist_ok=True)
 _wrong31 = TMP / "wrong31"
@@ -1496,7 +1649,7 @@ _wrong31.mkdir(parents=True, exist_ok=True)
 _dist31 = TMP / "dist31"
 _dist31.mkdir(parents=True, exist_ok=True)
 (_dist31 / "SKILL.md").write_text("# ok", encoding="utf-8")
-_mklink("/J", _pa31 / "auto-skills", _wrong31)
+_mklink(_pa31 / "auto-skills", _wrong31)
 _saved_kap31 = wz2.KNOWN_AGENT_PATHS
 _saved_bd31 = wz2.build_dist
 _saved_sv31 = wz2.config_manager.set_value
@@ -1510,7 +1663,7 @@ finally:
     wz2.build_dist = _saved_bd31
     wz2.config_manager.set_value = _saved_sv31
 _tgt31 = _pa31 / "auto-skills"
-check("--link 幂等：既有 junction 指向错目录时必须重建为快照（不许照记 linked）",
+check("--link 幂等：既有目录链接 指向错目录时必须重建为快照（不许照记 linked）",
       _res31["linked"] == ["PA31"] and os.path.realpath(str(_tgt31)) == os.path.realpath(str(_dist31)),
       (_res31, os.path.realpath(str(_tgt31)), os.path.realpath(str(_dist31))))
 
@@ -1522,7 +1675,8 @@ _plain32.write_text("x", encoding="utf-8")
 try:
     os.symlink(str(_plain32), str(_pa32 / "auto-skills"))
     _sym32_ok = True
-except (OSError, NotImplementedError):
+except (OSError, NotImplementedError) as error:
+    _skip_case("24.2 文件符号链接", error)
     _sym32_ok = False
 if _sym32_ok:
     _dist32 = TMP / "dist32"
@@ -1559,7 +1713,7 @@ _snap33.mkdir(parents=True, exist_ok=True)
 (_snap33 / "SKILL.md").write_text("# s", encoding="utf-8")
 _agent33 = TMP / "agent33"
 _agent33.mkdir(parents=True, exist_ok=True)
-_mklink("/J", _agent33 / "auto-skills", _snap33)
+_mklink(_agent33 / "auto-skills", _snap33)
 _saved_root33 = wz2.SKILL_ROOT
 _saved_kap33 = wz2.KNOWN_AGENT_PATHS
 wz2.SKILL_ROOT = _src33
@@ -1639,7 +1793,8 @@ _plain37.write_text("x", encoding="utf-8")
 try:
     os.symlink(str(_plain37), str(_root37 / "auto-skills"))
     _sym37_ok = True
-except (OSError, NotImplementedError):
+except (OSError, NotImplementedError) as error:
+    _skip_case("24.7 文件符号链接", error)
     _sym37_ok = False
 if _sym37_ok:
     _saved_kap37 = wz2.KNOWN_AGENT_PATHS
@@ -1667,7 +1822,7 @@ _pa41 = TMP / "pa41"
 _pa41.mkdir(parents=True, exist_ok=True)
 _wrong41 = TMP / "wrong41"
 _wrong41.mkdir(parents=True, exist_ok=True)          # 无 SKILL.md 的错指目标
-_mklink("/J", _pa41 / "auto-skills", _wrong41)
+_mklink(_pa41 / "auto-skills", _wrong41)
 _saved_kap41 = wz2.KNOWN_AGENT_PATHS
 _saved_bd41 = wz2.build_dist
 _saved_sv41 = wz2.config_manager.set_value
@@ -1682,8 +1837,8 @@ finally:
     wz2.config_manager.set_value = _saved_sv41
 check("--mode copy：绝不删链接（错指链接也只能 skip，链接必须还在）",
       _res41["skipped"] == ["PA41"] and not _res41["errors"]
-      and wz2._is_junction(_pa41 / "auto-skills"),
-      (_res41, wz2._is_junction(_pa41 / "auto-skills")))
+      and _link_present(_pa41 / "auto-skills") and (_pa41 / "auto-skills").samefile(_wrong41),
+      (_res41, _link_present(_pa41 / "auto-skills")))
 
 # 25.2 --unlink CLI：失败必须 rc≠0 且不打 [OK]；成功则 rc=0
 _rc42, _out42 = _run_wz(["--unlink"],
@@ -1703,7 +1858,7 @@ _root44 = TMP / "root44"
 _root44.mkdir(parents=True, exist_ok=True)
 _f44 = TMP / "f44.txt"
 _f44.write_text("x", encoding="utf-8")
-_mklink("/J", _root44 / "auto-skills", TMP / "gone44")     # 悬空链接 → 必然要重建
+_mklink(_root44 / "auto-skills", TMP / "gone44")     # 悬空链接 → 必然要重建
 _saved_kap44 = wz2.KNOWN_AGENT_PATHS
 _saved_set44 = wz2.config_manager.set_value
 _saved_get44 = wz2.config_manager.get_value
@@ -1737,6 +1892,7 @@ _rc45, _out45 = _run_wz(["--unlink"],
 check("--unlink：凭据巡检失败必须 rc≠0 且不打 [OK]（不许吞异常）",
       _rc45 != 0 and "[OK] 已改回独立副本" not in _out45, (_rc45, _out45[-160:]))
 
+_wizard_patches.close()
 failed = [r for r in RESULTS if not r[1]]
 print()
 print("=== %d/%d 通过 ===" % (len(RESULTS) - len(failed), len(RESULTS)))
@@ -1745,12 +1901,10 @@ if failed:
         print("  FAIL: %s  %r" % (name, detail))
     print("TMP:", TMP)
     sys.exit(1)
+if SKIPS:
+    print(f"NOT PASS: {len(SKIPS)} 项判据未执行")
+    sys.exit(3)
 print("ALL PASS")
 shutil.rmtree(TMP, ignore_errors=True)
+shutil.rmtree(NOTICE_DIR, ignore_errors=True)
 sys.exit(0)
-
-
-
-
-
-

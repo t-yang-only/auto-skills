@@ -34,8 +34,14 @@ sys.path.insert(0, str(HERE))
 
 # 本套件会调 build_smart_plan（路由层可达性），它会写内部技能调用账本。
 # 必须先隔离，否则每跑一次就污染真实账本（_test_ledger_isolation 会连带判它未隔离）。
-_ISO_DIR = tempfile.mkdtemp(prefix="member_contract-stats-")
-os.environ.setdefault("AUTO_SKILLS_STATS_DIR", _ISO_DIR)
+_SANDBOX = tempfile.TemporaryDirectory(prefix="member_contract-stats-")
+_ISO_DIR = _SANDBOX.name
+sys.dont_write_bytecode = True
+os.environ["AUTO_SKILLS_STATS_DIR"] = _ISO_DIR
+os.environ["AUTO_SKILLS_DB_ISOLATE"] = str(Path(_ISO_DIR) / "members.sqlite")
+os.environ["AUTO_SKILLS_JOURNAL_DIR"] = str(Path(_ISO_DIR) / "journal")
+os.environ["AUTO_SKILLS_REGISTRY_DIR"] = str(Path(_ISO_DIR) / "registry")
+os.environ["AUTO_SKILLS_SYNC_DISABLE"] = "1"
 
 try:
     import yaml  # type: ignore
@@ -45,6 +51,17 @@ except Exception:  # 缺 pyyaml 时退化成正则解析（判据会标出这一
 PASS = 0
 FAIL = 0
 FAILS: list[str] = []
+SKIPS: list[str] = []
+
+
+def skip(name: str, detail: str = "") -> None:
+    """前置条件缺失（本机缺 pyyaml），判据未执行——独立记账并进退出码。
+
+    以前这些分支只 print 一行 [SKIP]，尾部照样「ALL PASS」+ return 0，
+    4 条 YAML 形状判据（N11/N12/N17/N18/N22）没跑却算通过。
+    """
+    SKIPS.append(f"{name} :: {detail}" if detail else name)
+    print(f"  [SKIP] {name}{('  -- ' + detail) if detail else ''}")
 
 
 def ck(name: str, cond: bool, detail: str = "") -> None:
@@ -63,6 +80,8 @@ def _load_router():
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader, "无法载入 auto_router.py"
     spec.loader.exec_module(mod)
+    from _test_runtime_helpers import add_missing_optional_fixtures
+    mod._optional_fixtures = add_missing_optional_fixtures(mod, _ISO_DIR)
     return mod
 
 
@@ -169,6 +188,8 @@ def weird_names(names: list[str]) -> list[str]:
 
 def case_members() -> None:
     ar = _load_router()
+    if ar._optional_fixtures:
+        print(f"  [INFO] 未安装的可选项只使用临时元数据测试路由：{ar._optional_fixtures}")
     members = ar.get_all_members()
     names = [m[0] for m in members]
     ck("C1 成员清单可枚举且非空", len(members) >= 40, f"len={len(members)}")
@@ -399,7 +420,7 @@ def case_members() -> None:
 # --------------------------------------------------------------------------
 
 def case_negative_controls() -> None:
-    tmp = Path(tempfile.mkdtemp(prefix="contract_neg_"))
+    tmp = Path(tempfile.mkdtemp(dir=_ISO_DIR, prefix="contract_neg_"))
     try:
         def mk(sub: str, content: str, *, bom: bool = False) -> Path:
             d = tmp / sub
@@ -466,7 +487,7 @@ def case_negative_controls() -> None:
         p11.write_text('---\nname: badyaml\ndescription: "引号没收口而且足够长的一段话\n---\n',
                        encoding="utf-8")
         if yaml is None:
-            print("  [SKIP] N11 非法 YAML（本机缺 pyyaml，跳过）")
+            skip("N11 非法 YAML 必须被报出", "本机缺 pyyaml")
         else:
             ck("N11 非法 YAML 必须被报出", has(check_skill_md("badyaml", p11), "YAML"))
 
@@ -479,7 +500,7 @@ def case_negative_controls() -> None:
         def yck(label: str, probs: list[str], want: str) -> None:
             if yaml is None:
                 _yaml_skips.append(label)
-                print(f"  [SKIP] {label}（本机缺 pyyaml，无法构造 YAML 形状）")
+                skip(label, "本机缺 pyyaml，无法构造 YAML 形状")
             else:
                 ck(label, has(probs, want), f"{probs}")
 
@@ -529,12 +550,12 @@ def case_negative_controls() -> None:
         p22 = mk("blockdesc", "---\nname: blockdesc\ndescription: |\n  第一行够长\n  第二行够长\n---\n")
         yck("N22 多行 description 必须被报出", check_skill_md("blockdesc", p22), "不是单行")
         if _yaml_skips:
-            print(f"  [SKIP] 缺 pyyaml，已跳过 {len(_yaml_skips)} 条 YAML 形状判据；"
-                  f"`python -m pip install pyyaml` 后可全跑")
+            # 只提示，不重复记账（每条的 SKIP 已由 skip() 记进 SKIPS）
+            print(f"  （缺 pyyaml，{len(_yaml_skips)} 条 YAML 形状判据未执行；"
+                  f"`python -m pip install pyyaml` 后可全跑）")
     finally:
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
-        shutil.rmtree(_ISO_DIR, ignore_errors=True)
 
 
 def case_round49() -> None:
@@ -1199,9 +1220,25 @@ def main() -> int:
         for f in FAILS:
             print(f"  - {f}")
         return 1
+    if SKIPS:
+        print(f"结果：{PASS}/{PASS} 通过，另有 {len(SKIPS)} 项前置条件缺失、判据未执行")
+        for s in SKIPS:
+            print(f"  [SKIP] {s}")
+        if "--allow-skip" in sys.argv:
+            print("[WARN] --allow-skip：跳过项按放行处理")
+            return 0
+        print(f"NOT PASS: {len(SKIPS)} 项判据未执行"
+              f"（确认本机确实无法满足可加 --allow-skip）")
+        return 3
     print(f"结果：{PASS}/{PASS} ALL PASS")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import config_manager
+    import db_sync
+    with _SANDBOX, config_manager.read_only_config():
+        try:
+            sys.exit(main())
+        finally:
+            db_sync.close_db_pool()

@@ -1,26 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-sync_evolution.py — 用户个人私有进化仓库自动同步与 Git 推送引擎
-================================================================
-核心功能：
-1. 【专属私有隔离 (Zero Leakage)】：
-   - 专用于 `.evolution/` 独立私有 Git 仓库；
-   - 与公开上游开源库完全隔离，任何个人偏好、私有密钥与动态自安装技能绝不外泄；
-2. 【双向同步 (Pull / Push)】：
-   - `--pull` 从私有库拉取（多端之间把技能与配置取回来）；
-   - 默认动作是把 `.evolution` 的改动提交并 push 上去；
-3. 【操作留痕 (Journal)】：
-   - 每一次拉取与推送都写进 `.evolution/journal/ops-<主机>.jsonl`（见 op_journal.py），
-     否则「昨天到底同步了什么」没有任何地方能回答；
-4. 【多渠道通知联动】：
-   - 推送完成后可自动通过 Server酱/企微/飞书等向用户微信或移动端发送同步回执。
+sync_evolution.py — 审核私有库的同步范围，按需提交和推送。
+
+只处理已初始化的独立仓库。同步前核对文件范围、内容、分支和未发布历史。
+本机配置、凭据、运行状态和用户已暂存的改动保留原状。
+自动同步需要当前仓库显式绑定远端并启用 auto_push。
+只有远端确认新提交后才记推送回执。预览不写盘，也不访问远端。
 
 用法示例：
     # 查看当前私有进化仓库状态与远端配置
     python scripts/sync_evolution.py --status
+    python scripts/sync_evolution.py --plan --json
+    python scripts/sync_evolution.py --explain PROJECT.md --json
 
-    # 从私有库拉取（另一台机器推上去的技能/配置）
+    # 从私有库拉取另一台机器推送的合规内容
     python scripts/sync_evolution.py --pull
 
     # 设置远端私有 Git 仓库地址 (如 git@github.com:yourname/my-private-skills.git)
@@ -35,15 +29,23 @@ import re
 import sys
 
 if __package__:  # 作为包内模块运行（python -m scripts.<本文件>）时走相对导入
-    from .runtime_io import note_optional_failure
+    from .runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure, process_alive as _pid_alive
 else:  # 直接运行脚本 / 按文件路径加载：先把 scripts/ 放进 sys.path，再按顶层导入
     import os as _os
     import sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
-    if _here not in _sys.path:
+    if _here not in _sys.path and not any(
+            _os.path.normcase(_os.path.abspath(p)) == _os.path.normcase(_here)
+            for p in _sys.path if isinstance(p, str)):
         _sys.path.insert(0, _here)
-    from runtime_io import note_optional_failure
+    from runtime_io import configure_cli_streams, checked_jsonl_opener, file_lock, note_optional_failure, process_alive as _pid_alive
+if __package__:
+    from . import private_sync_policy as policy
+else:
+    import private_sync_policy as policy
+
 import json
+import math
 import time
 import uuid
 import argparse
@@ -53,7 +55,7 @@ import contextlib
 import subprocess
 from pathlib import Path
 from datetime import datetime
-from typing import Dict, List, Any, Optional, Tuple
+from typing import List, Any, Optional, Tuple
 
 # 对外通知里的脱敏：远端 URL 可能内嵌凭据（https://user:token@host），git 的错误
 # 输出也可能回显令牌。通知会经第三方渠道（Server酱 / 企业微信）转发并留存，原样
@@ -661,21 +663,42 @@ def mask_debug(text: Any, limit: int = 800) -> str:
     return out
 
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
 EVOLUTION_DIR = SKILL_ROOT / ".evolution"
+_ENTRY_LAYOUT = Path(__file__).absolute().parent.parent
+
+
+def _validate_entry() -> Path:
+    """先验证入口再检查配置、Git、锁和日志。宿主目录链接由脚本真实路径定位快照。"""
+    if _ENTRY_LAYOUT != SKILL_ROOT and os.path.normcase(_ENTRY_LAYOUT.parent.name) == ".dist":
+        policy.validate_evolution_root(_ENTRY_LAYOUT / ".evolution")
+    return policy.validate_evolution_root(EVOLUTION_DIR)
+
+
+def _require_sync_entry() -> Path:
+    root = _validate_entry()
+    policy.require_outbound()
+    return root
+
 
 # 操作日志：日志模块缺失也不该让同步失败（一条记录 vs 一次同步，后者更重要）
 try:
-    from op_journal import record as journal_record
+    if __package__:
+        from .op_journal import (journal_file as local_journal_file,
+                                 record as journal_record, summary_file as journal_file)
+    else:
+        from op_journal import (journal_file as local_journal_file,
+                                record as journal_record, summary_file as journal_file)
 except Exception:  # pragma: no cover - 仅在文件被拆散时发生
     def journal_record(*_a, **_k):
         return False
+
+    def journal_file():
+        return None
+
+    def local_journal_file():
+        return None
 
 
 GIT_TIMEOUT = 90  # 秒：后台推送卡死时不能把锁和进程一起挂住
@@ -688,9 +711,7 @@ def run_git_cmd(args: List[str], cwd: Path) -> Tuple[int, str, str]:
       · GIT_TERMINAL_PROMPT=0 / GCM_INTERACTIVE=never：非交互环境必须禁止弹窗询问；
       · CREATE_NO_WINDOW：子进程是 DETACHED_PROCESS，再起控制台程序会闪窗口。
     """
-    env = dict(os.environ)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GCM_INTERACTIVE"] = "never"
+    env = policy.git_environment()
     extra = {}
     if os.name == "nt":
         extra["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
@@ -724,6 +745,18 @@ def _head_sha() -> str:
 # 该运行期文件被提交进私有库（多端来回冲突，还会暴露本机活动痕迹）。
 GITIGNORE_LINES = (
     "# 运行时状态：每台机器各自产生，不跨端同步",
+    "secrets/",
+    "/config.yaml",
+    "/memory/config.yaml",
+    "/memory/projects/index.json",
+    "/obsidian_sync/config.json",
+    "/journal/local/",
+    "/journal/ops-*.jsonl",
+    "*.autoskills.guard",
+    "/knowledge/*",
+    "!/knowledge/approved/",
+    "/knowledge/approved/*",
+    "!/knowledge/approved/*.json",
     "db_spool/",
     "db_health.json",
     "db_cleanup.json",
@@ -736,6 +769,7 @@ GITIGNORE_LINES = (
     "auto_sync.lock",
     "sync_auto.log",
     "registry/.push-*.json",
+    "registry/.local/",
     "registry/.errors-*.log",
     "registry/.doctor-probe",
     "knowledge_bases.json",
@@ -749,30 +783,25 @@ GITIGNORE_LINES = (
 
 
 def ensure_private_git_repo() -> bool:
-    """确保 .evolution 拥有独立的 Git 仓库"""
-    EVOLUTION_DIR.mkdir(parents=True, exist_ok=True)
-    git_dir = EVOLUTION_DIR / ".git"
-    if not git_dir.exists():
-        print("[*] 正在为个人私有进化空间初始化独立 Git 仓库...")
-        code, out, err = run_git_cmd(["init", "-b", "main"], EVOLUTION_DIR)
-        if code != 0:
-            print(f"[ERROR] git init 失败: {err}")
-            return False
-        # 初始化 .gitignore
-        # 只同步「配置与资产」，不同步「运行时状态」——私有库的用途是多端
-        # 配置同步，而 db_spool / db_health 这类是**每台机器各自产生**的
-        # 瞬时状态，同步过去只会在多端之间来回冲突（且暴露本机活动痕迹）。
-        # journal/ 例外：操作日志要跨端可查，靠「每台机器只写自己的
-        # ops-<主机名>.jsonl」避免同文件追加冲突，因此它是要同步的。
-        ign = EVOLUTION_DIR / ".gitignore"
-        if not ign.exists():
-            ign.write_text("\n".join(GITIGNORE_LINES) + "\n", encoding="utf-8")
-        if not _stage_all(memory_sync_enabled()):
-            print("[ERROR] 暂存面清理失败（凭据可能已进入索引），不创建初始化提交。", file=sys.stderr, flush=True)
-            return False
-        run_git_cmd(["commit", "-m", "chore: initialize user private evolution repository"], EVOLUTION_DIR)
-        print("[OK] 独立私有 Git 仓库初始化完成！")
-    return True
+    """仅供显式设置远端时初始化本地仓库。实际内容留给策略审核后的同步。"""
+    try:
+        _require_sync_entry()
+        EVOLUTION_DIR.mkdir(parents=True, exist_ok=True)
+        if not policy._check_root(EVOLUTION_DIR):
+            code, _, _ = run_git_cmd(["init", "-b", "main"], EVOLUTION_DIR)
+            if code:
+                print("[ERROR] 初始化私有仓库失败", file=sys.stderr)
+                return False
+            if __package__:
+                from .private_repo import _ensure_gitignore
+            else:
+                from private_repo import _ensure_gitignore
+            if not _ensure_gitignore(EVOLUTION_DIR):
+                return False
+        return True
+    except (OSError, policy.PolicyError):
+        print("[ERROR] 无法访问私有仓库", file=sys.stderr)
+        return False
 
 
 def get_private_remote_url() -> str:
@@ -787,9 +816,13 @@ def _probe_private_remote() -> Tuple[str, str]:
     配着却读不出来时，会返回成功并公告「未配置私有远端，仅本地提交」——使用者
     以为内容只在本地，而云端那份可能才是权威。
     """
+    try:
+        _validate_entry()
+    except policy.PolicyError:
+        return "", "error"
     if not (EVOLUTION_DIR / ".git").exists():
         return "", "absent"
-    code, out, err = run_git_cmd(["config", "--get", "remote.origin.url"], EVOLUTION_DIR)
+    code, out, err = run_git_cmd(["config", "--local", "--get", "remote.origin.url"], EVOLUTION_DIR)
     _val = (out or "").strip()
     if code == 0:
         return _val, ("configured" if _val else "absent")
@@ -799,194 +832,117 @@ def _probe_private_remote() -> Tuple[str, str]:
 
 
 def set_private_remote_url(url: str) -> bool:
-    ensure_private_git_repo()
     url = url.strip()
+    if url.startswith("-") or "\r" in url or "\n" in url:
+        print("[ERROR] 无效的远端地址", file=sys.stderr)
+        return False
+    try:
+        _require_sync_entry()
+        if not url and not policy._check_root(EVOLUTION_DIR):
+            print("[OK] 私有仓库未绑定远端。")
+            return True
+        with policy.repository_lock(EVOLUTION_DIR, AUTO_SYNC_WAIT_MAX):
+            if url and not ensure_private_git_repo():
+                return False
+            return _set_remote_locked(url)
+    except (OSError, policy.PolicyError):
+        print("[ERROR] 无法锁定私有仓库，未修改远端", file=sys.stderr)
+        return False
+
+
+def _set_remote_locked(url: str) -> bool:
+    current, state = _probe_private_remote()
+    if state == "error":
+        print("[ERROR] 无法读取现有远端配置，未改动", file=sys.stderr)
+        return False
     if not url:
-        # 删除 remote
-        run_git_cmd(["remote", "remove", "origin"], EVOLUTION_DIR)
-        print("[OK] 已移除私有远端仓库绑定。")
+        if current and run_git_cmd(["remote", "remove", "origin"], EVOLUTION_DIR)[0]:
+            print("[ERROR] 无法移除现有远端", file=sys.stderr)
+            return False
+        print("[OK] 私有仓库未绑定远端。")
         return True
-
-    existing = get_private_remote_url()
-    if existing:
-        code, _, err = run_git_cmd(["remote", "set-url", "origin", url], EVOLUTION_DIR)
-    else:
-        code, _, err = run_git_cmd(["remote", "add", "origin", url], EVOLUTION_DIR)
-
-    if code == 0:
-        print(f"[OK] 成功设置个人私有远端 Git 仓库: {remote_display(url)}")
+    if current == url:
+        print("[OK] 私有远端保持原设置")
         return True
-    else:
-        print(f"[ERROR] 设置私有远端失败: {redact_for_notify(err, 300)}")
-        return False
-
-
-def pull_private_evolution() -> bool:
-    """
-    从私有远端拉取（私有进化资产的多端回收方向）。
-
-    为什么用 `pull --rebase --autostash`：私有库里既有各端各自的运行期产物，
-    也有共同维护的技能与配置；rebase 让本地提交叠在本机改动的最前面，
-    autostash 保证「本地有未提交改动时」不会因为 pull 而被拒绝（否则多端同步
-    每次都要求人工先 stash，等于不可自动化）。
-    """
-    ensure_private_git_repo()
-    remote_url, remote_state = _probe_private_remote()
-    if remote_state == "error":
-        # 读不出来 ≠ 没配：混为一谈会让人去「重新绑定远端」，而真正的问题是仓库/config。
-        print("[!] 无法读取私有远端配置（git config 失败），本轮不拉取", file=sys.stderr, flush=True)
-        journal_record("repo.pull", ok=False, reason="remote-config-error")
-        return False
-    if not remote_url:
-        print("[!] 尚未配置私有远端，无从拉取。先执行: --set-remote <url>")
-        journal_record("repo.pull", ok=False, reason="no-remote")
-        return False
-
-    before = _head_sha()
-    print(f"[*] 正在从用户私有 Git 仓库拉取 ({remote_display(remote_url)})...")
-    code, out, err = run_git_cmd(
-        ["pull", "--rebase", "--autostash", "origin", "main"], EVOLUTION_DIR)
-    after = _head_sha()
-
-    changed_files: List[str] = []
-    if code == 0 and before and after and before != after:
-        d_code, d_out, _ = run_git_cmd(["diff", "--name-only", f"{before}..{after}"], EVOLUTION_DIR)
-        if d_code == 0 and d_out.strip():
-            changed_files = [l for l in d_out.splitlines() if l.strip()]
-
-    if code == 0:
-        commit_count = len(changed_files)
-        if before == after:
-            print(f"[OK] 私有库已是最新（HEAD {after or '初始'}），无新内容。")
-        else:
-            print(f"[OK] 拉取完成：{before} → {after}，涉及 {commit_count} 个文件。")
-            for name in changed_files[:20]:
-                print(f"     · {name}")
-            if commit_count > 20:
-                print(f"     · …另有 {commit_count - 20} 个文件")
-    else:
-        print(f"[ERROR] 拉取失败: {redact_for_notify(err or out, 300)}")
-
-    journal_record(
-        "repo.pull",
-        ok=(code == 0),
-        before=before or None,
-        after=after or None,
-        files=len(changed_files),
-        error=redact_for_notify((err or out), 300) if code != 0 else None,
-    )
+    command = "set-url" if current else "add"
+    code, _, _ = run_git_cmd(["remote", command, "origin", url], EVOLUTION_DIR)
+    print("[ERROR] 设置私有远端失败" if code else "[OK] 私有远端已设置")
     return code == 0
 
 
-MEMORY_EXCLUDE_MARK = "# auto-skills: memory/ 跨端同步关闭时的本机排除（由 sync_evolution.py 维护）"
-# 关闭同步时真正起作用的闸门是**pathspec**，不是 info/exclude：
-# info/exclude 只挡「未跟踪」文件，而 memory/ 一旦入库（用户开过同步就是已跟踪），
-# 关开关也拦不住 `git add -A` 继续把改动提交上去——这个漏洞被独立复查抓到过。
-# 同一个 pathspec 必须同时用在 add 与 status 上：只挡 add 不挡 status，工作区会
-# 永远显示「有改动」，has_changes 恒真，did_work 判空再度失效、噪音提交回来。
-MEMORY_EXCLUDE_PATHSPEC = ":(exclude)memory"
+def pull_private_evolution() -> bool:
+    """显式拉取只做审核后的快进，不覆盖本机排除项或用户已有的改动。"""
+    try:
+        _require_sync_entry()
+        if not policy._check_root(EVOLUTION_DIR):
+            return _blocked("尚未初始化私有仓库，未拉取")
+        with policy.repository_lock(EVOLUTION_DIR, AUTO_SYNC_WAIT_MAX):
+            scope = _scope_now()
+            result = policy.pull(EVOLUTION_DIR, scope, current_scope=_scope_now)
+            if not result["ok"]:
+                reasons = result.get("history_reasons", {})
+                evidence = "、".join("%s %d" % item for item in sorted(reasons.items()))
+                detail = result["reason"] + ("，" + evidence if evidence else "")
+                hint = _POLICY_HINTS.get(result["reason"], "")
+                return _blocked(("私有库拉取未完成（%s），未执行自动变基或暂存。%s" %
+                                 (detail, hint)).rstrip())
+            if not result["changed"]:
+                print("[OK] 本地分支已包含远端的提交。")
+                return True
+            print("[OK] 私有库已快进，涉及 %d 个文件。" % result["files"])
+            # 接收记录不再产生待发送内容。只查本机日志的状态，旧件和暂存由用户处理。
+            try:
+                entry = local_journal_file()
+                if entry is not None and entry.parent == EVOLUTION_DIR / "journal" / "local":
+                    rel = entry.relative_to(EVOLUTION_DIR).as_posix()
+                    plan = policy.Plan(scope)
+                    pending = policy._status_paths(EVOLUTION_DIR, plan, rel)
+                    tracked = policy._git(EVOLUTION_DIR, "ls-files", "-z", "--", rel)[1]
+                    if not plan.conflicts and not tracked and pending.get(rel, ("??", ""))[0] == "??":
+                        if not journal_record("repo.pull", local_only=True, ok=True,
+                                              before=result["before"] or None, after=result["after"],
+                                              files=result["files"]):
+                            print("[WARN] 已拉取，本机日志未更新", file=sys.stderr)
+            except (policy.PolicyError, OSError, ValueError):
+                print("[WARN] 已拉取，本机日志未更新", file=sys.stderr)
+            return True
+    except (policy.PolicyError, OSError, ValueError) as exc:
+        reason = str(exc) if isinstance(exc, policy.PolicyError) else type(exc).__name__
+        return _blocked("无法检查私有仓库（%s），未拉取" % reason)
+
+
+MEMORY_EXCLUDE_MARK = policy.MEMORY_EXCLUDE_MARK
 
 
 def _stage_all(memory_sync_on: bool) -> bool:
-    """`git add -A`；关闭记忆同步时用 pathspec 把 memory/ 排出暂存面（对已跟踪文件同样有效）。"""
-    args = ["add", "-A"]
-    if not memory_sync_on:
-        args += ["--", ".", MEMORY_EXCLUDE_PATHSPEC]
-    run_git_cmd(args, EVOLUTION_DIR)
-    # 凭据类路径永远不进暂存面。.git/info/exclude 只挡未跟踪文件：已经进过索引的
-    # secrets/ 或 obsidian_sync/config.json 仍会被这次 add -A 留在提交树里。
-    # `-f` 必需（索引里内容与 HEAD 不同时 git rm --cached 会拒绝执行）。
-    code, out, err = run_git_cmd(
-        ["rm", "-r", "-f", "--cached", "--ignore-unmatch", "--",
-         "secrets", "obsidian_sync/config.json"], EVOLUTION_DIR)
-    if code != 0:
-        print("[!] 从索引移除凭据路径失败：%s" % ((err or out).strip()),
-              file=sys.stderr, flush=True)
-        # 摘不掉就必须中止：此时 add -A 已经把凭据放进索引，继续 commit 就等于
-        # 把它们提交并推送出去（评审实测：预先 git add -f 的两个凭据文件确实进了提交）。
+    """供显式仅暂存操作使用，范围与正式提交流程一致。"""
+    try:
+        scope = policy.load_scope(EVOLUTION_DIR, memory=memory_sync_on)
+        plan = policy.inspect(EVOLUTION_DIR, scope, tracked=False)
+        if not plan.repository or plan.conflicts or plan.branch != "main":
+            return False
+        policy.stage(EVOLUTION_DIR, plan)
+        return True
+    except policy.PolicyError as exc:
+        print("[!] 暂存未完成：%s" % exc, file=sys.stderr)
         return False
-    return True
 
 
 def _status_porcelain(memory_sync_on: bool, short: bool = False):
-    """与 _stage_all 对称的 status：关闭记忆同步时不把 memory/ 的改动算作「有待提交」。"""
-    args = ["status", "-s" if short else "--porcelain"]
-    if not memory_sync_on:
-        args += ["--", ".", MEMORY_EXCLUDE_PATHSPEC]
-    return run_git_cmd(args, EVOLUTION_DIR)
-
-
-def _stash_ref() -> str:
-    """当前栈顶 stash 的 commit id；没有 stash 时返回空串。"""
-    code, out, _ = run_git_cmd(["rev-parse", "--verify", "-q", "refs/stash"], EVOLUTION_DIR)
-    return (out or "").strip() if code == 0 else ""
-
-
-def _z_paths(args: List[str]) -> Optional[List[str]]:
-    """跑一条输出以 NUL 分隔路径的 git 命令（必须带 `-z`），返回路径清单。
-
-    为什么不用「按行切」：Windows 上 `core.quotePath` 默认为真，中文等非 ASCII 路径
-    会被转义成 `"memory/\346\226\207..."` 这样的引号串；把它回填给 reset/checkout
-    会报 `pathspec ... did not match`，于是整批路径一起失败。`-z` 输出的是原样字节。
-
-    失败返回 **None**，与「成功但没有路径」的空列表严格区分：调用方拿它当删除判据时，
-    把「不知道」当成「一个都没有」，会把已跟踪的文件全判成多余而删掉。
-    """
-    code, out, _ = run_git_cmd(args, EVOLUTION_DIR)
-    if code != 0:
-        return None
-    return [p for p in (out or "").split("\0") if p]
-
-
-def _unmerged_paths(path: str) -> List[str]:
-    """`path` 下尚未合并（UU/AA/DU…）的路径；取不到时按「没有」处理。
-
-    用来区分两种 pop 失败，它们的处置**相反**：
-      · 真起了合并冲突 → 索引里有未合并条目，必须清掉（否则后续 add/commit 带毒）；
-      · 工作区有「未入 stash 的新改动会被覆盖」→ 索引干净，那些新改动不在 stash 里，
-        一旦 checkout 就永久消失，所以只能什么都不动。
-    只看「pop 返回非 0」分不开这两者，会把第二种当成第一种处理。
-    """
-    return _z_paths(["diff", "--name-only", "-z", "--diff-filter=U", "--", path]) or []
-
-
-def _stash_paths(ref: str) -> Optional[List[str]]:
-    """某条 stash 带来的路径清单（只认 memory/ 内；取不到返回 None）。
-
-    用 `diff <ref>^1 <ref>` 而不是 `stash show`：冲突时拿到的是 `rev-parse` 的裸
-    commit id，`stash show` 只保证认 `stash@{n}` 形状。
-    `--no-renames`：关掉重命名检测，否则「删除 + 同内容新增」会被判成 R，原路径从
-    `--name-only` 里消失（那份文件就既不复原也不删除，悄悄留在工作区）。
-    `-- memory`：与 head_paths 的边界一致，绝不把 memory/ 之外的路径带进删除名单。
-    """
-    if not ref:
-        return None
-    return _z_paths(["diff", "--name-only", "-z", "--no-renames",
-                     ref + "^1", ref, "--", "memory"])
-
-
-def _plan_cleanup(brought: Optional[List[str]],
-                  head_list: Optional[List[str]]):
-    """按 stash 清单与 HEAD 清单算出「复原哪些 / 删除哪些」；任一方未知就返回 None。
-
-    返回 None 表示**什么都不该做**。这不是洁癖：把「不知道」当成「一个都没有」，
-    `brought` 里每个已跟踪文件都会被判成「HEAD 里没有」而删掉——一次 ls-tree 失败
-    就能删空 memory/。所以「未知」必须有独立返回值，不能拿空列表顶替。
-    """
-    if brought is None or head_list is None:
-        return None
-    heads = set(head_list)
-    return ([p for p in brought if p in heads],
-            [p for p in brought if p not in heads])
+    """兼容旧调用，只汇报策略允许且尚未由用户暂存的变更。"""
+    try:
+        scope = policy.load_scope(EVOLUTION_DIR, memory=memory_sync_on)
+        plan = policy.inspect(EVOLUTION_DIR, scope, tracked=False)
+        if not plan.repository:
+            return 1, "", "not-initialized"
+        return 0, "\n".join((" D " if v is None else " M ") + k
+                            for k, v in plan.selected.items()), ""
+    except policy.PolicyError as exc:
+        return 1, "", str(exc)
 
 
 def _rebase_in_progress() -> bool:
-    """仓库是否停在未完成的 rebase 上（`pull --rebase` 冲突就停在这里）。
-
-    必须单独判断，否则会把 **rebase 产生的** `UU` 当成 stash pop 的冲突去清理：
-    索引里的冲突阶段被抹掉、工作区却留着 `<<<<<<<`，而 `.git/rebase-merge/` 继续
-    把后续每一轮同步卡死。
-    """
+    """只读判断人工变基状态，永远不自动中止或清理用户操作。"""
     code, out, _ = run_git_cmd(["rev-parse", "--git-dir"], EVOLUTION_DIR)
     if code != 0:
         return False
@@ -996,169 +952,42 @@ def _rebase_in_progress() -> bool:
     return (gd / "rebase-merge").exists() or (gd / "rebase-apply").exists()
 
 
-def _pull_and_recover() -> int:
-    """`git pull --rebase`；若它自己停在冲突里，中止并把仓库还原到拉取前。
-
-    为什么必须统一封装：`_pull_rebase` 有三条 pull 出口（记忆同步开启、工作区干净、
-    没建新 stash），只要漏掉任何一条，那条路径上的 rebase 半途态就会留在盘上——
-    后续每轮同步都卡死，而工作区还带着 `<<<<<<<`。
-    这里只 aborts 自己起的 rebase（进入前没有、之后才出现），不会误伤人工 rebase。
-    """
-    before = _rebase_in_progress()
-    rc = run_git_cmd(["pull", "--rebase", "origin", "main"], EVOLUTION_DIR)[0]
-    if not before and _rebase_in_progress():
-        run_git_cmd(["rebase", "--abort"], EVOLUTION_DIR)
-        print("[WARN] pull --rebase 遇到冲突，已 `rebase --abort` 回到拉取前"
-              "（远端提交本轮未合入，下轮会重试）。", file=sys.stderr, flush=True)
-        return rc or 1
-    return rc
-
-
 def _pull_rebase() -> int:
-    """`git pull --rebase`；关闭记忆同步时先把 memory/ 的脏改动临时收进 stash 再放回。
+    """旧接口保留整数退出码。实际走统一的审核与快进流程，保留本地工作树和暂存。"""
+    return 0 if pull_private_evolution() else 1
 
-    为什么必须处理：关闭同步后 memory/ 里**已跟踪**的文件（哪怕只是把 config.yaml 改成
-    `enabled: false` 这件事本身）就是「未暂存改动」，`git pull --rebase` 会直接拒绝执行
-    （`cannot pull with rebase: You have unstaged changes.`）——远端一旦领先，这台机器
-    后续所有推送都会被钉死。
 
-    为什么不用 `--autostash`：它结束时会整份工作区写回，恰好落在中间的并发追加会被劈成
-    半截 JSON（实测过账本里只剩尾段 ` s"], "n_skills": 2…`）。这里只 stash memory 路径，
-    范围最小。
-
-    两个必须守住的边界（独立复查抓出来的）：
-    ① **没有可 stash 的改动时绝不能 pop**——`stash push` 在「只有未跟踪文件」的情形下
-       什么都不建，此时 pop 会把**更早那条** stash 误弹出来。判据是 pop 前后 refs/stash
-       是否真的换了。
-    ② **pop 冲突不能把索引留在 UU 态**——未合并条目会让后续 add/commit 带毒、同步反复失败。
-       失败时保留 stash（数据不丢）；真冲突只清未合并路径并复原它们，被 pop 拒绝时一个字节都不动。两种都需手动 pop 收尾。
-    """
-    if _rebase_in_progress():
-        # 上一轮留下的半途 rebase：这一轮绝不能叠上来（既不能 pull，也不能 pop）。
-        # 返回非 0 而不是 0：返回 0 会让 `sync_private_evolution` 以为「可以重推了」，
-        # 在那里再试一次注定失败的 push。
-        print("[WARN] 仓库里存在未完成的 rebase（.git/rebase-merge|rebase-apply），"
-              "本次跳过 pull；请先 `git rebase --continue` 或 `git rebase --abort`。",
-              file=sys.stderr, flush=True)
-        return 1
-    memory_on = memory_sync_enabled()
-    if memory_on:
-        return _pull_and_recover()
-    code, out, _ = run_git_cmd(["status", "--porcelain", "--", "memory"], EVOLUTION_DIR)
-    if code != 0 or not (out or "").strip():
-        return _pull_and_recover()
-    before_ref = _stash_ref()
-    st_code, _st_out, st_err = run_git_cmd(
-        ["stash", "push", "-q", "-m", "autosync-memory-dirty", "--", "memory"], EVOLUTION_DIR)
-    if st_code != 0:
-        print(f"[WARN] memory/ 脏改动无法暂存，跳过本次 pull: {(st_err or '')[:160]}",
-              file=sys.stderr, flush=True)
-        return st_code
-    after_ref = _stash_ref()
-    if not after_ref or after_ref == before_ref:
-        # 没有真的新建 stash（例如脏的只是未跟踪文件）：直接 pull，绝不 pop
-        return _pull_and_recover()
-    rc = _pull_and_recover()
-    pop_code, _pop_out, pop_err = run_git_cmd(["stash", "pop", "-q"], EVOLUTION_DIR)
-    if pop_code != 0:
-        left = _stash_ref()
-        conflicted = _unmerged_paths("memory")
-        if conflicted:
-            # 真冲突：把 stash 带来的那批改动整体退回 HEAD，且**只动这批路径**。
-            # ① 索引先 `reset -q -- memory`（只清索引、不碰工作区）。不能只 reset
-            #    冲突那几个：同一批 stash 里干净合并的文件会以 `A `/`M ` 留在暂存区，
-            #    而记忆同步关闭时 `_stage_all` 的 pathspec 看不见「已暂存」项，它会被
-            #    顺带提交并推上远端——记忆在关闭态悄悄进库。
-            # ② 工作区按 stash 的真实路径清单复原：在 HEAD 里的 checkout 回来，不在
-            #    HEAD 里的（远端删了该文件 → DU）删掉；两种情况下原样都还在 stash。
-            #    不整目录 `checkout -- memory`：那会抹掉 pull 窗口内并发写入、且不在
-            #    stash 里的新记忆。
-            run_git_cmd(["reset", "-q", "--", "memory"], EVOLUTION_DIR)
-            head_list = _z_paths(
-                ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "memory"])
-            brought = _stash_paths(after_ref)
-            if brought is not None and not brought:
-                brought = list(conflicted)
-            plan = _plan_cleanup(brought, head_list)
-            if plan is None:
-                # 清单取不到就**什么都不动**：把「不知道」当成「一个都没有」，
-                # 会把 HEAD 里已跟踪的文件全判成多余而删掉。
-                print("[WARN] 冲突清理取不到路径清单（ls-tree / stash diff 失败），"
-                      "本次不改工作区、不删任何文件；改动仍在 stash，"
-                      f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
-                      file=sys.stderr, flush=True)
-            else:
-                restore, drop = plan
-                if restore:
-                    run_git_cmd(["checkout", "HEAD", "--"] + restore, EVOLUTION_DIR)
-                for rel in drop:
-                    try:
-                        (EVOLUTION_DIR / rel).unlink()
-                    except OSError:
-                        pass
-                print("[WARN] memory/ 脏改动与刚拉下来的内容冲突：已存入 stash"
-                      f"（{'仍在' if left else '已丢失？'}）；工作区已按 HEAD 复原"
-                      f"（{len(restore)} 个复原 / {len(drop)} 个移除）。"
-                      f"请手动 `git stash pop` 处理冲突。详情: {(pop_err or '')[:160]}",
-                      file=sys.stderr, flush=True)
+def _memory_sync_status() -> Tuple[bool, str]:
+    """预览与同步只读同一份记忆设置，诊断不经由全局输出流。"""
+    try:
+        root = _validate_entry()
+        if __package__:
+            from . import agent_memory
         else:
-            # 不是冲突，而是「本地有未入 stash 的新改动会被覆盖」——pop 直接拒绝，
-            # 索引是干净的。那些新改动（并发进程刚写的记忆）不在 stash 里，
-            # 一旦按冲突去 checkout 就永久消失。此处一个字节都不动。
-            print("[WARN] memory/ 有未入 stash 的新改动，pop 被拒；"
-                  f"工作区与 stash 均未改动（{'stash 仍在' if left else '无 stash'}），"
-                  f"请手动 `git stash pop` 处理。详情: {(pop_err or '')[:160]}",
-                  file=sys.stderr, flush=True)
-    return rc
-
-
-
+            import agent_memory
+        return agent_memory.sync_config_status(root / "memory")
+    except ImportError:
+        return False, "memory-module-unavailable"
+    except Exception:
+        return False, "memory-config-unreadable"
 
 
 def memory_sync_enabled() -> bool:
-    """记忆层跨端同步开关（单一来源：.evolution/memory/config.yaml 的 sync.enabled）。
-
-    模块缺失时按**关闭**处理：宁可不同步记忆，也不让记忆悄悄进库——记忆里有用户
-    画像与项目细节，误同步的代价远高于「这次没同步」。
-    """
-    try:
-        from agent_memory import sync_enabled as _sync_enabled
-        return bool(_sync_enabled())
-    except Exception:
-        return False
+    """记忆只在当前私库下的设置明确启用时参与同步。"""
+    return _memory_sync_status()[0]
 
 
 def apply_memory_sync_policy() -> bool:
-    """按开关决定 memory/ 是否进提交面。返回当前是否开启同步。
-
-    用 `.git/info/exclude` 而不是 `.gitignore`：后者是被同步的文件，一旦把
-    memory/ 写进去，任何一台机器上打开开关都会被它挡住，且改动本身也会进 diff。
-    info/exclude 只对本机这份 clone 生效，正好对应「本机先不同步」。
-
-    ⚠️ info/exclude **只管未跟踪文件**：memory/ 一旦入库（用户开过同步就是已跟踪），
-    关开关也拦不住 `git add -A` 把改动提交上去。所以真正生效的闸门是同名的
-    `MEMORY_EXCLUDE_PATHSPEC`（`_stage_all` / `_status_porcelain` 里用它排除
-    memory/）；这里写 info/exclude 只是让新机器上「还没入库」的那个阶段也干净。
-    """
+    """只维护本工具生成的排除块，不动独立 worktree 或用户规则。"""
+    root = _require_sync_entry()
     enabled = memory_sync_enabled()
-    git_dir = EVOLUTION_DIR / ".git"
-    if not git_dir.is_dir():
-        return enabled
-    excl = git_dir / "info" / "exclude"
     try:
-        excl.parent.mkdir(parents=True, exist_ok=True)
-        text = excl.read_text(encoding="utf-8", errors="replace") if excl.exists() else ""
-        kept = [
-            ln for ln in text.splitlines()
-            if ln.strip() != "memory/" and not ln.startswith(MEMORY_EXCLUDE_MARK)
-        ]
-        if not enabled:
-            kept += [MEMORY_EXCLUDE_MARK, "memory/"]
-        new_text = ("\n".join(kept).rstrip("\n") + "\n") if kept else ""
-        if new_text != text:
-            excl.write_text(new_text, encoding="utf-8", newline="\n")
-    except OSError as exc:
-        print(f"[WARN] 记忆层同步策略写入失败: {exc}")
+        policy.refresh_memory_exclude(root, enabled)
+    except (OSError, policy.PolicyError) as exc:
+        if isinstance(exc, policy.PolicyError) and str(exc) == "memory-filter-changed":
+            raise
+        print("[WARN] 本机忽略规则未更新。请核对 .git/info/exclude 和本机权限，"
+              "本次仍按 Git 可见文件及同步范围审核。", file=sys.stderr)
     return enabled
 
 
@@ -1274,270 +1103,197 @@ def build_sync_notification(*, message: str, commit_sha: str, remote_url: Option
     )
 
 
-def sync_private_evolution(message: str = "chore: sync user private evolution assets", notify: bool = True) -> bool:
-    """
-    暂存、提交并推送到用户的私有 Git 仓库
-    """
-    ensure_private_git_repo()
+def _scope_now():
+    return policy.load_scope(EVOLUTION_DIR, memory=memory_sync_enabled())
 
-    # 仓库停在未完成的 rebase 上时**绝不能**往下走：此刻 HEAD 是游离的，
-    # 下面的 `git add -A` + `git commit` 会把本轮改动提交到游离 HEAD 上——那批提交
-    # 既不在 main 上、也推不上去（`_pull_rebase` 是推送失败后才调用的，那时候
-    # 提交早就造出来了）。宁可本轮不同步，也不制造孤儿提交。
-    if _rebase_in_progress():
-        print("[WARN] .evolution 里有未完成的 rebase（.git/rebase-merge|rebase-apply），"
-              "本轮跳过同步；请先 `git rebase --continue` 或 `git rebase --abort`。",
-              file=sys.stderr, flush=True)
-        _set_sync_state("跳过：私有库停在未完成的 rebase 上（未提交、未推送）")
-        return False
 
-    # 分支不是 main 时绝不能往下走：下面的 commit 会落在当前分支上，而 push 的是
-    # main —— 结果是「本地提交成功、远端 main 没动」，却报成「已推送」。
-    _b_code, _b_out, _ = run_git_cmd(["rev-parse", "--abbrev-ref", "HEAD"], EVOLUTION_DIR)
-    _branch = (_b_out or "").strip()
-    if _b_code == 0 and _branch and _branch != "main":
-        print(f"[!] 当前分支是 {_branch}，不是 main；本轮跳过（未提交、未推送）",
-              file=sys.stderr, flush=True)
-        _set_sync_state("跳过：当前分支不是 main（%s），未提交、未推送" % _branch)
-        return False
+def _blocked(reason: str) -> bool:
+    _set_sync_state("未同步：" + reason)
+    print("[!] " + reason, file=sys.stderr, flush=True)
+    return False
 
-    # 记忆层是否随私有库走：关着就把它挡在提交面外（本机 info/exclude），
-    # 开着就放回来。这一步必须在 git add -A 之前，否则 add 已经把文件收进去了。
-    #
-    # ⚠️ 这里**不能**写 journal：写一行就等于「本轮必然有改动」，会让下面的
-    # has_changes 恒真、did_work 的判空守卫彻底失效——并发等锁的后到者每轮都会
-    # 产出两个纯噪音提交（实测 6 个后到者制造 12 个提交，只改 journal 一行）。
-    # 这条记录改到「推送成功后、且本轮确实有内容上云」时再写。
-    memory_sync_on = apply_memory_sync_policy()
-    if memory_sync_on:
-        print("[*] 记忆层跨端同步：已开启（.evolution/memory/ 随私有库提交推送）")
-        # 先把 DSH 的真实记忆文件快照进 memory/，再统一 add：否则推上去的只是
-        # 私有层自己的那份，用户点名的项目日志 / KEY / 日志 / USER / MEMORY /
-        # AGENTS.md 永远不会出现在私有库里。
-        # journal=False 是硬约束：import 里那句 journal_record 会写 journal/，而
-        # journal/ 是要提交的，写在下面的 git add -A 之前 → 本轮必然「有改动」，
-        # 并发后到者每轮都会凭空产出一个纯噪音提交。
-        try:
-            from agent_memory import pull_from_dsh
-            st = pull_from_dsh(journal=False)
-            # 汇总行只在「本轮真的动了什么」时打：只更新了 AGENTS.md（或它写失败）也是
-            # 一次真实快照动作，漏掉这条会让「规则没同步上去」查不出任何痕迹。
-            if (st.get("copied") or st.get("failed")
-                    or st.get("agents_md") in ("copied", "error")):
-                tail = f"，失败 {st['failed']}" if st.get("failed") else ""
-                print(f"[*] 记忆快照：更新 {st['copied']} 个文件"
-                      f"（跳过 {st.get('skipped', 0)}{tail}，规则 {st.get('agents_md')}）")
-        except Exception as exc:  # noqa: BLE001 - 快照失败不能拖垮推送
-            print(f"[WARN] 记忆快照失败（继续推送其余内容）: {exc}")
-    else:
-        print("[*] 记忆层跨端同步：已关闭（.evolution/memory/ 仅在本机，不提交不推送）")
 
-    print(f"[*] 正在为用户私有进化空间 (.evolution) 执行自动同步与暂存...")
-    if not _stage_all(memory_sync_on):
-        _set_sync_state("失败：暂存面清理失败（凭据路径未能从索引移除，已中止）")
-        return False
-    # 暂存完成时刻：推送成功后回填项目登记回执时以它为截止上界，
-    # 免得把「git add 之后才写进来的事件」也标成已推送（那会让云端事实看起来更完整）。
-    staged_at = datetime.now().astimezone().isoformat(timespec="seconds")
+def sync_private_evolution(message: str = "chore: sync user private evolution assets",
+                           notify: bool = True, *, auto: bool = False) -> bool:
+    """同步现有私库。自动和手动入口共用同一进程锁与逐文件策略。"""
+    _set_sync_state("")
+    if auto and _auto_disabled():
+        return _blocked("自动同步已关闭或当前为隔离环境")
+    try:
+        _require_sync_entry()
+        if not policy._check_root(EVOLUTION_DIR):
+            return _blocked("尚未初始化私有仓库，本轮未创建或上传")
+        scope = policy.load_scope(EVOLUTION_DIR, memory=memory_sync_enabled())
+        if auto and (not scope.auto_push or _auto_disabled()):
+            return _blocked("自动同步已关闭或当前为隔离环境")
+        with policy.repository_lock(EVOLUTION_DIR, AUTO_SYNC_WAIT_MAX):
+            if _scope_now() != scope:
+                return _blocked("等待期间同步配置已更改，本轮暂停")
+            push_success = _sync_selected(scope, message, notify, auto)
+    except policy.PolicyError as exc:
+        return _blocked(_POLICY_HINTS.get(str(exc), "私库策略或 Git 检查未通过（%s）" % exc))
+    except (ValueError, OSError) as exc:
+        return _blocked("未能访问或锁定私有仓库（%s）" % type(exc).__name__)
+    return push_success
 
-    # 检查是否有改动
-    code, status_out, _ = _status_porcelain(memory_sync_on, short=True)
-    if code != 0:
-        # 状态查询失败绝不能当成「没有改动」：那会让推送被跳过，还报成「无变更」。
-        print(f"[!] git status 失败 (rc={code})，无法确认工作区状态",
-              file=sys.stderr, flush=True)
-        _set_sync_state("失败：无法确认工作区状态（git status 非零）")
-        return False
-    staged = [l for l in status_out.splitlines() if l.strip()]
-    has_changes = bool(staged)
 
-    commit_sha = ""
-    if has_changes:
-        _safe_message = redact_for_notify(message, 200)
-        code, commit_out, err = run_git_cmd(["commit", "-m", _safe_message], EVOLUTION_DIR)
-        if code != 0:
-            _cmsg = redact_for_notify(err, 300)
-            print(f"[!] git commit 失败: {_cmsg}")
-            print(f"[!] commit 失败详情: {_cmsg}", file=sys.stderr, flush=True)
-            journal_record("repo.push", ok=False, stage="commit",
-                       error=redact_for_notify(err, 300))
-            _set_sync_state("失败：本地提交未成功")
-            return False
-        # 提取 commit sha
-        c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
-        commit_sha = c_sha if c_code == 0 else "HEAD"
-        print(f"[OK] 私有进化内容已提交: {redact_for_notify(message, 200)} ({commit_sha})")
-    else:
-        print("[*] 私有进化工作区整洁，无待提交改动。")
-        c_code, c_sha, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
-        commit_sha = c_sha if c_code == 0 else ""
-
-    # 推送远端
+def _sync_selected(scope, message, notify, auto):
+    _require_sync_entry()
     remote_url, remote_state = _probe_private_remote()
-    push_success = False
-    # 必须先初始化：真正「未配置远端」时，通知要读这两个变量。之前只在
-    # `if remote_url:` 分支里赋值，于是未配远端 + 有变更 + 开通知会直接
-    # UnboundLocalError，通知一条都发不出去（而使用者只看到同步成功）。
-    push_out = ""
-    push_err = ""
-    _remote_moved = False
-    # 本轮到底有没有「新东西」要上云：并发调用会派生多个 --auto 子进程，后到的那些
-    # 通常什么都不用推。区分开它们，才不会每个子进程都写一遍回执（否则 9 次调用
-    # 能造出 9 次回执提交，把历史搅成噪音）。
-    ahead = 0
-    _pre_remote = ""
-    if remote_url:
-        _ac, _ao, _ = run_git_cmd(["rev-list", "--count", "origin/main..HEAD"], EVOLUTION_DIR)
-        try:
-            ahead = int((_ao or "0").strip() or 0) if _ac == 0 else 0
-        except Exception:
-            ahead = 0
-        if _ac != 0:
-            # 远端分支还不存在（首次推送）：`origin/main..HEAD` 必然失败，把它当成 0
-            # 会让「首次推送成功」被误报成「无变更」。
-            _ac2, _ao2, _ = run_git_cmd(["rev-list", "--count", "HEAD"], EVOLUTION_DIR)
-            try:
-                ahead = int((_ao2 or "0").strip() or 0) if _ac2 == 0 else 0
-            except Exception:
-                ahead = 0
-        _lr, _lo, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
-        if _lr == 0 and (_lo or "").strip():
-            _pre_remote = _lo.split()[0]
     if remote_state == "error":
-        # 「读不出来」绝不能退化成「未配置」：那会返回成功并公告「仅本地提交」，
-        # 而云端可能已有更新的内容，接手方会以为本机才是全部。
-        print("[!] 无法读取私有远端配置（git config 非零且不是「键不存在」）——"
-              "本轮不推送，也不按「未配置远端」处理", file=sys.stderr, flush=True)
-        _set_sync_state("失败：无法读取私有远端配置（未推送、未确认云端状态）")
-    elif remote_url:
-        print(f"[*] 正在推送到用户私有 Git 仓库 ({remote_display(remote_url)})...")
-        code, push_out, push_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
-        if code != 0 and os.environ.get("AUTO_SKILLS_SYNC_NO_REBASE", "") != "1":
-            # 另一台机器先推过就是 non-fast-forward。自动抓取 + rebase 后再推一次，
-            # 否则每一轮都在本地攒一个推不上去的提交，越攒越多。
-            #
-            # 注意：**不能加 --autostash**。autostash 会在 rebase 前把工作区存起来、
-            # 结束后原样写回，而那一刻可能有别的进程正在往 journal/、stats/ 追加行
-            # （每次调用都会写）。写回等于「整文件截断后重写」，落在中间的那次追加
-            # 就被劈成两半——实测账本里出现过只剩尾段的坏行（` s"], "n_skills": 2…`）。
-            # 这里不需要 autostash：走到推送这一步时工作区已被 commit 收拾干净。
-            _rb = _pull_rebase()
-            if _rb == 0:
-                code, push_out, push_err = run_git_cmd(
-                    ["push", "-u", "origin", "main"], EVOLUTION_DIR)
-                if code == 0:
-                    # rebase 会重写提交号：不重取的话，旧 SHA 会被记进 journal、
-                    # 推送回执与收尾提交说明里，接手方照它去云端找不到那条记录。
-                    # 条件不限于 has_changes：本地已有未推提交（ahead>0）而本轮
-                    # 没有新改动时，rebase 同样会改写那个提交。
-                    c_code, c_sha, _ = run_git_cmd(
-                        ["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
-                    if c_code == 0 and c_sha:
-                        commit_sha = c_sha
+        return _blocked("无法读取远端配置，未提交或推送")
+    if auto and not remote_url:
+        return _blocked("尚未配置私有远端，未触发自动提交")
+    # 审查前先确认工作分支，避免在错误分支上生成记忆快照。
+    if policy._git(EVOLUTION_DIR, "symbolic-ref", "--quiet", "HEAD")[1].strip() != b"refs/heads/main":
+        return _blocked("当前分支不是 main，未提交或推送")
+    if policy._ongoing_operation(EVOLUTION_DIR):
+        return _blocked("私有库有尚未结束的 Git 操作，本轮未提交或推送")
+    if apply_memory_sync_policy() != scope.memory:
+        return _blocked("记忆同步设置已变化，请重试")
+    if scope.memory and policy.dirty_paths(EVOLUTION_DIR, "memory", scope=scope):
+        print("[*] 记忆层存在本地变更，保留原文件并跳过外部快照。")
+    elif scope.memory:
+        try:
+            if __package__:
+                from .agent_memory import pull_from_dsh
             else:
-                # 先脱敏再截断：反过来会把 `https://user:pass@host` 的 `@host` 切掉，
-                # 脱敏正则失去锚点，密码就明文进了通知。
-                push_err = redact_for_notify(
-                    "%s | pull --rebase 失败 (rc=%s)" % (push_err, _rb), 300)
-        if code == 0:
-            push_success = True
-            # 以「远端引用真的动了」为准，而不是猜：首次推送/ahead 算错都能被这一步兜住。
-            _lr2, _lo2, _ = run_git_cmd(["ls-remote", "origin", "refs/heads/main"], EVOLUTION_DIR)
-            _post_ok = _lr2 == 0 and bool((_lo2 or "").strip())
-            if _post_ok:
-                _post_remote = _lo2.split()[0]
-                _remote_moved = bool(_post_remote and _post_remote != _pre_remote)
-            if _post_ok and not _remote_moved:
-                # push rc=0 但远端引用原地不动 = 本来就是最新的（up to date）。
-                # 把它说成「成功推送」会让「没东西可推」与「真的推上去了」在日志里
-                # 长得一模一样——事后排查时根本分不清。
-                print("🎉 [OK] 私有远端已是最新（本轮没有新提交需要上传）")
-            elif not _post_ok:
-                # 探测失败不是「已推送」：明确标注未做引用比对，避免拿 rc=0 当证据。
-                print("🎉 [OK] 推送命令返回 0（远端探测失败，未做引用比对，"
-                      "请用 git ls-remote 自行确认）")
-            else:
-                print(f"🎉 [OK] 成功推送至个人私有 Git 仓库！(Commit: {commit_sha})")
-        else:
-            print(f"⚠️ [WARN] 私有远端推送提示: {redact_for_notify(push_err or push_out, 300)}")
-            print("   💡 提示: 请确保已为私有远端配置好 SSH 密钥或凭据认证。")
-            # --auto 的 stdout 被扔进 DEVNULL，错误只 print 就被吞了：
-            # 必须同时进 stderr（落到 sync_auto.log），否则事后完全查不出为什么没推上去。
-            print(f"[!] push 失败详情: {redact_for_notify(push_err or push_out, 300)}",
-                  file=sys.stderr, flush=True)
-            _set_sync_state("失败：推送到私有远端未成功")
-    else:
-        print("💡 [提示] 当前尚未配置私有远端 Git 地址 (可通过 --set-remote <url> 绑定)。本地私有版本已提交就绪。")
-        _set_sync_state("完成：未配置私有远端，仅本地提交")
+                from agent_memory import pull_from_dsh
+            stats = pull_from_dsh(journal=False)
+            if stats.get("failed") or stats.get("agents_md") == "error":
+                print("[WARN] 部分记忆快照未更新，继续审核其他已有文件", file=sys.stderr)
+        except Exception as exc:
+            print("[WARN] 快照未更新（%s），继续审核其他已有文件" % type(exc).__name__,
+                  file=sys.stderr)
 
-    # 本轮到底有没有「新东西」上云。并发调用会派生多个 --auto 子进程，后到的那些
-    # 通常什么都不用推；如果它们也各写一条 journal + 回执，9 次调用能造出 9 次
-    # 一模一样的提交与 9 行日志，把真正的记录淹没在噪音里。
-    did_work = bool(has_changes or ahead > 0 or _remote_moved)
-    if push_success and remote_url and not did_work:
-        print("[*] 本轮没有新内容上云（并发调用的后到者），不写回执")
-        _set_sync_state("无变更：没有需要上传的新内容")
+    staged_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    plan = policy.inspect(EVOLUTION_DIR, scope, tracked=False)
+    if plan.conflicts or plan.branch != "main":
+        return _blocked("工作分支不匹配或索引存在冲突")
+    if plan.excluded:
+        print("[*] 本轮另有 %d 项留在本机，含用户已暂存 %d 项。可用 --plan 查看原因。"
+              % (sum(plan.excluded.values()), plan.prestaged))
+    if remote_url:
+        base = policy._reference(EVOLUTION_DIR, "refs/remotes/origin/main")
+        if base and base != plan.head:
+            if not plan.head or not policy._git(EVOLUTION_DIR, "merge-base", "--is-ancestor",
+                                                plan.head, base, allow=(0, 1, 128))[0]:
+                return _blocked("本机落后于已知的远端 main。请先用 --plan 核对待收资料，再显式 --pull")
+            reviewed = policy.history(EVOLUTION_DIR, scope, plan.head, base)
+            if reviewed["history_blocked"]:
+                if "approval-changed" in reviewed["history_reasons"]:
+                    return _blocked(_POLICY_HINTS["approval-changed"] + "可用 --plan 查看分类计数。")
+                return _blocked("已有待推历史不符合当前策略或分支已分歧，历史未改写。请用 --plan 检查")
+    else:
+        base = ""
+    expected_origin = None
+    if remote_url and (plan.selected or (plan.head and plan.head != base)):
+        if _probe_private_remote()[0] != remote_url:
+            return _blocked("私有远端在等待期间已变更，本轮暂停")
+        expected_origin = policy._origin(EVOLUTION_DIR)
+    if _scope_now() != scope:
+        return _blocked("审核期间同步设置已变化，本轮未提交或推送")
+    safe_message = redact_for_notify(message, 200)
+    result = policy.commit(EVOLUTION_DIR, plan, safe_message)
+    if not result["ok"]:
+        reason = result["reason"]
+        return _blocked("提交未完成（%s），未推送。%s" % (reason, _POLICY_HINTS.get(reason, "")))
+    has_changes = result["committed"]
+    if not has_changes and (not remote_url or not plan.head or plan.head == base):
+        status = "无可同步的新内容，未连接远端"
+        _set_sync_state(status)
+        print("[*] " + status)
+        return True
+    commit_sha = _head_sha()
+    push_success = False
+    push_err = ""
+    push_out = ""
+    if not remote_url:
+        _set_sync_state("仅本地提交，未配置私有远端")
+        print("[*] 已完成本地提交，未配置私有远端")
         return True
 
-    # 操作日志：拉取/推送是「上传技能到私有库」这条链路的落点，无论有没有改动都记一笔，
-    # 否则「今天没同步」与「同步了但没东西可传」在事后看起来一模一样。
-    journal_record(
-        "repo.push",
-        ok=bool(push_success or (not remote_url and remote_state != "error")),
-        commit=commit_sha or None,
-        files=len(staged),
-        pushed=push_success,
-        remote=(remote_display(remote_url) or None),
-        message=redact_for_notify(message, 200),
-        # 账本会进私有库并被同步，所以与通知同口径处理：远端只留主机、错误先脱敏。
-        error=(redact_for_notify((push_err or push_out), 300)
-               if ((remote_url or remote_state == "error") and not push_success) else None),
-    )
-
-    # 项目登记：把「推到了哪个 GitHub 库、哪个 commit」回填给本轮动过的项目。
-    #
-    # 回填严格排在推送成功之后：推送失败还写 pushed，接手方会以为云端已经有这份
-    # 事实，于是按「去私有库拉一下就有」去做，结果什么也拉不到。
-    # 登记库自己的失败绝不影响同步结果（它只是个索引，同步已经完成了）。
-    if push_success and remote_url:
+    pushed = policy.push(EVOLUTION_DIR, scope, collect_receipts=True, current_scope=_scope_now,
+                         expected_origin=expected_origin)
+    push_success = pushed["pushed"]
+    if push_success and not pushed["changed"]:
+        _set_sync_state("已核对远端，没有新内容")
+        print("[*] 已核对远端，没有新内容")
+        return True
+    if push_success:
+        verified_head = pushed["_head"]
+        if len(commit_sha or "") < 7 or not verified_head.startswith(commit_sha):
+            commit_sha = verified_head[:12]
+        print("[OK] 已核对远端 main 的新提交（%s）" % commit_sha)
+        if pushed.get("_receipt_only"):
+            _set_sync_state("已补推回执，无需重复记账")
+            return True
+        receipt_ok = True
+        allowed = set()
         try:
-            import project_registry
-            receipt = project_registry.flush_push(
-                repo=(remote_display(remote_url) or None), branch="main", commit=commit_sha, until=staged_at)
-            if receipt.get("pushed_projects"):
-                print(f"[OK] 项目登记：{receipt['pushed_projects']} 个项目的推送回执已记录")
-        except Exception as _e:
-            print(f"[WARN] 项目登记回执写入失败（同步本身已成功）: {redact_for_notify(_e, 300)}")
+            # 主提交推送期间用户可能编辑了工作树或另行暂存资料。
+            plan.protected.update(policy.dirty_paths(EVOLUTION_DIR, "journal/v1", "registry/projects"))
+            can_record = True
+        except (policy.PolicyError, OSError, ValueError):
+            can_record = receipt_ok = False
+        try:
+            entry = journal_file() if can_record else None
+            rel = entry.relative_to(EVOLUTION_DIR).as_posix() if entry is not None else ""
+            if rel and rel not in plan.protected:
+                written = journal_record("repo.push", ok=True, commit=commit_sha, files=result["files"],
+                                         pushed=True)
+                if written and scope.sync_journal:
+                    allowed.add(rel)
+                receipt_ok = bool(written)
+            elif scope.sync_journal:
+                receipt_ok = False
+        except (ValueError, OSError):
+            receipt_ok = False
+        if can_record and scope.sync_registry and pushed.get("_events"):
+            try:
+                if __package__:
+                    from . import project_registry
+                else:
+                    import project_registry
+                receipt = project_registry.flush_push(
+                    repo=remote_display(remote_url), branch="main", commit=commit_sha,
+                    until=staged_at, submitted_events=pushed["_events"], protected=plan.protected)
+                receipt_ok = not receipt.get("incomplete") and receipt_ok
+                for pid in receipt["pids"]:
+                    prefix = "registry/projects/%s/%s/" % (pid[:2], pid)
+                    folder = EVOLUTION_DIR / prefix
+                    allowed.add(prefix + project_registry.receipt_event_path(folder).name)
+                    if pid in receipt.get("profiles", ()):
+                        allowed.add(prefix + "profile.md")
+            except Exception as exc:
+                print("[WARN] 项目回执尚未写入（%s）" % type(exc).__name__, file=sys.stderr)
+                receipt_ok = False
+        if allowed:
+            receipt_ok = _flush_receipts_commit(
+                commit_sha, allowed=allowed, expected_head=verified_head,
+                initial_scope=scope, expected_origin=expected_origin) and receipt_ok
+        if not receipt_ok:
+            print("[WARN] 主提交已推送，部分回执未写入或仍在本机。可用 --plan 核对。",
+                  file=sys.stderr)
+        _set_sync_state("已推送" if receipt_ok else "主提交已推送，部分回执未写入或仍在本机")
+    else:
+        push_err = pushed.get("error") or "push-failed"
+        _blocked("推送未完成（%s），保留本地提交。请通过 --plan 检查历史和分支。" % push_err)
 
-        # 回执这段落盘必然让工作区再脏一次（journal 一条 + registry 事件/索引若干）。
-        # 不补这一步，就只剩「数据上去了、回执留在本机」，本机与 origin 永远差几行。
-        # 只补一轮，且只认回执前缀 —— 不是「脏就无限补轮」，这是一次收尾。
-        #
-        # 已知且有意接受的边界：若并发方在本轮 staged_at 之后写入了 registry 事件，
-        # 它会被这一轮补轮**连数据一起**推上去，而 flush_push 的水位停在 staged_at，
-        # 于是这条事件「已在云端、但本轮没有 push 回执」。下一轮的 flush_push 会补上
-        # （条件 last_at > 水位且 <= 下一轮 until）——即：**数据不滞后，回执最多滞后
-        # 一轮**。要做到零滞后，就得在推完补轮后再写一次回执、再推一次，形成自激循环；
-        # 这条边界比多一个无限补轮更划算。
-        _flush_receipts_commit(commit_sha)
-
-    # 消息通知：只有「真的推上去了」或「本来就没配远端」才说「已同步」。
-    # 原来无条件写「同步完成」，push 失败时照发——使用者看到「已同步」就不会再去
-    # 检查云端，而那条记录根本不存在（与 rc 口径自相矛盾）。
-    # 「读不出远端」不等于「没配远端」：那种情况下本轮什么都没推，不能报已同步。
-    _sync_ok = bool(push_success or (not remote_url and remote_state != "error"))
+    _sync_ok = push_success
     if notify and has_changes:
         try:
-            from notify_push import broadcast_message
+            if __package__:
+                from .notify_push import broadcast_message
+            else:
+                from notify_push import broadcast_message
             # 标题与正文都来自纯函数 build_sync_notification：两个分支都脱敏（远端
             # URL 可能内嵌凭据、git 错误可能回显令牌），失败分支不说「已同步」。
             title, desp = build_sync_notification(
                 message=message, commit_sha=commit_sha, remote_url=remote_url,
                 sync_ok=_sync_ok, push_err=push_err or "", push_out=push_out or "")
             _rep = broadcast_message(title=title, desp=desp, tags="私有同步|进化")
-            # 渠道级失败只记在返回值里、且明细打在 stdout —— 而 --auto 模式下 stdout
-            # 是给调用方解析的 JSON，等于被丢弃。这里把失败数单独转到 stderr，
-            # 才不会出现「以为通知发出去了、其实一个渠道都没送到」。
+            # 同步和通知分别报告。渠道级失败只写 stderr，不改变 Git 结论。
             try:
                 _rep_d = _rep if isinstance(_rep, dict) else {}
                 _failed = int(_rep_d.get("failed_count") or 0)
@@ -1566,301 +1322,199 @@ def sync_private_evolution(message: str = "chore: sync user private evolution as
             # 通知失败不得影响同步结论，但不能静默：否则「没收到通知」会被当成「没同步」。
             try:
                 print("[!] 同步通知发送失败（同步结论不受影响）：%s: %s"
-                      % (type(_ne).__name__, _ne), file=sys.stderr, flush=True)
+                      % (type(_ne).__name__, "详情未显示"), file=sys.stderr, flush=True)
             except Exception:
                 pass
 
-    # 有配远端但 push 失败时必须返回 False：旧实现无条件 return True，
-    # 于是 `sync_evolution.py -m ...` 在推送失败时仍以 rc=0 退出，
-    # 自动化把「没推上去」当成「推好了」（agy 第 55 轮 High #8）。
-    if push_success:
-        _set_sync_state("已推送")
-    elif remote_state == "error":
-        _set_sync_state("失败：无法读取私有远端配置（未推送、未确认云端状态）")
-    elif not remote_url:
-        _set_sync_state("完成：未配置私有远端，仅本地提交")
-    return bool(push_success or (not remote_url and remote_state != "error"))
+    return bool(push_success)
 
 
-# 推送回执落在这些前缀下：journal（repo.push 记录）与 registry（推送回执事件/索引）。
-# 收尾补轮只认它们，别的一律不碰 —— 这是「不越过本轮的边界」的机械判据。
-RECEIPT_PREFIXES = ("journal/", "registry/")
-
-
-def _flush_receipts_commit(base_commit: str = "") -> bool:
-    """把「推送回执」这类由本轮自己写出来的脏数据再推一次（有界：一轮、只认回执路径）。
-
-    为什么非要这一步：回执只能在 push **成功之后**写——推送失败还写 pushed，接手方
-    会以为云端已有这份事实，按「去私有库拉一下就有」去做，结果拉不到。于是推送成功
-    那一刻工作区必然又脏，而它承载的正是「这批事件已经上云」这一事实本身，留在本机
-    就是账实不符（实测本机 40 行 / origin 39 行，差的恰是回执）。
-
-    边界：只提交 journal/ 与 registry/ 前缀下的改动；一旦出现别的路径就整轮放弃，
-    留给下一轮正常同步带走 —— 绝不顺手把这轮之外的别人数据一起提交。
-    """
+def _flush_receipts_commit(base_commit: str = "", *, allowed=None, expected_head="",
+                           initial_scope=None, expected_origin=None) -> bool:
+    """限一次收尾，仍需完整策略审核，绝不接管用户暂存或混入其他类别。"""
     try:
-        # 关着记忆同步时，memory/ 的脏改动不算「非回执改动」，也不进这次补轮：
-        # 否则一个改了记忆文件的用户会永远等不到回执上云（补轮每轮都整轮放弃）。
-        memory_on = memory_sync_enabled()
-        code, out, _ = _status_porcelain(memory_on)
-        if code != 0:
+        _require_sync_entry()
+        scope = policy.load_scope(EVOLUTION_DIR, memory=memory_sync_enabled())
+        plan = policy.inspect(EVOLUTION_DIR, scope, tracked=False)
+        if not plan.repository or plan.branch != "main" or plan.conflicts:
             return False
-        paths = []
-        for line in out.splitlines():
-            if not line.strip():
-                continue
-            # 不能按固定偏移切 `line[3:]`：run_git_cmd 对 stdout 做了整串 strip，
-            # 首行的前导状态空格会被吃掉（`" M journal/x"` → `"M journal/x"`），
-            # 于是 line[3:] 得到 `ournal/x` —— 前缀判据立刻失效，回执补轮被误跳过
-            # （实测：日志里出现「还有 1 个非回执改动（ournal/… 等）」）。
-            parts = line.strip().split(None, 1)
-            if len(parts) < 2:
-                continue
-            p = parts[1]
-            if " -> " in p:            # 重命名只认目标路径
-                p = p.split(" -> ")[-1]
-            p = p.strip().strip('"').replace("\\", "/")
-            if p:
-                paths.append(p)
-        if not paths:
-            return True                # 本来就没脏：本轮已经干净
-        bad = [p for p in paths if not p.startswith(RECEIPT_PREFIXES)]
-        if bad:
-            print(f"[*] 回执补轮跳过：还有 {len(bad)} 个非回执改动（{bad[0]} 等），留待下一轮")
+        if initial_scope is not None and scope != initial_scope:
             return False
-        # 只暂存回执两个前缀：显式 pathspec 而不是 add -A —— 万一 status 与 add 之间
-        # 又落进了别的路径（并发写记忆/事件），也不会被顺手带上云端。
-        run_git_cmd(["add", "-A", "--", "journal", "registry"], EVOLUTION_DIR)
-        code, _c, err = run_git_cmd(
-            ["commit", "-m", "chore: push receipts for %s" % (base_commit or "HEAD")],
-            EVOLUTION_DIR)
-        if code != 0:
-            print(f"[WARN] 回执提交失败（数据已上云，回执留待下一轮）: {redact_for_notify(err, 300)}",
-                  file=sys.stderr, flush=True)
+        if expected_head and expected_head != plan.head:
             return False
-        code, p_out, p_err = run_git_cmd(["push", "-u", "origin", "main"], EVOLUTION_DIR)
-        if code != 0 and os.environ.get("AUTO_SKILLS_SYNC_NO_REBASE", "") != "1":
-            if _pull_rebase() == 0:
-                code, p_out, p_err = run_git_cmd(
-                    ["push", "-u", "origin", "main"], EVOLUTION_DIR)
-        if code != 0:
-            print(f"[WARN] 回执推送失败（下一轮会再带上）: {redact_for_notify(p_err or p_out, 300)}",
-                  file=sys.stderr, flush=True)
+        if not plan.selected:
+            return not allowed
+        # 兼容旧调用者只接受当前提交对应的结构化回执，不能只看目录前缀。
+        targets = set(plan.selected) if allowed is None else set(allowed)
+        if targets.intersection(plan.protected):
             return False
-        print("[OK] 推送回执已补轮上云（本机与 origin 已齐平）")
-        return True
-    except Exception as _e:  # noqa: BLE001
-        print(f"[WARN] 回执补轮异常（数据已上云，回执留待下一轮）: {redact_for_notify(_e, 300)}",
-              file=sys.stderr, flush=True)
+        if not policy.receipt_batch(EVOLUTION_DIR, plan, base_commit, targets):
+            return False
+        # 补轮只允许在已发布的基础上追加回执。如果另一条本地提交抢先落地，
+        # 不替其推送，交回下一轮完整同步。
+        head = plan.head
+        if not head or policy._reference(EVOLUTION_DIR, "refs/remotes/origin/main") != head:
+            return False
+        origin = policy._origin(EVOLUTION_DIR)
+        if expected_origin is not None and origin != expected_origin:
+            return False
+        message = "chore: push receipts for %s" % head[:12]
+        result = policy.commit(EVOLUTION_DIR, plan, message)
+        if not result["ok"]:
+            return False
+        if not result["committed"]:
+            return True
+        sent = policy.push(EVOLUTION_DIR, scope, current_scope=_scope_now, expected_origin=origin)
+        return bool(sent.get("pushed"))
+    except (policy.PolicyError, OSError, ValueError) as exc:
+        print("[WARN] 回执补轮未完成（%s）" % type(exc).__name__, file=sys.stderr)
         return False
 
 
 AUTO_SYNC_LOCK = "auto_sync.lock"
-AUTO_SYNC_TTL = 180  # 秒：锁比这更老就视为上一轮已死，可重入
+AUTO_SYNC_TTL = 180  # 秒，仅无有效持有者 PID 的旧锁使用此期限
 # 撞锁后的有界等待参数。等待总上限必须明显小于 TTL：等到的若是一个死进程留下的锁，
 # TTL 未到就抢不走，白等到超时。90s / 5s = 最多重试 18 次。
 AUTO_SYNC_WAIT_MAX = 90.0
 AUTO_SYNC_WAIT_POLL = 5.0
 
 
-def _pid_alive(pid: int) -> bool:
-    """只读探测进程是否还活着（用于提前回收崩溃进程留下的锁）。
+_AUTO_LOCK_HINT = ("请核对 .evolution/auto_sync.lock 中的 pid、ts 与本机进程启动时间。"
+                   "仅在确认自动同步进程均已停止后，将旧锁备份移出私有库，再运行 --status 检查。")
 
-    为什么不用 `os.kill(pid, 0)`：在 Windows 上 os.kill 除 CTRL_C/CTRL_BREAK 外
-    一律走 TerminateProcess —— 那会真的把持锁进程杀掉。这里改用 OpenProcess +
-    GetExitCodeProcess，纯只读。打不开句柄（别的用户/提权进程/权限不足）时保守
-    当作「还活着」，宁可多等一轮，也不误抢别人的锁。
-    """
-    if not pid:
-        return True
-    try:
-        if os.name == "nt":
-            import ctypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
-            if not h:
-                # OpenProcess 失败要分两种情况，混为一谈会让这个探测彻底失效：
-                #   · ERROR_INVALID_PARAMETER(87)：pid 不存在（进程已退出）→ 确实死了；
-                #   · ERROR_ACCESS_DENIED(5)：进程存在但打不开（别的用户/提权）→ 当活着。
-                # 复查实测踩过：一律 return True 时，崩溃的 --auto 留下的锁要等满
-                # 180s TTL 才能回收，期间所有等锁者都白等到超时。
-                err = k32.GetLastError()
-                return err != 87
-            try:
-                code = ctypes.c_ulong()
-                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return True
-                return code.value == STILL_ACTIVE
-            finally:
-                k32.CloseHandle(h)
-        os.kill(int(pid), 0)          # POSIX：信号 0 只做存在性检查
-        return True
-    except PermissionError:
-        # POSIX：进程存在但不属于本用户（EPERM）——那是「活着但打不开」，
-        # 与 Windows 的 ERROR_ACCESS_DENIED 同义。判成死会误抢别人正在用的锁。
-        return True
-    except Exception:
+
+def _auto_lock_snapshot(path: Path):
+    """旧进程也可能正在改锁。读取普通单链接文件，保留内容与文件身份用于复核。"""
+    with open(path, "rb", opener=checked_jsonl_opener) as stream:
+        before = os.fstat(stream.fileno())
+        raw = stream.read(4097)
+        if len(raw) > 4096 or len(raw) != before.st_size:
+            raise OSError("自动同步锁大小异常")
+    return raw, (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+
+
+def _retire_auto_lock(path: Path, snapshot) -> bool:
+    if _auto_lock_snapshot(path) != snapshot:
         return False
+    path.unlink()
+    return True
+
+
+def _can_retire(snapshot, now: float) -> bool:
+    raw, signature = snapshot
+    try:
+        holder = json.loads(raw)
+    except (ValueError, RecursionError):
+        holder = None
+    if not isinstance(holder, dict):
+        holder = {}
+    pid = holder.get("pid")
+    if isinstance(pid, str) and re.fullmatch(r"[0-9]{1,10}", pid):
+        pid = int(pid)
+    if type(pid) is int and 0 < pid <= 0xFFFFFFFF:
+        # 权限不足或 PID 复用时不能只凭年龄抢锁。只在确认原持有者已退出时回收。
+        return _pid_alive(pid) is False
+    age = now - signature[-1] / 1e9
+    try:
+        started = float(holder.get("ts") or 0)
+    except (ValueError, TypeError, OverflowError):
+        started = 0.0
+    # 旧版创建文件到填写内容之间有短暂空窗。损坏的空锁至少保留五秒。
+    if not math.isfinite(started) or started <= 0:
+        return age >= 5
+    return (now - started if started <= now else age) >= AUTO_SYNC_TTL
 
 
 def _acquire_auto_sync_lock() -> Optional[str]:
-    """原子地拿上传锁：拿到返回本次 token，拿不到返回 None。
-
-    必须用 O_CREAT|O_EXCL：「先 exists() 再 write_text()」那种写法两路 agent
-    同一毫秒都会以为自己是第一个，于是并发出两个 git push 抢 index.lock，全失败。
-
-    锁内容 {pid, token, ts}：
-      · token 让释放者校验所有权 —— 超时退出或被强杀的旧进程不能删掉新进程的锁；
-      · 空文件/半截文件不算「已过期」：刚 O_EXCL 创建、还没写进内容的那个窗口里，
-        按 mtime 给 5 秒宽限，否则第二个进程会立刻把第一把锁抢走；
-      · 崩溃残留靠 TTL 过期回收，最长挡 AUTO_SYNC_TTL 秒（不设 pid 探测：
-        os.kill(pid, 0) 在 Windows 上会真的 TerminateProcess，太危险）。
-    """
-    lock = EVOLUTION_DIR / AUTO_SYNC_LOCK
+    """兼容原有 token 文件，创建、回收、释放均在短时内核锁中完成。"""
     try:
-        lock.parent.mkdir(parents=True, exist_ok=True)
-    except Exception:
-        return None
-    now = datetime.now().timestamp()
-    token = "%d-%d-%s" % (os.getpid(), int(now * 1000), uuid.uuid4().hex[:8])
-    payload = json.dumps({"pid": os.getpid(), "token": token, "ts": now})
-    for _ in range(2):
-        try:
-            fd = os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-        except FileExistsError:
-            holder = {}
+        lock = _require_sync_entry() / AUTO_SYNC_LOCK
+        with file_lock(lock, timeout=0):
+            now = time.time()
+            token = "%d-%d-%s" % (os.getpid(), int(now * 1000), uuid.uuid4().hex[:8])
+            payload = json.dumps({"pid": os.getpid(), "token": token, "ts": now}).encode("utf-8")
+            if os.path.lexists(lock):
+                snapshot = _auto_lock_snapshot(lock)
+                if not _can_retire(snapshot, now) or not _retire_auto_lock(lock, snapshot):
+                    return None
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            fd = os.open(lock, flags, 0o600)
+            created = None
             try:
-                raw = lock.read_text(encoding="utf-8").strip()
-                if raw:
-                    holder = json.loads(raw)
-            except Exception:
-                holder = {}
-            if not isinstance(holder, dict):
-                holder = {}
-            try:
-                started = float(holder.get("ts") or 0)
-            except Exception:
-                started = 0.0
-            if not started:
-                try:
-                    age = now - lock.stat().st_mtime
-                except Exception:
-                    age = AUTO_SYNC_TTL + 1
-                if age < 5:
-                    return None       # 别人刚创建、还没写内容，让给它
-                started = 0.0         # 陈旧空文件：按过期处理
-            if now - started < AUTO_SYNC_TTL:
-                # 持锁进程已经死了就立刻回收，不必等满 TTL：否则这 TTL 秒内所有
-                # 等锁的 --auto 子进程会一个个等到 AUTO_SYNC_WAIT_MAX 超时放弃，
-                # 那正是「本轮没上云」的来源。pid 探测失败时保守返回 True。
-                try:
-                    hpid = int(holder.get("pid") or 0)
-                except Exception:
-                    hpid = 0
-                if hpid and not _pid_alive(hpid):
-                    try:
-                        lock.unlink()
-                    except Exception:
-                        return None
-                    continue
-                return None           # 上一轮还在跑，本轮跳过（不是失败）
-            try:
-                lock.unlink()
-            except Exception:
+                with os.fdopen(fd, "wb", buffering=0) as stream:
+                    created = os.fstat(stream.fileno())
+                    if os.write(stream.fileno(), payload) != len(payload):
+                        raise OSError("自动同步锁未写完整")
+            except OSError:
+                # 仅清理本次创建且仍为本次数据前缀的半写文件，不删外部换手的新锁。
+                partial = _auto_lock_snapshot(lock)
+                if (created is not None and partial[1][:2] == (created.st_dev, created.st_ino)
+                        and payload.startswith(partial[0])):
+                    _retire_auto_lock(lock, partial)
                 return None
-            continue
-        except Exception:
-            return None
-        try:
-            os.write(fd, payload.encode("utf-8"))
-        except Exception:
-            pass
-        finally:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-        return token
-    return None
+            return token
+    except (OSError, ValueError, policy.PolicyError):
+        return None
 
 
 def _acquire_auto_sync_lock_wait(max_wait: float = AUTO_SYNC_WAIT_MAX,
                                  poll: float = AUTO_SYNC_WAIT_POLL) -> str:
-    """有界等待抢锁：撞锁不再等于「这一轮不上云」。
-
-    背景（实测）：并发两条调用各自派生子进程，先到的持锁推送，后到的直接
-    `return False` —— 那一轮的数据留在本机，只能寄望「将来某次无关调用顺带推走」；
-    若它恰好是最后一轮就永远不上云（本项目一次 3 并发实测滞留 6 行，靠一个外部
-    无关调用的巧合才拉齐）。等待发生在 detached 的 --auto 子进程里，调用方早已
-    返回，所以这里等多久都不伤调用方——只要不越过锁 TTL。
-    """
-    deadline = time.time() + max(0.0, float(max_wait))
-    token = _acquire_auto_sync_lock()
-    if token:
-        return token
-    while time.time() < deadline:
-        time.sleep(max(0.5, float(poll)))
+    """只在后台进程有界等待，轮询间隔不能超过剩余等待时间。"""
+    deadline = time.monotonic() + max(0.0, float(max_wait))
+    while True:
         token = _acquire_auto_sync_lock()
         if token:
             return token
-    return ""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ""
+        time.sleep(min(remaining, max(0.05, float(poll))))
 
 
 def release_auto_sync_lock(token: str) -> None:
-    """只释放自己持有的锁：token 对不上就不动。"""
+    """只释放自己仍持有的同一把锁。"""
     if not token:
         return
-    lock = EVOLUTION_DIR / AUTO_SYNC_LOCK
     try:
-        raw = lock.read_text(encoding="utf-8").strip()
-        holder = json.loads(raw) if raw else {}
-    except Exception:
-        return
-    if not isinstance(holder, dict) or holder.get("token") != token:
-        return
-    try:
-        lock.unlink()
-    except Exception:
+        lock = _validate_entry() / AUTO_SYNC_LOCK
+        if not os.path.lexists(lock):
+            return
+        with file_lock(lock, timeout=1.0):
+            snapshot = _auto_lock_snapshot(lock)
+            holder = json.loads(snapshot[0])
+            if isinstance(holder, dict) and holder.get("token") == token:
+                _retire_auto_lock(lock, snapshot)
+    except (OSError, ValueError, RecursionError, policy.PolicyError):
         pass
 
 
+def _open_auto_log():
+    path = _require_sync_entry() / "sync_auto.log"
+    with file_lock(path, timeout=1):
+        return open(path, "a", encoding="utf-8", opener=checked_jsonl_opener)
+
+
+def _auto_disabled() -> bool:
+    isolated = any((os.environ.get(key) or "").strip() for key in policy.ISOLATION_ENVS)
+    return isolated or str(os.environ.get("AUTO_SKILLS_SYNC_DISABLE") or "").strip().lower() in (
+        "1", "true", "yes", "on", "y")
+
+
 def auto_sync_private_evolution(reason: str = "invoke") -> bool:
-    """每轮调用后自动上传私有库（用户 2026-11-30 要求：调用每轮都要上传）。
+    """已配置的私有远端启用自动同步时，在调用后调度一次后台检查。
 
     返回「是否已派生出一次上传」，不代表上传成功——真正的成功由 --auto 子进程
     写 repo.push 操作日志来证明。
 
-    四条硬约束，缺一条就会伤到调用方：
-      1. 绝不在此线程里跑 git：本函数在 route / nm_register 的关键路径上，
-         route 的 stdout 是 JSON 契约，任何阻塞或打印都会毁掉调用方。
-      2. 隔离环境一律不推：测试会把 AUTO_SKILLS_DB_ISOLATE / _STATS_DIR /
-         _JOURNAL_DIR 指到临时目录，那时推上去的是别人的真实私有库。
-      3. 同一时刻只允许一个上传：**由子进程自己抢锁**（`_acquire_auto_sync_lock_wait`）。
-         早先是「父进程抢锁、把 token 交给子进程」，可锁里记的是**父进程** pid，而调用方
-         典型形状是一次 CLI 调用——派生子进程后立刻退出，下一个调用者据此把这条锁判成
-         「已死」并抢走，两个 `git push` 并行（实测：持锁子进程仍在跑时抢锁成功）。
-         中间试过「派生后把持有者 pid 改写成子进程」，但 Popen 与改写之间的窗口、以及
-         环境里残留/伪造 AUTO_SYNC_TOKEN 的路径都能绕过锁。现在父进程**完全不碰锁**：
-         锁只由真正干活的子进程创建与释放，「锁里那个 pid 死没死」与「有没有人在上传」
-         永远指向同一个进程，也不再有任何需要父进程归还的锁。
+    只检查本机配置和本地 Git 远端绑定，不连接远端。隔离或未配置时不派生。
+    实际执行者自行获取锁，避免父进程提前退出影响其他同步任务。
     """
     log = None
     try:
-        # 隔离信号一个都不能漏：漏一个就把测试数据写进真私有库并推上 GitHub。
-        # REGISTRY_DIR 尤其危险 —— _test_registry.py 只隔离它，却会真跑 route。
-        # 这五个都是**路径型**变量：非空即代表被隔离。
-        for env in ("AUTO_SKILLS_DB_ISOLATE", "AUTO_SKILLS_STATS_DIR",
-                    "AUTO_SKILLS_JOURNAL_DIR", "AUTO_SKILLS_REGISTRY_DIR",
-                    "AUTO_SKILLS_MEMORY_DIR"):
-            if (os.environ.get(env) or "").strip():
-                return False
-        # SYNC_DISABLE 是**开关型**变量，必须按真值判、不能按「非空即真」：
-        # 显式写 `AUTO_SKILLS_SYNC_DISABLE=0`（或 false/off）的意思是「明确没禁用」，
-        # 当成禁用等于让一个 false 静默关掉上传，事后完全看不出为什么没同步。
-        if str(os.environ.get("AUTO_SKILLS_SYNC_DISABLE") or "").strip().lower() in (
-                "1", "true", "yes", "on", "y"):
+        if _auto_disabled():
+            return False
+        _require_sync_entry()
+        if not policy.load_scope(EVOLUTION_DIR).auto_push:
             return False
         _bg_url, _bg_state = _probe_private_remote()
         if _bg_state == "error":
@@ -1868,7 +1522,7 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
             # 日志与 stderr 两处都要留：日志给人事后查，stderr 给本轮调用方当场看见
             # （stdout 是调用方的 JSON 契约，不能碰）。
             try:
-                with open(EVOLUTION_DIR / "sync_auto.log", "a", encoding="utf-8") as _lg:
+                with _open_auto_log() as _lg:
                     _lg.write("[!] 无法读取私有远端配置，本轮未派生上传（%s）\n"
                              % datetime.now().isoformat(timespec="seconds"))
             except Exception:
@@ -1886,7 +1540,7 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
             "stdout": subprocess.DEVNULL,
             "close_fds": True,
         }
-        log = open(EVOLUTION_DIR / "sync_auto.log", "a", encoding="utf-8")
+        log = _open_auto_log()
         kwargs["stderr"] = log
         kwargs["env"] = dict(os.environ)
         if os.name == "nt":
@@ -1911,29 +1565,273 @@ def auto_sync_private_evolution(reason: str = "invoke") -> bool:
                 pass
 
 
-def print_status():
-    ensure_private_git_repo()
-    remote = get_private_remote_url()
-    code, head, _ = run_git_cmd(["rev-parse", "--short", "HEAD"], EVOLUTION_DIR)
-    code, st, _ = _status_porcelain(memory_sync_enabled(), short=True)
+_ROOT_HINT = "请核对私有目录或从源码目录运行 wizard_setup.py --check-deploy，检查快照与链接。"
+_GIT_READ_HINT = ("无法核对本地 Git 状态。请在私有库中运行 git --no-optional-locks status --short，"
+                  "核对仓库、权限及索引后重试。")
+_POLICY_HINTS = {
+    "git-unavailable": "请检查 git --version 和本机 Git 的可用性，再重试只读检查。",
+    "git-link": "仓库元数据目录是链接。请核对私有库来源与部署，保留现有文件。",
+    "repository-unreadable": "无法读取仓库元数据。请核对本机 Git 文件和目录权限。",
+    "wrong-repository": "请在私有目录运行 git rev-parse --show-toplevel，确认仓库根就是此目录。",
+    "git-rev-parse-failed": _GIT_READ_HINT,
+    "git-ls-files-failed": _GIT_READ_HINT,
+    "git-status-failed": _GIT_READ_HINT,
+    "incomplete-git-output": _GIT_READ_HINT,
+    "invalid-git-status": _GIT_READ_HINT,
+    "unexpected-git-status": _GIT_READ_HINT,
+    "missing-branch-state": _GIT_READ_HINT,
+    "invalid-git-path": "Git 文件清单含非 UTF-8 路径。请在本机核对路径编码，保留原件。",
+    "local-copy": "当前是独立副本，仅保留本机内容。请从源码或已核实的分发快照运行同步。",
+    "deployment-unavailable": _ROOT_HINT,
+    "deployment-unverified": _ROOT_HINT,
+    "evolution-link": _ROOT_HINT,
+    "evolution-parent-link": _ROOT_HINT,
+    "evolution-not-directory": _ROOT_HINT,
+    "evolution-unavailable": _ROOT_HINT,
+    "invalid-snapshot": _ROOT_HINT,
+    "selected": "文件符合当前规则且有未暂存改动。用 --plan 核对整体计划。",
+    "clean": "已跟踪且内容符合规则。文件没有改动，本次不重复提交。",
+    "deletion": "已跟踪文件的删除符合当前规则。同步前请确认删除符合预期。",
+    "missing": "没有找到文件或已跟踪的删除记录。请核对私有目录内的相对路径。",
+    "invalid-path": "请给出私有目录内的单个相对路径，例如 PROJECT.md。",
+    "path-mismatch": "请核对文件名大小写和目录层级，须与 Git 记录一致。",
+    "no-repository": "此路径类型可以检查。本机尚未初始化私有仓库，本次未创建任何文件。",
+    "ignored": "文件被本机 Git 忽略。请核对 .gitignore 和本地排除规则。",
+    "memory-filter-pending": "本机仍有旧版记忆排除块。当前预览可能少算未跟踪的记忆文件。"
+                             "执行 agent_memory.py config --set sync.enabled=true 刷新，再运行 --plan。",
+    "memory-filter-unavailable": "无法核对本机记忆排除块，请检查 .git/info/exclude 及其读取权限。",
+    "user-staged": "已由用户暂存，程序保留当前选择。请先完成本次手动提交或另行处理暂存。",
+    "conflict": "此文件存在合并冲突，请先手动解决。",
+    "local-config": "配置文件只留在本机。请在其他设备上单独配置。",
+    "local-registry": "项目目录映射只留本机。可在目标项目中用 project_registry.py show 查阅本机登记。",
+    "local-memory-index": ("记忆项目路径表只留在本机。换机后可用 agent_memory.py projects 确认项目 ID，"
+                           "在项目目录运行 agent_memory.py bind . --id ID 关联原有记忆和归档。"),
+    "legacy-registry-path": ("旧登记含本机定位。先运行 project_registry.py migrate-paths 查看 PID，"
+                             "确认后用 project_registry.py migrate-paths --pid PID --apply 新建可携带摘要。"
+                             "旧文件与 Git 历史保留。"),
+    "local-private": "凭据和私密目录始终排除。已有文件、暂存和历史保持原状。",
+    "local-knowledge": "仅已批准的正式条目可以同步。草稿、决策、索引与向量只留在本机。",
+    "knowledge-off": "请先核对审批结果。需要共享时再显式启用 knowledge.sync_approved。",
+    "knowledge-busy": "知识审核正在进行。请等审核或撤回完成后重新预览，再重试。",
+    "knowledge-lock-unavailable": "无法锁定审批记录。请确认知识模块可用及知识目录正常，再重试。",
+    "not-approved": "条目内容或标识未通过审批校验。请用知识库工具复核条目。",
+    "withdrawn": ("该条目已有撤回或拒绝标记。请运行 python scripts/auto_router.py kb audit "
+                  "--project 项目标识 --json 核对本机审批状态，保留原记录。"),
+    "approval-changed": ("待推历史包含已变更或不再批准的知识版本。请核对当前审批、工作区、"
+                         "暂存区及尚未发布的每个提交。旧正文仍在历史中，自动推送已暂停。"),
+    "memory-off": "记忆同步尚未启用。确认有跨设备需求后再设置 memory/config.yaml 的 sync.enabled。",
+    "registry-off": "本机已关闭项目登记同步。请核对 private_sync.sync_registry。",
+    "journal-off": "本机已关闭回执同步。请核对 private_sync.sync_journal。",
+    "stats-off": "本机已关闭统计同步。请核对 private_sync.sync_stats。",
+    "handoffs-off": "交接摘要默认只留本机。需要共享时再启用 private_sync.sync_handoffs。",
+    "handoff-artifact": "只有 handoffs 目录下的单层 Markdown 摘要可选。资料包与附件只留本机。",
+    "local-journal": "操作明细与笔记只留本机。可用 op_journal.py --tail 查阅。",
+    "legacy-journal": "旧版操作日志保留原位。可用 op_journal.py --tail 查询。",
+    "journal-format": "新版回执只接受固定格式的结构化事件。请保留原件并核对写入来源。",
+    "runtime": "运行状态、缓存、临时文件与备份只留本机。",
+    "derived-cache": "派生缓存留在本机，其他设备按需重建。",
+    "generated-index": "自动生成的工具索引只留本机，请检查对应技能文件。",
+    "timeline-local": ("时间线包含仅限本机的内容或已关闭同步的数据源。请先备份手动编辑，"
+                       "再运行 python scripts/private_repo.py timeline --for-sync 重建并用 "
+                       "python scripts/sync_evolution.py --plan 预演。"),
+    "link": "只允许单一普通文件。请检查链接、目录联接或重复硬链接。",
+    "raw-prompt": "包含原始输入或对话。请另写必要的摘要，保留原件在本机。",
+    "local-path": "检测到本机工作目录或个人主目录。请在共享副本中改用项目内的相对位置或不含本机定位的摘要。",
+    "personal-contact": "检测到个人联系信息。请把原件保留在本机，在共享副本中用称谓代替具体地址。",
+    "sensitive": "内容需要脱敏。请先核对并清理准备共享的副本。",
+    "diagnostic": "诊断明细不参与同步。请另写不含原始日志的结论。",
+    "binary": "只接受 UTF-8 文本，二进制附件请留在本机。",
+    "invalid-record": "无法解析结构化记录。请核对格式和重复字段，不要覆盖原件。",
+    "invalid-portable": "摘要字段或项目标识与原登记不一致。请保留副本并用 project_registry.py migrate-paths 核对。",
+    "validator-missing": "请安装完整脚本和 requirements.txt 中的依赖，再次检查。",
+    "validator-error": "审批校验未完成。请保留原件，用当前版本的知识库工具复核条目和依赖。",
+    "validation-error": "内容检查未完成。请核对脚本版本和依赖，保留原件再重试。",
+    "decision-unreadable": "无法核对审批决定。请检查本机审核记录及目录权限，再复核条目。",
+    "file-changed": "检查期间文件发生变化。请等待写入完成并重新预览。",
+    "oversize": "文件超过检查上限。请先按文件类型归档或拆分。",
+    "oversize-record": "单行内容超过检查上限。请整理成较短的可核对记录。",
+    "unreadable": "文件不可读，请核对访问权限后重试。",
+    "config-dependency": "请用当前 Python 安装 requirements.txt 中的依赖后重试。",
+    "config-invalid": "请核对本机配置的分组、重复键与布尔开关。配置未修改。",
+    "config-link": "本机配置必须为独立普通文件。请核对配置位置及链接，保留原件。",
+    "config-unreadable": "无法读取本机配置。请核对读取权限和 UTF-8 编码后重试。",
+    "memory-directory": "记忆目录与当前私有库不一致。请核对 AUTO_SKILLS_MEMORY_DIR 指向。",
+    "memory-config-location": "记忆配置位置异常。请确认其为独立普通文件，检查链接和目录权限。",
+    "memory-config-unreadable": "无法读取记忆配置。请检查目录权限和 UTF-8 编码。",
+    "memory-config-invalid": "记忆配置无效。请核对重复键和 sync.enabled，使用明确的 true 或 false。",
+    "memory-module-unavailable": "无法加载记忆模块。请核对脚本版本及依赖后重试。",
+    "not-allowed": "路径未列入同步范围。请核对目录、文件名和扩展名。",
+}
 
-    cs_dir = EVOLUTION_DIR / "custom_skills"
-    custom_skills = [d.name for d in cs_dir.iterdir() if d.is_dir() and not d.name.startswith(".")] if cs_dir.exists() else []
 
-    print("\n" + "=" * 70)
-    print("🧬 auto-skills 用户个人私有进化 Git 仓库状态")
-    print("=" * 70)
-    print(f"- 本地私有目录 : {EVOLUTION_DIR}")
-    print(f"- 当前分支版本 : main ({head or '初始'})")
-    print(f"- 私有远端仓库 : {remote_display(remote) or '<未配置私有远端 (仅本地跟踪)>'}")
-    print(f"- 自定义技能数 : {len(custom_skills)} 个 ({', '.join(custom_skills) or '暂无'})")
-    print(f"- 待暂存/改动  : {len(st.splitlines()) if st.strip() else 0} 处改动")
-    print("=" * 70)
-    print("💡 常用命令：")
-    print("  - 绑定私有库: python scripts/sync_evolution.py --set-remote 'git@github.com:user/my-skills.git'")
-    print("  - 拉取私有库: python scripts/sync_evolution.py --pull")
-    print("  - 一键提交推送: python scripts/sync_evolution.py -m '同步新增的私有技能与笔记'")
-    print("  - 状态查验: python scripts/sync_evolution.py --status\n")
+_SCOPE_HINTS = {
+    "memory": ("请核对记忆目录、文件名大小写和日期格式。项目内仅接受 MEMORY.md、KEY.md 及对应归档。"
+               "手写说明及其它附件保留本机。"),
+    "custom_skills": ("每个私有技能仅纳入 SKILL.md、README.md、LICENSE、references 下的 Markdown"
+                      " 和 scripts 下的 py、js、mjs、ts、sh、ps1 文件。请核对相对层级和扩展名。"),
+    "registry": "请核对项目登记工具生成的主机记录、项目分片和索引名。手写说明及附件只保留在本机。",
+    "profile": "仅审核用户主动维护的 user_habits.yaml 偏好设置。请核对文件名和大小写。",
+    "stats": "仅审核由工具生成的按主机分开的调用统计。请核对文件名与扩展名。",
+    "journal": "仅审核版本化的操作摘要。请用 op_journal.py --paths 核对本机日志与回执位置。",
+}
+
+
+def print_explanation(relative: str, json_output=False) -> int:
+    """只读解释单项范围，不回显正文、路径、凭据或远端地址。"""
+    memory_issue = ""
+
+    def read_memory_setting():
+        nonlocal memory_issue
+        enabled, memory_issue = _memory_sync_status()
+        return enabled
+
+    try:
+        _validate_entry()
+        report = policy.explain(EVOLUTION_DIR, relative, memory_enabled=read_memory_setting)
+        report["ok"] = True
+        reason = report["reason"]
+    except policy.PolicyError as exc:
+        reason = str(exc)
+        report = {"ok": False, "error": reason, "remote_checked": False}
+    report["hint"] = _POLICY_HINTS.get(reason, "无法确认此文件的入库状态。请核对本机配置与 Git 状态。")
+    if reason == "not-allowed":
+        category = relative.replace("\\", "/").removeprefix("./").split("/", 1)[0]
+        report["hint"] = _SCOPE_HINTS.get(category, report["hint"])
+    if report.get("history_scope") == "approved-path":
+        # selected 只说明工作区资格。单条历史不能替代整个仓库的推拉审核。
+        if report["history_reasons"]:
+            blocker = next(iter(report["history_reasons"]))
+            detail = "待推历史受阻（%s），整仓同步将暂停。" % blocker
+        elif report["incoming_reasons"]:
+            blocker = next(iter(report["incoming_reasons"]))
+            detail = "待收历史受阻（%s），整仓快进将暂停。" % blocker
+        elif report["incoming_changes"]:
+            detail = "本机记录的待收历史包含此项。"
+        elif report["history_changes"]:
+            detail = "本机待推历史包含此项。"
+        else:
+            detail = "本机没有记录到此项的待收或待推变更。"
+        report["history_hint"] = detail + "仅核对此项的本地引用，未连接远端。请用 --plan 检查整仓。"
+    if memory_issue:
+        report["memory_issue"] = memory_issue
+        report["hint"] = ("" if reason == "memory-off" else report["hint"] + " ") + _POLICY_HINTS[memory_issue]
+    if json_output:
+        print(json.dumps(report, ensure_ascii=False, sort_keys=True))
+    else:
+        print(f"[{reason}] {report['hint']}", file=sys.stdout if report["ok"] else sys.stderr)
+        if report.get("history_hint"):
+            print(report["history_hint"])
+        if report.get("tracked") and not report.get("selected") and reason != "clean":
+            print("此项已被 Git 跟踪。同步策略不撤销跟踪，也不修改暂存和历史。")
+    return 0 if report["ok"] else 1
+
+
+def print_status(json_output=False) -> int:
+    """只读：不建库、不写忽略规则、不刷新索引、不连接远端。"""
+    try:
+        _validate_entry()
+        enabled, memory_issue = _memory_sync_status()
+        scope = policy.load_scope(EVOLUTION_DIR, memory=enabled)
+        status = policy.preview(EVOLUTION_DIR, scope)
+        if memory_issue:
+            status["memory_issue"] = memory_issue
+        if status["repository"]:
+            _, remote_state = _probe_private_remote()
+            if remote_state == "error":
+                raise policy.PolicyError("remote-config-error")
+            status["remote_configured"] = remote_state == "configured"
+        else:
+            status["remote_configured"] = False
+        status["remote_issue"] = ""
+        if status["remote_configured"]:
+            try:
+                policy._origin(EVOLUTION_DIR)
+            except policy.PolicyError as exc:
+                status["remote_issue"] = str(exc)
+        status["deployment_issue"] = policy.outbound_issue()
+        status["auto_lock_present"] = os.path.lexists(EVOLUTION_DIR / AUTO_SYNC_LOCK)
+        status["auto_ready"] = bool(status["auto_push"] and status["remote_configured"]
+                                    and not status["deployment_issue"]
+                                    and not status["remote_issue"] and not status["operation_pending"]
+                                    and status["branch_main"] and not status["conflicts"]
+                                    and not status["history_blocked"] and not status["incoming_commits"]
+                                    and not _auto_disabled())
+    except policy.PolicyError as exc:
+        if json_output:
+            print(json.dumps({"ok": False, "error": str(exc), "remote_checked": False,
+                              "hint": _POLICY_HINTS.get(str(exc), _GIT_READ_HINT)}, ensure_ascii=False))
+        else:
+            print("[!] 无法读取私库计划（%s）" % exc, file=sys.stderr)
+            print(_POLICY_HINTS.get(str(exc), _GIT_READ_HINT), file=sys.stderr)
+        return 1
+    if json_output:
+        print(json.dumps(dict(status, ok=True), ensure_ascii=False, sort_keys=True))
+        return 0
+    if status["deployment_issue"]:
+        print(_POLICY_HINTS[status["deployment_issue"]])
+    if not status["repository"]:
+        print("本机尚未初始化私有仓库，本次查询未创建文件。")
+        return 0
+    print("私有库同步预览（仅查看本地状态）")
+    print("  分支 %s，远端%s。" % ("main" if status["branch_main"] else "非 main",
+          "已配置" if status["remote_configured"] else "未配置"))
+    print("  待提交 %(selected)d 项，含删除 %(deletions)d 项。留在本机 %(excluded)d 项，"
+          "其中已暂存 %(prestaged)d 项。" % status)
+    if status["categories"]:
+        print("  本轮选中分组  " + "、".join("%s %d" % x for x in sorted(status["categories"].items())))
+    groups = "、".join("%s %d" % x for x in sorted(status["tracked_categories"].items()))
+    print("  符合范围的已跟踪路径 %d 项%s。此处按路径、类型和撤回标记统计，未逐项审核正文。"
+          % (status["tracked_in_scope"], "（" + groups + "）" if groups else ""))
+    print("  已跟踪且受排除规则保护 %(tracked_excluded)d 项，未撤销跟踪，未清理历史。" % status)
+    print("  本机跟踪记录显示待推 %(pending_commits)d 个提交，待收 %(incoming_commits)d 个提交。"
+          "本次未访问远端。" % status)
+    for key, title in (("reasons", "排除原因"), ("tracked_reasons", "已跟踪排除原因"),
+                       ("history_reasons", "待推历史暂停原因"), ("incoming_reasons", "待收历史暂停原因")):
+        if status.get(key):
+            print("  %s  " % title + "、".join("%s %d" % x for x in sorted(status[key].items())))
+    if status["history_blocked"]:
+        print("  暂停自动推送。请先核实本地未发布历史和远端分支，程序未重写提交。")
+    if status["incoming_blocked"]:
+        print("  远端历史有不符合本机策略的内容，快进已暂停。请在来源端核对相应类别，保留本机原件。")
+    elif status["incoming_commits"]:
+        print("  本机落后。核对本地改动后，可运行 sync_evolution.py --pull 显式快进。")
+    reasons = set().union(*(status.get(k, {}) for k in
+                            ("reasons", "tracked_reasons", "history_reasons", "incoming_reasons")))
+    if status.get("memory_issue"):
+        print("  " + _POLICY_HINTS[status["memory_issue"]])
+    if status.get("memory_filter_issue"):
+        print("  " + _POLICY_HINTS[status["memory_filter_issue"]])
+    if "local-memory-index" in reasons:
+        print("  " + _POLICY_HINTS["local-memory-index"])
+    if "approval-changed" in reasons:
+        print("  " + _POLICY_HINTS["approval-changed"])
+    if "withdrawn" in reasons:
+        print("  " + _POLICY_HINTS["withdrawn"])
+    if "legacy-registry-path" in reasons:
+        print("  " + _POLICY_HINTS["legacy-registry-path"])
+    if "timeline-local" in reasons:
+        print("  " + _POLICY_HINTS["timeline-local"])
+    if "personal-contact" in reasons:
+        print("  " + _POLICY_HINTS["personal-contact"])
+    if "local-path" in reasons:
+        print("  含本机定位的内容已保留在本机。可用 --explain 相对路径 核对单项规则。")
+    if "legacy-journal" in reasons:
+        print("  旧版操作日志保留原位，使用 op_journal.py --tail 查询。后续结构化回执仅写入 v1。")
+    if "journal-format" in reasons:
+        print("  结构化日志含不符合格式的记录。用 op_journal.py --paths 确认本机详情与回执位置。")
+    if "remote-diverged" in reasons:
+        print("  分支已分歧。请核对双方改动后手工整合，不会自动变基、清空暂存或覆盖历史。")
+    if status["remote_issue"]:
+        print("  私有远端配置不符合单一目标要求（%s），不会自动推送。" % status["remote_issue"])
+    if status["auto_lock_present"]:
+        print("  检测到自动同步锁。若持续存在，" + _AUTO_LOCK_HINT)
+    if status["operation_pending"] or status["conflicts"] or not status["branch_main"]:
+        print("  当前分支、冲突或未完成的 Git 操作尚不允许自动提交。")
+    if not status["auto_push"]:
+        print("  本机已关闭自动同步。")
+    elif _auto_disabled():
+        print("  当前环境暂停自动同步。")
+    return 0
 
 
 # --auto 的唯一结论来源：由 sync_private_evolution 在各出口显式写下，
@@ -1962,38 +1860,58 @@ def _first_reason(text: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="auto-skills 用户个人私有进化仓库自动同步与 Git 推送引擎")
-    parser.add_argument("--status", action="store_true", help="查看私有进化仓库状态与远端配置")
-    parser.add_argument("--pull", action="store_true", help="从私有远端拉取最新技能与配置（多端回收）")
-    parser.add_argument("--set-remote", help="设置或更新私有 Git 远端仓库 URL (可传 '' 清除)")
-    parser.add_argument("-m", "--message", default="chore: sync user private evolution assets", help="提交信息")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--status", "--plan", action="store_true", help="只读查看同步范围及排除原因")
+    action.add_argument("--explain", metavar="RELATIVE/PATH", help="只读解释单个私有库相对路径的入库规则")
+    parser.add_argument("--json", action="store_true", help="以 JSON 输出同步预览或单项说明")
+    action.add_argument("--pull", action="store_true", help="审核远端新增提交并尝试快进本地 main")
+    action.add_argument("--set-remote", help="设置私有 Git 远端，传空字符串清除")
+    parser.add_argument("-m", "--message", help="提交信息")
     parser.add_argument("--no-notify", action="store_true", help="不发送多渠道广播通知")
-    parser.add_argument("--auto", action="store_true",
+    action.add_argument("--auto", action="store_true",
                         help="内部：每轮调用后的静默上传（不打印不通知，结束释放锁）")
 
     args = parser.parse_args()
 
+    if args.explain is not None:
+        if args.message is not None or args.no_notify:
+            parser.error("--explain 仅支持相对路径和 --json")
+        sys.exit(print_explanation(args.explain, json_output=args.json))
+    if args.json and not args.status:
+        parser.error("--json 需配合 --status、--plan 或 --explain 使用")
+    if args.message is None:
+        args.message = "chore: sync user private evolution assets"
     if args.set_remote is not None:
-        set_private_remote_url(args.set_remote)
-        sys.exit(0)
+        sys.exit(0 if set_private_remote_url(args.set_remote) else 1)
 
     if args.status:
-        print_status()
-        sys.exit(0)
+        sys.exit(print_status(json_output=args.json))
 
     if args.pull:
         ok = pull_private_evolution()
         sys.exit(0 if ok else 1)
 
     if args.auto:
+        if _auto_disabled():
+            print("[auto] 自动同步已关闭或当前为隔离环境，本轮跳过", file=sys.stderr)
+            sys.exit(0)
         # 每轮调用后的静默上传：失败只留痕，绝不打断调用方；无论成败都要放锁，
         # 而且只放自己那把（token 校验），否则超时退出的旧进程会删掉新进程的锁。
         #
         # 锁**只在这里拿**：不读环境里的 token。早先父进程抢锁再把 token 通过环境交给
         # 子进程，于是 `AUTO_SYNC_TOKEN=bogus python sync_evolution.py --auto` 就能完全
         # 跳过抢锁直接推送（独立复查指出），而残留的旧 token 也会造成同样的无锁并发。
+        try:
+            _require_sync_entry()
+        except policy.PolicyError:
+            print("[auto] 无法确认私有目录，本轮跳过", file=sys.stderr)
+            sys.exit(0)
+        if not EVOLUTION_DIR.is_dir():
+            print("[auto] 私有目录未初始化，本轮跳过", file=sys.stderr)
+            sys.exit(0)
         token = _acquire_auto_sync_lock_wait()
         if not token:
-            print("[auto] 本轮跳过：等锁超时，未上传（数据仍在工作区）",
+            print("[auto] 本轮跳过。等锁超时，数据仍在工作区。" + _AUTO_LOCK_HINT,
                   file=sys.stderr, flush=True)
             sys.exit(0)
         try:
@@ -2013,7 +1931,7 @@ def main():
                 # 原样漏进日志，再被汇总成一句错的「推送失败」。
                 with contextlib.redirect_stdout(_buf), contextlib.redirect_stderr(_errbuf):
                     _ok = sync_private_evolution(
-                        message="chore: auto sync after invoke", notify=False)
+                        message="chore: auto sync after invoke", notify=False, auto=True)
             except Exception as _e:
                 _r = _first_reason(_errbuf.getvalue())
                 print("[auto] 本轮失败：同步异常 %s%s"
@@ -2037,4 +1955,7 @@ def main():
 
 
 if __name__ == "__main__":
+    json_output = ("--json" in sys.argv[1:]) and not any(
+        flag in sys.argv[1:] for flag in ("-h", "--help"))
+    configure_cli_streams(json_output=json_output)
     main()

@@ -19,33 +19,65 @@ experience_mining.py — auto-skills 数据库历史工具链调用与经验挖�
     python scripts/experience_mining.py --top-tools
 """
 
-import os
 import sys
-import json
+import os
 import argparse
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, List, Any
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
-try:
+if __package__:
+    from . import config_manager, db_sync
+    from .runtime_io import configure_cli_streams
+else:
+    if str(SCRIPT_DIR) not in sys.path and not any(
+            isinstance(entry, str) and Path(os.path.abspath(entry)) == SCRIPT_DIR for entry in sys.path):
+        sys.path.insert(0, str(SCRIPT_DIR))
+    import config_manager
     import db_sync
-except ImportError:
-    sys.path.insert(0, str(SCRIPT_DIR))
-    import db_sync
+    from runtime_io import configure_cli_streams
 
 
-def search_experience_by_query(query: str, limit: int = 5) -> List[Dict[str, Any]]:
-    """根据任务或问题关键词从 tool_execution_traces 检索历史经验"""
+class _Unavailable(Exception):
+    """停用或尚无本地数据，此时无需建库。"""
+
+
+@config_manager.read_only_config()
+def _read_rows(sql: str, params: tuple) -> list:
+    """沿用状态检查的专用只读连接，绕过建库、补表、重放暂存和更新熔断状态。"""
+    if not db_sync.is_db_enabled():
+        raise _Unavailable("数据库已停用，未执行查询。")
+    sqlite_file = db_sync._probe_sqlite_path()
+    if sqlite_file is not None:
+        if not sqlite_file.exists():
+            raise _Unavailable("SQLite 库尚未创建，未执行查询。")
+        # 只读 SQLite 连接使用原生游标，不走写入连接的占位符和方言适配器。
+        sql = sql.replace("DATE_SUB(NOW(), INTERVAL %s DAY)", "datetime('now', '-' || ? || ' days')")
+        sql = sql.replace("%s", "?")
+    with closing(db_sync._get_db_connection_raw(read_only=True)) as conn, closing(conn.cursor()) as cur:
+        cur.execute(sql, params)
+        return cur.fetchall()
+
+
+def _diagnostic(exc: Exception) -> int:
+    if isinstance(exc, _Unavailable):
+        print(f"[SKIP] {exc}", file=sys.stderr)
+        return 0
+    print(f"[ERROR] 经验查询失败（{type(exc).__name__}），请用 db --doctor 检查连接与数据表。",
+          file=sys.stderr)
+    return 1
+
+
+def search_experience_by_query(query: str, limit: int = 5, *, strict: bool = False) -> List[Dict[str, Any]]:
+    """默认兼容既有调用方，CLI 严格区分查询失败和空结果。"""
     try:
-        conn = db_sync.get_db_connection()
-        cur = conn.cursor()
-        # 匹配 query 或 lessons_learned
+        if limit < 1:
+            raise ValueError("limit 必须为正整数")
         kw = f"%{query.strip()}%"
         sql = """
         SELECT `trace_id`, `task_id`, `user_query`, `stage`, `skill_name`, `tool_name`,
@@ -55,9 +87,7 @@ def search_experience_by_query(query: str, limit: int = 5) -> List[Dict[str, Any
         ORDER BY `id` DESC
         LIMIT %s;
         """
-        cur.execute(sql, (kw, kw, kw, limit))
-        rows = cur.fetchall()
-        conn.close()
+        rows = _read_rows(sql, (kw, kw, kw, limit))
 
         results = []
         for r in rows:
@@ -74,15 +104,15 @@ def search_experience_by_query(query: str, limit: int = 5) -> List[Dict[str, Any
                 "created_at": str(r[9])
             })
         return results
-    except Exception as e:
-        print(f"[!] 经验检索提示: {e}")
+    except Exception as exc:
+        if strict:
+            raise
+        _diagnostic(exc)
         return []
 
 
-def print_top_tools_stats(days: int = 30):
+def print_top_tools_stats(days: int = 30, *, strict: bool = False):
     try:
-        conn = db_sync.get_db_connection()
-        cur = conn.cursor()
         sql = """
         SELECT `skill_name`, `tool_name`, COUNT(*) as total_calls,
                SUM(CASE WHEN `status`='SUCCESS' THEN 1 ELSE 0 END) as success_calls,
@@ -90,12 +120,10 @@ def print_top_tools_stats(days: int = 30):
         FROM `tool_execution_traces`
         WHERE `created_at` >= DATE_SUB(NOW(), INTERVAL %s DAY)
         GROUP BY `skill_name`, `tool_name`
-        ORDER BY total_calls DESC
+        ORDER BY total_calls DESC, skill_name, tool_name
         LIMIT 15;
         """
-        cur.execute(sql, (days,))
-        rows = cur.fetchall()
-        conn.close()
+        rows = _read_rows(sql, (days,))
 
         print("\n" + "=" * 75)
         print(f"📈 过去 {days} 天工具链调用频次与成功率统计看板")
@@ -104,16 +132,18 @@ def print_top_tools_stats(days: int = 30):
         print("-" * 75)
         if not rows:
             print("暂无调用记录。")
-        for r in rows:
-            rate = f"{(r[3]/r[2]*100):.1f}%" if r[2] > 0 else "N/A"
-            avg_t = f"{float(r[4]):.1f}" if r[4] is not None else "0"
-            print(f"{r[0]:<20} | {r[1]:<18} | {r[2]:<8} | {rate:<8} | {avg_t}")
+        for skill, tool, total, success, average in rows:
+            rate = f"{success / total * 100:.1f}%" if total else "N/A"
+            avg_t = f"{float(average):.1f}" if average is not None else "0"
+            print(f"{skill or '-':<20} | {tool or '-':<18} | {total:<8} | {rate:<8} | {avg_t}")
         print("=" * 75 + "\n")
-    except Exception as e:
-        print(f"[!] 获取统计失败: {e}")
+    except Exception as exc:
+        if strict:
+            raise
+        _diagnostic(exc)
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser(description="auto-skills 历史工具链经验检索与挖掘引擎")
     parser.add_argument("query", nargs="*", help="检索关键词（如问题现象、模块名或技术特征）")
     parser.add_argument("--top-tools", action="store_true", help="查看最近30天高频工具与成功率统计")
@@ -121,17 +151,18 @@ def main():
 
     args = parser.parse_args()
 
-    if args.top_tools:
-        print_top_tools_stats()
-        sys.exit(0)
-
-    if not args.query:
-        parser.print_help()
-        sys.exit(0)
-
-    q = " ".join(args.query)
-    print(f"\n[*] 正在云端经验数据库中检索类似问题: '{q}' ...")
-    exp_list = search_experience_by_query(q, limit=args.limit)
+    if args.limit < 1:
+        parser.error("--limit 必须为正整数")
+    try:
+        if args.top_tools:
+            print_top_tools_stats(strict=True)
+            return 0
+        if not args.query:
+            parser.print_help()
+            return 0
+        exp_list = search_experience_by_query(" ".join(args.query), limit=args.limit, strict=True)
+    except Exception as exc:
+        return _diagnostic(exc)
 
     if not exp_list:
         print("⚪ 未检索到相关的历史工具调用经验。")
@@ -144,7 +175,9 @@ def main():
             print(f"  • 执行结果 : {item['status']} | 摘要: {item['output_summary']}")
             if item['lessons_learned']:
                 print(f"  💡 【经验避坑】: {item['lessons_learned']}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    configure_cli_streams()
+    sys.exit(main())

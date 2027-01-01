@@ -4,9 +4,7 @@
 
 为什么需要它：仓库里所有落库相关回归（_test_isolation / _test_conn_reuse /
 _test_cli_smoke / _test_concurrent_claim / _test_failover）都靠环境变量或改写
-隔离副本把 enabled **强置为 True**，而 _test_registry 的 [15] 段在停用态下直接
-"跳过并报 PASS"。也就是说「关闭落库」这个**实际生产状态**此前零覆盖——它的
-回归全靠人工眼看，而人工眼看漏过两处：
+隔离副本把 enabled 强置为 True。这里单独验证关闭落库的两个边界。
 
   1. _import_refs_raw 没有流开关 → --import-refs 抛 DatabaseUnavailable，被外层
      except 捕获后既刷 db_sync_errors.log，又往待补传队列塞一条永远补不出去的
@@ -29,6 +27,7 @@ _dead_file / _state_dir）取，绝不硬编码 `<state>/pending.jsonl`——真
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -58,6 +57,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="as-disabled-"))
     state = work / "state"
     state.mkdir(parents=True, exist_ok=True)
+    _real_err = SCRIPT_DIR.parent / ".evolution" / "db_sync_errors.log"
+    _real_before = _real_err.read_bytes() if _real_err.exists() else None
 
     # 一个只有 references 数组的参考文献模块，让 _import_refs_raw 能走到真正
     # 落库那一步（否则它会在"找不到 references"处提前 return，测不到要害）。
@@ -68,6 +69,8 @@ def main():
 
     _orig_cfg = db_sync.db_config
     _orig_state = db_sync._state_dir
+    _claim = db_sync.record_task_claim_db
+    _done = db_sync.record_task_done_db
     try:
         # 内存补丁：不读真实 config.yaml，也不写真实 .evolution
         db_sync.db_config = lambda: {"enabled": False, "type": "mysql", "streams": {}}
@@ -96,6 +99,62 @@ def main():
         ck("六条流全部关闭",
            all(not db_sync.is_stream_enabled(s) for s in db_sync.STREAM_TABLES),
            [s for s in db_sync.STREAM_TABLES if db_sync.is_stream_enabled(s)])
+
+        print("\n[1b] 配置层读不出来 ⇒ 按停用处理（fail-closed，2026-12-17）")
+        # 真实事故：缺 pyyaml 的解释器（gcloud 自带 python 3.14）跑 nm-skills 时，
+        # load_config 只能返回默认配置（里面没有 database 段）→ db_config() 得到 {}，
+        # 旧代码 `cfg.get("enabled", True)` 把「读不到」判成「启用」，于是
+        # database.enabled=false 的机器仍真去连库：RuntimeError「未安装 pymysql」、
+        # 熔断打开、错误日志涨到 4975 行、暂存打满 2000 条后开始丢记录。
+        db_sync.db_config = lambda: {}
+        ck("空配置 ⇒ is_db_enabled() 为假（不得回落成开启）",
+           db_sync.is_db_enabled() is False)
+        ck("空配置 ⇒ 六条流全部关闭",
+           all(not db_sync.is_stream_enabled(s) for s in db_sync.STREAM_TABLES),
+           [s for s in db_sync.STREAM_TABLES if db_sync.is_stream_enabled(s)])
+
+        # 正对照：有 database 段但缺 enabled 键时仍按开启（老配置兼容，不许被本次修法连带改掉）
+        db_sync.db_config = lambda: {"type": "mysql", "host": "h", "user": "u",
+                                     "streams": {}}
+        ck("有配置段但缺 enabled 键 ⇒ 仍按开启（老配置兼容）",
+           db_sync.is_db_enabled() is True)
+
+        # 空配置下写入口必须零副作用：不建连、不记错、不进暂存
+        db_sync.db_config = lambda: {}
+        _before_spool = len(_lines(spool))
+        _before_err = err_log.read_bytes() if err_log.exists() else b""
+        ck("空配置下 record_task_claim_db 返回 False",
+           db_sync.record_task_claim_db({"task_id": "EMPTY-CFG"}, "probe-root") is False)
+        ck("空配置下 record_tool_trace_db 返回 False",
+           db_sync.record_tool_trace_db("s", "t", action="empty_cfg") is False)
+        ck("空配置下暂存未新增", len(_lines(spool)) == _before_spool,
+           (len(_lines(spool)), _before_spool))
+        _after_err = err_log.read_bytes() if err_log.exists() else b""
+        ck("空配置下错误日志未新增", _after_err == _before_err,
+           _after_err.decode("utf-8", "replace")[:120])
+
+        # 走**真实**配置层：把 yaml 摘掉（等价于缺 pyyaml），真 db_config() 必须是 {}。
+        # 必须先摘掉 AutoSkills 的隔离库环境变量：db_config() 在隔离态下**故意**短路
+        # 成「enabled=True + sqlite」，不会去读配置层——带着它跑这两条断言，测的是隔离
+        # 路径而不是「配置读不出来」，批量 sweep 里会红（2026-12-17 实测）。
+        import config_manager as _cm
+        _iso_env = os.environ.pop("AUTO_SKILLS_DB_ISOLATE", None)
+        _orig_yaml = _cm.yaml
+        db_sync.db_config = _orig_cfg
+        try:
+            _cm.yaml = None
+            _cm.invalidate_config_cache()
+            _real_cfg = db_sync.db_config()
+            _real_enabled = db_sync.is_db_enabled()
+        finally:
+            _cm.yaml = _orig_yaml
+            _cm.invalidate_config_cache()
+            if _iso_env is not None:
+                os.environ["AUTO_SKILLS_DB_ISOLATE"] = _iso_env
+        ck("缺 pyyaml 时真实 db_config() 得到空配置", _real_cfg == {}, _real_cfg)
+        ck("缺 pyyaml 时真实 is_db_enabled() 为假", _real_enabled is False)
+
+        db_sync.db_config = lambda: {"enabled": False, "type": "mysql", "streams": {}}
 
         print("\n[2] 连接层")
         raised = None
@@ -157,12 +216,12 @@ def main():
         def _fake_fail(*a, **k):
             return False
 
-        db_sync.__dict__["_fake_ok"] = _fake_ok
-        db_sync.__dict__["_fake_fail"] = _fake_fail
+        db_sync.record_task_claim_db = _fake_ok
+        db_sync.record_task_done_db = _fake_fail
         seeded2 = [
-            {"stream": "task_claim", "fn": "_fake_ok", "args": [], "kwargs": {},
+            {"stream": "task_claim", "fn": "record_task_claim_db", "args": [], "kwargs": {},
              "attempts": 4},
-            {"stream": "task_done", "fn": "_fake_fail", "args": [], "kwargs": {},
+            {"stream": "task_done", "fn": "record_task_done_db", "args": [], "kwargs": {},
              "attempts": 4},
         ]
         with open(spool, "w", encoding="utf-8") as f:
@@ -196,10 +255,10 @@ def main():
         # 修法是「停用只 keep、不计数」，因此这里把启用流放在第 51 位也必须被重放。
         db_sync.db_config = lambda: {"enabled": True, "type": "mysql",
                                      "streams": {"router_audit": False}}
-        db_sync.__dict__["_fake_ok"] = _fake_ok
-        hol = [{"stream": "router_audit", "fn": "_fake_ok", "args": [], "kwargs": {},
+        db_sync.record_task_claim_db = _fake_ok
+        hol = [{"stream": "router_audit", "fn": "record_router_audit_db", "args": [], "kwargs": {},
                 "attempts": 0} for _ in range(50)]
-        hol.append({"stream": "task_claim", "fn": "_fake_ok", "args": [], "kwargs": {},
+        hol.append({"stream": "task_claim", "fn": "record_task_claim_db", "args": [], "kwargs": {},
                     "attempts": 0})
         with open(spool, "w", encoding="utf-8") as f:
             for it in hol:
@@ -228,9 +287,9 @@ def main():
             _seen["guard"] = db_sync._REPLAY_GUARD["running"]
             return True
 
-        db_sync.__dict__["_probe_guard"] = _probe_guard
+        db_sync.record_task_claim_db = _probe_guard
         with open(spool, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"stream": "task_claim", "fn": "_probe_guard",
+            f.write(json.dumps({"stream": "task_claim", "fn": "record_task_claim_db",
                                 "args": [], "kwargs": {}, "attempts": 0},
                                ensure_ascii=False) + "\n")
         _g = db_sync.spool_replay(limit=5)
@@ -249,13 +308,18 @@ def main():
             "import sys\n"
             "sys.path.insert(0, r'%s')\n"
             "import db_sync\n"
+            "import pathlib\n"
+            "db_sync._state_dir = lambda: pathlib.Path(r'%s')\n"
             "db_sync.db_config = lambda: {'enabled': True, 'type': 'mysql', 'streams': {}}\n"
             "def _boom(*a, **k): raise RuntimeError('mock db fail')\n"
             "db_sync.get_db_connection = _boom\n"
             "db_sync.record_task_claim_db({'task_id': 'PRINT-PROBE'}, r'D:\\x')\n"
-            % str(SCRIPT_DIR), encoding="utf-8")
+            % (str(SCRIPT_DIR), str(state)), encoding="utf-8")
         _r = _sp.run([sys.executable, "-X", "utf8", str(_probe)],
                      capture_output=True, text=True, encoding="utf-8", errors="replace")
+        # 只看输出会漏掉「子进程本身崩了但 stderr 里恰好有那个词」（codex F041 / agy F28）。
+        ck("探针子进程正常退出（rc=0）", _r.returncode == 0,
+           "rc=%d %s" % (_r.returncode, (_r.stderr or "")[-160:]))
         ck("落库失败提示不在 stdout", "自动落库" not in (_r.stdout or ""),
            repr((_r.stdout or "")[:160]))
         ck("落库失败提示在 stderr", "自动落库" in (_r.stderr or ""),
@@ -264,6 +328,13 @@ def main():
         # 复原成「库停用」，让后面的 [6]/[7] 回到停用态
         db_sync.db_config = lambda: {"enabled": False, "type": "mysql", "streams": {}}
 
+        # 种一份「停用前留下 3 次失败」的健康态：停用态必须压过历史失败，
+        # 否则「已停用 + degraded」会同时出现。
+        (state / "db_health.json").write_text(
+            json.dumps({"consecutive_failures": 3,
+                        "last_error": "RuntimeError: mock db fail",
+                        "last_error_at": "2026-12-15T00:00:00"},
+                       ensure_ascii=False), encoding="utf-8")
         print('\n[6] --doctor 如实报告「停用」而不是「失败」')
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -271,16 +342,27 @@ def main():
         out = buf.getvalue()
         ck("打印了「已停用」", "已停用" in out, out[-300:])
         ck("没有把停用误报成「失败」", "实时连通性         : 失败" not in out, out[-300:])
+        ck("停用态不再报 degraded", "degraded" not in out, out[-300:])
+        ck("停用态不再报「当前仍失败」", "当前仍失败" not in out, out[-300:])
+        ck("当前状态行写明已停用",
+           "当前状态" in out and "已停用" in out.split("当前状态", 1)[1][:60], out[-300:])
 
         print("\n[7] 收尾后真实状态未被触碰")
-        ck("真实 .evolution 下无本次新增的错误日志",
-           not (SCRIPT_DIR.parent / ".evolution" / "db_sync_errors.log").exists()
-           or "DISABLED-GUARD" not in
-           (SCRIPT_DIR.parent / ".evolution" / "db_sync_errors.log").read_text(
-               encoding="utf-8", errors="replace"))
+        _real_after = _real_err.read_bytes() if _real_err.exists() else None
+        ck("真实 .evolution/db_sync_errors.log 一个字节都没变", _real_after == _real_before,
+           "before=%s after=%s" % (None if _real_before is None else len(_real_before),
+                                   None if _real_after is None else len(_real_after)))
+        _probe_log = state / "db_sync_errors.log"
+        ck("探针确实把错误日志写进了隔离目录（否则上面那条是空跑）",
+           _probe_log.exists() and "[record_task_claim_db]" in _probe_log.read_text(
+               encoding="utf-8", errors="replace") and "mock db fail" not in _probe_log.read_text(
+               encoding="utf-8", errors="replace"),
+           sorted(p.name for p in state.rglob("*") if p.is_file()))
     finally:
         db_sync.db_config = _orig_cfg
         db_sync._state_dir = _orig_state
+        db_sync.record_task_claim_db = _claim
+        db_sync.record_task_done_db = _done
 
     print()
     if FAILS:

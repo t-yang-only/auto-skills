@@ -14,12 +14,16 @@ _test_aoci_cognition.py — AOCI-CODE 项目认知索引、规模判定与治理
 8. 变异检查（破坏性测试确保判据不恒绿）。
 """
 
+import ast
+import json
 import os
+import re
+import shutil
+import subprocess
 import sys
 import tempfile
-import pathlib
-import subprocess
 from pathlib import Path
+from unittest import mock
 
 SELF_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SELF_DIR.parent
@@ -35,6 +39,192 @@ def check(name: str, ok: bool, detail: str = ""):
     (PASS if ok else FAIL).append(name)
     print("  [%s] %s%s" % ("PASS" if ok else "FAIL", name,
                            ("  —— " + str(detail)[:150]) if (detail and not ok) else ""))
+
+
+def _extended_tests():
+    print("\n=== 5. 索引边界与全量校验 ===")
+    for name in ("../outside.py", "/absolute.py", "C:/outside.py", "x/.Evolution/note.py",
+                 "x/SECRETS/session.yaml", "project/credentials.json", ".env.local.yml",
+                 ".aoci-runtime/drafts/temp.py", "agent_word/review.py", "a\nb.py", "aoci.code.txt"):
+        check(f"排除 {name!r}", not inv.is_safe_source_file(name, {".txt"}))
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        project = base / "带 空格"
+        project.mkdir()
+        main = project / " main.py"
+        main.write_text("x = 1\n\n", encoding="utf8")
+        (project / "nested").mkdir()
+        (project / "nested/.git").mkdir()
+        (project / "nested/ignored.py").write_text("n = 0\n", encoding="utf8")
+        (project / "omit").mkdir()
+        (project / "omit/ignored.py").write_text("x = 1\n", encoding="utf8")
+        (project / "file.py").write_bytes(b"abc\x00abc\n")
+        shared = base / "shared.py"
+        shared.write_text("print(1)\n", encoding="utf8")
+        try:
+            os.link(shared, project / "linked.py")
+        except OSError:
+            pass
+        try:
+            (project / "alias.py").symlink_to(shared)
+        except OSError:
+            pass
+        files, origin = inv.scan_source_files(project, extra_excludes=["omit"])
+        check("非 Git 遍历不跟入嵌套仓、排除目录及链接", origin == "walk" and set(files) <= {main, project / "file.py"} and main in files, files)
+        metrics = inv.calculate_metrics(files, project)
+        check("二进制伪装源码不贡献规模", metrics["source_files"] == 1 and metrics["code_lines"] == 1, metrics)
+        (project / ".git").write_text("gitdir: ../missing\n", encoding="utf8")
+        with mock.patch.object(inv.subprocess, "run", side_effect=FileNotFoundError):
+            files, origin = inv.scan_source_files(project)
+        check("Git 不可用时保留 unknown 避免扫入忽略文件", not files and origin == "unavailable", (files, origin))
+        (project / ".git").unlink()
+        if shutil.which("git"):
+            repo = base / "repo"
+            repo.mkdir()
+            env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE")}
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
+            git("init", "-q", "--separate-git-dir", str(base / "external-git"))
+            (repo / "src").mkdir()
+            (repo / "src/tracked.py").write_text("x=1\n", encoding="utf8")
+            git("add", "--", "src/tracked.py")
+            (repo / ".gitignore").write_text("src/tracked.py\nsrc/ignored.py\n", encoding="utf8")
+            (repo / "src/ignored.py").write_text("x=2\n", encoding="utf8")
+            extra = repo / "src/ demo.py"
+            extra.write_text("x=3\n", encoding="utf8")
+            with mock.patch.dict(os.environ, env, clear=True):
+                for root in (repo, repo / "src"):
+                    files, origin = inv.scan_source_files(root)
+                    check("Git 文件入口与子目录均尊重忽略范围 " + root.name,
+                          origin == "git" and set(files) == {extra, repo / "src/tracked.py"}, (files, origin))
+        samples = base / "自动提示"
+        samples.mkdir()
+        for i in range(90):
+            (samples / f"file-{i:03}.py").write_text("v = 1\n\npass\n", encoding="utf8")
+        (samples / "binary.py").write_bytes(b"value\x00")
+        (samples / "private.py").write_text("do_not_scan\n" * 500, encoding="utf8")
+        (samples / "omit.py").write_text("ignore\n" * 500, encoding="utf8")
+        cfg = {"scope": {"extra_excludes": ["omit.py"]}}
+        with mock.patch.object(cog, "_get_cognition_config", return_value=cfg):
+            for thresholds, expected in (
+                    ({"source_files": 7}, 7), ({"code_lines": 11}, 6),
+                    ({"source_bytes": 1, "min_files_for_bytes": 4}, 4)):
+                cfg["thresholds"] = thresholds
+                with mock.patch.object(inv, "_measure", wraps=inv._measure) as measure:
+                    hint = cog.check_project_cognition_need(samples, quick=True)
+                check("达到阈值停止读取源码 " + str(thresholds), bool(
+                    hint and hint.get("lower_bound") and hint["metrics"]["source_files"] == expected
+                    and hint["metrics"]["code_lines"] == expected * 2
+                    and expected <= measure.call_count <= expected + 1), (hint, measure.call_count))
+                full = cog.check_project_cognition_need(samples)
+                check("完整查询与提示使用相同选择规则 " + str(thresholds), bool(
+                    full and not full.get("lower_bound") and full["metrics"]["source_files"] == 90
+                    and full["metrics"]["code_lines"] == 180 and full["metrics"]["skipped_files"] == 1))
+            cfg["thresholds"] = {"source_files": 1000}
+            check("低于阈值时不建议建档", cog.check_project_cognition_need(samples, quick=True) is None)
+            cfg["thresholds"] = {"source_files": 0}
+            check("无效阈值不给出肯定提示", cog.check_project_cognition_need(samples, quick=True) is None)
+            cfg["thresholds"] = {"source_files": 3}
+            listing = b"file-000.py\x00file-000.py\x00binary.py\x00omit.py\x00private.py\x00"
+            response = subprocess.CompletedProcess([], 0, listing)
+            with mock.patch.object(inv, "_git_root", return_value=samples), \
+                    mock.patch.object(inv.subprocess, "run", return_value=response):
+                check("合并中的重复 Git 路径不重复计数", cog.check_project_cognition_need(
+                    samples, quick=True) is None)
+                response.returncode = 1
+                with mock.patch.object(inv.os, "walk") as walk:
+                    check("Git 清单失败不退回目录扫描", cog.check_project_cognition_need(
+                        samples, quick=True) is None and not walk.called)
+        cog.init_aoci_volumes(project)
+        code = project / "aoci.code.txt"
+        meta = project / "aoci.meta.txt"
+        text = code.read_text(encoding="utf8")
+        manifest = (project / "aoci.txt").read_bytes()
+        check("重复初始化不改动已有文件", not cog.init_aoci_volumes(project)["created"]
+              and (project / "aoci.txt").read_bytes() == manifest)
+        rows = [f"m{i}.py[CG5S]: F:导出测试 | R:- | A:- | S:-\n" for i in range(80)]
+        code.write_text(text + "".join(rows), encoding="utf8")
+        check("80 条结构正确的记录通过", cog.verify_cognition_assets(project)[0])
+        code.write_text(text + "".join(rows) + "not-for-diagnostics\n", encoding="utf8")
+        ok, errors = cog.verify_cognition_assets(project)
+        check("抽样范围外损坏也拦截并报告行号，不回显正文",
+              not ok and "83" in str(errors) and "not-for-diagnostics" not in str(errors), errors)
+        for corrupted in (rows[0].split(" | ")[0], rows[0] * 2, "#AOCI-CODE-VOLUME: 0"):
+            code.write_text(text + corrupted, encoding="utf8")
+            check("拒绝缺字段、重复对象或冲突卷头", not cog.verify_cognition_assets(project)[0])
+        code.write_text(text, encoding="utf8")
+        meta_text = meta.read_bytes()
+        meta.write_bytes(b"broken")
+        check("错误 Meta 标记不应通过", not cog.verify_cognition_assets(project)[0])
+        meta.unlink()
+        check("缺失元数据不应当作已初始化", not cog.is_aoci_initialized(project))
+        meta.write_bytes(meta_text)
+        with mock.patch.object(inv, "scan_source_files", side_effect=AssertionError("unexpected scan")):
+            result = cog.check_project_cognition_need(project)
+        check("已有索引时自动路由不再遍历项目源码", bool(result and result["has_cognition"]))
+        def cli(*args):
+            p = subprocess.run([sys.executable, "-B", str(SELF_DIR / "aoci_cognition.py"), *args, "--json"],
+                               cwd=project, capture_output=True, encoding="utf8", errors="replace", timeout=30)
+            try:
+                obj = json.loads(p.stdout)
+            except ValueError:
+                obj = None
+            return p.returncode, obj, p.stderr
+        rc, obj, err = cli("probe", "--root", "does-not-exist")
+        check("目录失效给出结构化失败", rc != 0 and isinstance(obj, dict) and obj.get("ok") is False and "Traceback" not in err, err)
+        rc, obj, err = cli("draft", "--root", str(project), "--output", str(code))
+        check("草稿不能覆盖正式卷", rc != 0 and code.read_text(encoding="utf8") == text and "Traceback" not in err, err)
+        out = base / "candidate.txt"
+        rc, obj, err = cli("draft", "--root", str(project), "--output", str(out))
+        check("草稿输出与 JSON 模式可组合", rc == 0 and isinstance(obj, dict) and out.is_file()
+              and "draft_content" not in obj, err)
+        out.write_text("保留已编辑的文本", encoding="utf8")
+        rc, obj, err = cli("draft", "--root", str(project), "--output", str(out))
+        check("不覆盖已编辑的草稿", rc != 0 and out.read_text(encoding="utf8") == "保留已编辑的文本")
+        other = base / "second"
+        other.mkdir()
+        rc, obj, err = cli("init", "--root", str(other), "--name", "demo\n#Volume: fake")
+        check("初始化字段禁止换行", rc != 0 and not list(other.iterdir()))
+        other = base / "third"
+        other.mkdir()
+        (other / "aoci.meta.txt").mkdir()
+        rc, obj, err = cli("init", "--root", str(other))
+        check("发现非普通卷文件时先停止，不留下半套文件", rc != 0 and len(list(other.iterdir())) == 1
+              and "Traceback" not in err)
+
+def _project_index():
+    """随项目的脚本索引须覆盖分发实际入口，不能回退到空模板。"""
+    ok, errors = cog.verify_cognition_assets(SKILL_ROOT)
+    check("随仓代码索引结构完整", ok, errors)
+    path = SKILL_ROOT / "aoci.code.txt"
+    if not ok or not path.is_file():
+        return
+    entries = {}
+    section = ""
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        if line.startswith("==="):
+            section = line[3:-3]
+        elif section == "scripts" and line.strip() and not line.startswith("#"):
+            entries[line.split("[", 1)[0]] = line
+    sources = {p.name for p in SELF_DIR.glob("*.py") if p.is_file()}
+    check("索引覆盖当前全部脚本且没有已删除脚本", set(entries) == sources,
+          sorted(set(entries).symmetric_difference(sources)))
+    check("项目脚本索引有具体职责和实际入口", bool(entries) and all(
+        "核心逻辑 | R:-" not in row and "待核实职责" not in row and " | A:-" not in row
+        for row in entries.values()))
+    missing = []
+    for name in sorted(sources & set(entries)):
+        api = entries[name].partition(" | A:")[2].partition(" | S:")[0]
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:,\s*[A-Za-z_]\w*)*", api):
+            continue
+        module = ast.parse((SELF_DIR / name).read_text(encoding="utf-8-sig"))
+        exported = {node.name for node in module.body if isinstance(
+            node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))}
+        for element in module.body:
+            if isinstance(element, ast.Assign):
+                exported.update(node.id for node in element.targets if isinstance(node, ast.Name))
+        missing += [(name, key) for key in map(str.strip, api.split(",")) if key not in exported]
+    check("索引列出的模块级 Python 接口仍然存在", not missing, missing)
 
 
 def main():
@@ -130,6 +320,8 @@ def main():
     check("auto_router.py aoci status --json rc=0", r_router.returncode == 0)
     check("auto_router 转发得到完整 status JSON", '"project_root"' in r_router.stdout)
 
+    _extended_tests()
+    _project_index()
     print("\n" + "=" * 64)
     total = len(PASS) + len(FAIL)
     print("RESULT: %s (%d/%d)" % ("ALL_PASS" if not FAIL else "HAS_FAIL", len(PASS), total))

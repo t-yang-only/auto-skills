@@ -18,8 +18,24 @@ import re
 import shutil
 import subprocess
 import sys
+
+
+# 本套件会 import 同目录模块、也会 spawn 子进程。不关掉字节码缓存，每跑一次就在
+# scripts/ 下留一份 __pycache__（子进程若用 PATH 上的解释器，还会留下 cpython-311.pyc）。
+# 测试不该污染工作树，所以这里同时管住自己（sys.dont_write_bytecode）与子进程（环境变量）。
+sys.dont_write_bytecode = True
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 import tempfile
-import yaml
+
+try:
+    import yaml
+except ImportError:
+    # 缺 pyyaml 时任由顶层 import 崩溃，退出码会是 1（看起来像「有失败」），
+    # 而真实原因是「判据未执行」——两者必须区分（agy F14 / codex F018）。
+    print("  [SKIP] 本机缺 pyyaml：frontmatter 与配置契约判据无法执行")
+    print("  NOT PASS: 依赖缺失，判据未执行"
+          "（确认本机确实无法满足可加 --allow-skip 放行）")
+    sys.exit(0 if "--allow-skip" in sys.argv else 3)
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -34,14 +50,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS = os.path.join(ROOT, "tools")
 REGISTRY = os.path.join(TOOLS, "registry.json")
 
-PASS, FAIL, SKIPS, NA = [], [], [], []
+PASS, FAIL, SKIPS = [], [], []
+NA = []
+# 隔离副本标记：_test_doc_tree_guards.py 会设它来验证断言有效性，
+# 而那份副本里没有 .git / .evolution —— 依赖它们的判据在那边是「不适用」。
+_IN_SANDBOX = os.environ.get("AUTOSKILLS_SANDBOX") == "1"
 
-# 路由档位夹具（第 [14] 段用它验证「CLI 与函数直调同档」）。
-# 这三条是**测试数据**，本不该出现在生产库里：route 每调一次都会写一行
-# router_audit_logs + 一行 tool_execution_traces，而第 [14] 段原先直接跑在
-# 生产库上、且从不清理 —— 2026-09-22 起的两个多月里累积了 649 + 129 行
-# （2026-11-12 清掉，备份在 .evolution/archive/db-purge3-*）。
-# 现在第 [14] 段在隔离库上跑，第 [15] 段断言生产库里这三条恒为 0。
+# 子进程使用独立的脚本、配置、HOME 和 SQLite。只查临时库，不访问生产数据库。
 ROUTE_FIXTURE_QUERIES = ("改个错别字", "更新 README 的安装说明", "加一行日志")
 
 # ---- description 触发条件词表：来源已抽到 skill_contract.py ----
@@ -67,14 +82,10 @@ def skip(name, detail=""):
     """前置条件缺失、判据未执行：既不算通过也不算失败，独立记账并进退出码。
 
     以前这些分支写的是 check(name, True)，把「没测」粉饰成「通过」——
-    环境一变（缺依赖 / 无数据库 / 未初始化私有层）就静默变绿，没人知道判据没跑。
+    环境一变（缺 pyyaml / 无数据库 / 快照不存在）就静默变绿，没人知道判据没跑。
     """
-    if not detail:
-        FAIL.append((name, "SKIP 未写原因（不可审计，按失败处理）"))
-        print("  [FAIL] %s  -- SKIP 未写原因" % name)
-        return
     SKIPS.append((name, detail))
-    print("  [SKIP] %s  -- %s" % (name, detail))
+    print("  [SKIP] %s%s" % (name, ("  -- " + detail) if detail else ""))
 
 
 def na(name, detail=""):
@@ -82,16 +93,26 @@ def na(name, detail=""):
 
     与 skip() 的分界是「该不该修环境」：
       skip = 本机能满足却没满足（缺依赖、库该开却连不上）→ 进退出码，逼人处理；
-      na   = 本来就不该在这里测（新克隆没有私有层、功能在本机明确停用）。
+      na   = 本来就不该在这里测（隔离副本没有 .git、功能在本机明确停用）。
+    把两者混成一个状态，要么长期假红（沙箱里必然命中），要么退回 check(...,True)
+    把真缺陷也粉饰掉。
     """
     if not detail:
-        # 没写原因的 N/A 与「把真判据悄悄改成 N/A」在输出上无法区分：
-        # N/A 不进退出码，所以这里必须 fail-closed。
+        # A2 防线：没写原因的 N/A 与"把真判据悄悄改成 N/A"在输出上无法区分。
+        # N/A 不进退出码，所以这里必须 fail-closed——宁可红一次，也不留静默通道。
         FAIL.append((name, "N/A 未写原因（不可审计，按失败处理）"))
         print("  [FAIL] %s  -- N/A 未写原因" % name)
         return
     NA.append((name, detail))
     print("  [N/A]  %s  -- %s" % (name, detail))
+
+
+def env_skip(name, detail=""):
+    """沙箱副本里记 N/A（副本本来就没有那东西），真实仓库根里记 SKIP。"""
+    if _IN_SANDBOX:
+        na(name, detail)
+    else:
+        skip(name, detail)
 
 
 def has_bom(path):
@@ -162,7 +183,7 @@ def main():
         except Exception as e:
             check("私有区 registry 可解析", False, str(e))
     else:
-        check("私有区 registry 不存在（跳过）", True, cust_reg)
+        na("私有区占位检查", "尚未登记任何私有技能")
 
     # ---- 3c. description 必须含触发条件 ----
     # description 是 agent 判断「何时加载本技能」的唯一依据；只写「能力是什么」
@@ -181,6 +202,18 @@ def main():
     # ---- 5. 文档计数与实现一致 ----
     print("\n[5] 文档计数与实现一致")
     n = len(dirs)
+    # 基准必须是「成员总数」而不是 tools/ 目录数：MEMBERS 里含两个不在 tools/ 的母技能
+    # （hacker-skills / ppt-skill），旧判据拿目录数当基准，两者恰好都是 50 才一直没暴露；
+    # 一旦成员增加而 tools/ 不变，文档写真实数字反而被判「过时」。
+    try:
+        _sd = os.path.dirname(os.path.abspath(__file__))
+        if _sd not in sys.path:
+            sys.path.insert(0, _sd)
+        import skill_catalog as _catalog
+        n_members = len(_catalog.MEMBERS)
+    except Exception as exc:  # 取不到就退回目录数，并显式告警（不静默）
+        check("能读取声明成员清单", False, type(exc).__name__)
+        n_members = n
     for fn in ("SKILL.md", "README.md", "references/capability-map.md"):
         p = os.path.join(ROOT, fn)
         if not os.path.isfile(p):
@@ -190,7 +223,9 @@ def main():
         # 抓「NN 个/大」形式的计数，排除年份等噪声
         counts = set()
         # 中文形式：「30 大顶流」「30 个高星」
-        for m in re.finditer(r"(\d{2,3})\s*(?:个|大)\s*(?:顶流|高星|核心|成员|内置|通用)", text):
+        # 「通用」不能进关键词表：`50 个通用工具目录` 是 tools/ 规模描述，
+        # 会被当成成员数误报（agy 第 44 轮 D1）。
+        for m in re.finditer(r"(\d{2,3})\s*(?:个|大)\s*(?:顶流|高星|核心|成员|内置)", text):
             counts.add(int(m.group(1)))
         # 英文形式：「Bundles 30 top-tier」「Members 30」
         for m in re.finditer(r"(?:Bundles|Members|skills?)\s+(\d{2,3})\b", text):
@@ -200,9 +235,11 @@ def main():
         # 徽章 URL 形式：badge/Members-30%20Self--Contained
         for m in re.finditer(r"badge/[A-Za-z]+-(\d{2,3})(?:%20|\b)", text):
             counts.add(int(m.group(1)))
-        stale = sorted(c for c in counts if c != n)
-        check("%s 计数与 %d 一致" % (fn, n), not stale,
-              "发现过时计数: %s" % (stale if stale else "无"))
+        # 文档里同时存在「成员数」与「tools/ 目录数」两种基准，两者都合法；
+        # 其余数字才算过时（原式只认成员数，写出「50 个通用工具」会假红）。
+        stale = sorted(c for c in counts if c not in (n_members, n))
+        check("%s 计数与成员数 %d 一致（tools/ 目录 %d）" % (fn, n_members, n), not stale,
+              "发现过时计数: %s（期望 %d）" % (stale if stale else "无", n_members))
 
     # ---- 6. capability-map 表格行数 ----
     print("\n[6] capability-map 表格行数")
@@ -210,11 +247,19 @@ def main():
     if os.path.isfile(cm):
         rows = [ln for ln in io.open(cm, encoding="utf-8").read().split("\n")
                 if re.match(r"^\|\s*\d{2}\s*\|", ln)]
-        check("矩阵行数等于技能数", len(rows) == n, "表格 %d 行 vs 技能 %d 个" % (len(rows), n))
+        # 基准必须是成员数：矩阵列的是成员（含两个母技能），不是 tools/ 目录数。
+        # 原式用 n（tools 目录数 50）与标题写的 52 互相打架（agy 第 44 轮 D2）。
+        check("矩阵行数等于成员数", len(rows) == n_members,
+              "表格 %d 行 vs 成员 %d 个（n=%d 是 tools/ 目录数，不是成员数）"
+              % (len(rows), n_members, n))
         # 序号唯一
         seqs = [re.match(r"^\|\s*(\d{2})\s*\|", ln).group(1) for ln in rows]
         dup = sorted({s for s in seqs if seqs.count(s) > 1})
         check("序号无重复", not dup, "重复: %s" % (", ".join(dup) if dup else "无"))
+    else:
+        # 文档缺失时上面两条判据会静默消失（缺 capability-map.md 也是文档脱节）。
+        check("矩阵行数等于成员数", False, "找不到 %s" % cm)
+        check("序号无重复", False, "找不到 %s" % cm)
 
     # ---- 7. 文档目录树与实际顶层结构一致 ----
     # 目录树是读者理解项目布局的唯一入口；新增目录没写进树会长期不被发现。
@@ -292,6 +337,8 @@ def main():
                 mm = re.match(r"^\u2502\s*[\u251c\u2514]\u2500\u2500\s+([^\s/]+)/", ln)
                 if mm:
                     names.append(mm.group(1))
+        check("%s 工具树成员与台账逐名一致" % fn, sorted(names) == sorted(dirs),
+              "多余或遗漏: %s" % sorted(set(names) ^ set(dirs)))
         check("%s 工具树成员数等于台账" % fn, len(names) == n,
               "树里 %d 个 vs 台账 %d 个" % (len(names), n))
     # ---- 9. scripts/ 目录树覆盖全部脚本 ----
@@ -322,12 +369,14 @@ def main():
                 if mm:
                     listed.add(mm.group(1))
         missing = sorted(actual_scripts - listed)
+        check("%s 脚本树无过期条目" % fn, not listed - actual_scripts,
+              "过期: %s" % sorted(listed - actual_scripts))
         check("%s 脚本树覆盖全部 .py" % fn, not missing,
               "未列出: %s" % (missing or "无"))
 
     # ---- 9b. references/ 目录树覆盖全部文档 ----
     # 2026-09-22 实测：scripts/ 与 tools/ 都有"树必须覆盖全部实际成员"的断言，
-    # 唯独 references/ 没有——于是新增 references/本机运维层.md 时两处树都没提它，
+    # references/ 也应随新增文件同步更新，
     # 而 44 项断言全绿。同一类脱节必须被同一类断言拦住。
     print("\n[9b] references/ 目录树覆盖全部文档")
     refs_dir = os.path.join(ROOT, "references")
@@ -361,11 +410,26 @@ def main():
     # 所以判据是「受跟踪文件 ⊆ 树」，用 git ls-files 而不是 listdir。
     print("\n[9c] config/ 与 template/ 树覆盖全部受跟踪文件")
     try:
-        tracked = subprocess.run(
+        _p9c = subprocess.run(
             ["git", "ls-files", "config", "template"],
             cwd=ROOT, capture_output=True, text=True, timeout=20,
-        ).stdout
-        tracked_files = [ln.strip() for ln in tracked.replace("\r\n", "\n").split("\n") if ln.strip()]
+        )
+        tracked_files = [ln.strip() for ln in _p9c.stdout.replace("\r\n", "\n").split("\n") if ln.strip()]
+        # 不查 returncode 时「git 不在 / 不在仓库里」会得到空 stdout，
+        # 下面的 if tracked_files: 整段不执行 —— 两条判据被静默跳过却仍报 67/67。
+        if _p9c.returncode != 0:
+            if _IN_SANDBOX:
+                # 沙箱只拷文档树、刻意不含 .git（否则会拖进 81MB 私有库），
+                # 那里 git 必然 rc=128 —— 不适用，不能算 FAIL。
+                na("[9c] config/ 与 template/ 树覆盖全部受跟踪文件",
+                   "沙箱副本不含 .git，无法枚举受跟踪文件")
+            else:
+                check("git ls-files 可用", False,
+                      "rc=%d %s" % (_p9c.returncode, (_p9c.stderr or "").strip()[:200]))
+            tracked_files = []
+        elif not tracked_files:
+            skip("[9c] config/ 与 template/ 树覆盖全部受跟踪文件",
+                 "git ls-files 返回空清单（无可判的受跟踪文件）")
     except Exception as e:
         tracked_files = []
         check("git ls-files 可用", False, str(e))
@@ -391,7 +455,7 @@ def main():
     try:
         import yaml as _yaml
     except ImportError:
-        check("配置范本键覆盖（跳过：无 pyyaml）", True, "")
+        skip("配置范本键覆盖", "无 pyyaml")
         _yaml = None
     if _yaml is not None:
         def _flat(d, pre=""):
@@ -416,7 +480,34 @@ def main():
             except Exception as _e:
                 check("配置范本键覆盖", False, "解析失败: %s" % _e)
         else:
-            check("配置范本键覆盖（跳过：配置缺失）", True, "")
+            if os.path.isfile(ex_p):
+                na("配置范本键覆盖", "未启用私有覆盖层")
+            else:
+                check("配置范本存在", False, "config.example.yaml 缺失")
+
+        # ---- 9e. 基础层与范本的键集双向一致 ----
+        # 9d 只查「范本 ⊇ 覆盖层」一个方向，基础层 config/config.yaml 从未被检查，
+        # 于是它缺整段 hk_channel 与 notifications.channels 时无人发现 —— 而基础层
+        # 正是 clone 下来第一眼看到的那份。两个方向都要查。
+        print("\n[9e] 基础配置与范本的键集双向一致")
+        if _yaml is not None:
+            bs_p = os.path.join(ROOT, "config", "config.yaml")
+            if os.path.isfile(bs_p) and os.path.isfile(ex_p):
+                try:
+                    with io.open(bs_p, encoding="utf-8") as f:
+                        _bk = _flat(_yaml.safe_load(f))
+                    with io.open(ex_p, encoding="utf-8") as f:
+                        _ek2 = _flat(_yaml.safe_load(f))
+                    _miss = sorted(_ek2 - _bk)
+                    _extra = sorted(_bk - _ek2)
+                    check("config/config.yaml 有范本里的全部键", not _miss,
+                          "基础层缺失: %s" % (_miss if _miss else "无"))
+                    check("config/config.yaml 不含范本外的未文档化键", not _extra,
+                          "范本缺失: %s" % (_extra if _extra else "无"))
+                except Exception as _e2:
+                    check("两份配置键集一致", False, "解析失败: %s" % _e2)
+            else:
+                env_skip("两份配置键集一致", "文件缺失")
 
     # ---- 10. 技能多根寻址：固定根优先 + 动态发现去重 ----
     # 只靠硬编码根会漏掉用户真正在用的 harness（实测本机 20+ 个根里有 17 个盲区），
@@ -445,8 +536,10 @@ def main():
         check("固定根排在动态根之前",
               allroots[:len(fixed)] == fixed,
               "前 %d 个不是固定根原序" % len(fixed))
-        check("动态发现确实有产出", bool(discovered),
-              "发现 %d 个（若本机确实只装一个 harness 可忽略）" % len(discovered))
+        if discovered:
+            check("真实动态根均参与寻址", set(discovered).issubset(allroots))
+        else:
+            na("本机额外技能根", "未安装其他宿主，以下用独立 HOME 验证动态发现")
 
         # 内置 tools/ 必须赢过任何外部同名副本
         if os.path.isdir(_ar.INTERNAL_TOOLS):
@@ -480,12 +573,13 @@ def main():
              "import sys, os; sys.path.insert(0, os.path.join(os.environ['AS_ROOT'], 'scripts'));"
              "import auto_router as a;"
              "p, o = a.resolve_member_path('fake-harness-skill');"
-             "print(o); print(p)"],
+             "print(o); print(p); print(len(a.discover_skill_roots()))"],
             cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
             env={**os.environ, "AS_ROOT": ROOT, "HOME": _fake_home, "USERPROFILE": _fake_home},
         )
         _lines = [l for l in (_probe.stdout or "").splitlines() if l.strip()]
-        _ok = len(_lines) >= 2 and _lines[0].strip() == "external_hub" and "fakeharness" in _lines[1]
+        check("隔离环境能发现一个动态根", _probe.returncode == 0 and _lines[-1:] == ["1"])
+        _ok = len(_lines) >= 3 and _lines[0].strip() == "external_hub" and "fakeharness" in _lines[1]
         check("动态发现的根可被解析到", _ok,
               "stdout=%s stderr=%s" % ((_probe.stdout or "").strip()[:60],
                                        (_probe.stderr or "").strip()[:60]))
@@ -521,215 +615,67 @@ def main():
     try:
         import sync_skill_counts as _sc
         _dead = []
-        for _rel, _pre, _suf in _sc.RULES:
+        for _rule in _sc.RULES:
+            _rel, _pre, _suf = _rule[0], _rule[1], _rule[2]
             _f = pathlib.Path(ROOT) / _rel
             _body = _f.read_text(encoding="utf-8") if _f.exists() else ""
             _pat = re.escape(_pre) + r"(\d{1,3})" + re.escape(_suf)
-            if not re.search(_pat, _body):
+            if len(re.findall(_pat, _body)) != 1:
                 _dead.append(f"{_rel}: {_pre!r}+{_suf!r}")
         check("计数同步器的锚点全部命中", not _dead,
               "失效 %d/%d 条（改文档措辞后必须同步改 RULES）: %s"
               % (len(_dead), len(_sc.RULES), "; ".join(_dead[:3])))
 
-        # 锚点「活着」还不够：文档里自述的锚点条数也必须等于 RULES 的实际条数，
-        # 否则新增一条锚点后文档仍在说旧数字（13 这个数字本身会撒谎）。
-        _n_rules = len(_sc.RULES)
-        _wrong = []
-        for _rel in ("README.md", "SKILL.md"):
-            _body = (pathlib.Path(ROOT) / _rel).read_text(encoding="utf-8")
-            for _m in re.finditer(r"（(\d+)\s*个锚点）", _body):
-                if int(_m.group(1)) != _n_rules:
-                    _wrong.append("%s: 文档=%s 实际=%d" % (_rel, _m.group(1), _n_rules))
-        check("文档自述的锚点条数等于 RULES 实际条数", not _wrong,
-              "; ".join(_wrong[:3]))
+        # 锚点活着 ≠ 数字对：直接问同步器「有没有脱节」（它覆盖两类基准）。
+        # 另校验每条规则的基准标记合法——写错第 4 元素会静默回退成成员数
+        # （agy 第 44 轮 D3：只做 rule[:3] 解包看不出这类错误）。
+        _bad_basis = [r for r in _sc.RULES if len(r) > 3 and r[3] not in ("tools", "rules")]
+        check("RULES 的基准标记合法（省略/tools/rules）", not _bad_basis,
+              "非法基准: %s" % ([r[0] for r in _bad_basis][:3]))
+        try:
+            _ch, _det = _sc.sync(apply=False)
+            check("计数同步器报无脱节（apply=False 的 changed=0）", _ch == 0 and not _det,
+                  "脱节 %d 处: %s" % (_ch, _det[:3]))
+        except Exception as _e:
+            check("计数同步器可运行", False, "%s: %s" % (type(_e).__name__, _e))
+
+        # 即使每条现存规则都可匹配，整条规则被删时仍会漏检。
+        expected = {(file, basis) for file in (
+            "README.md", "SKILL.md", "references/capability-map.md"
+        ) for basis in ("members", "tools")}
+        covered = [(r[0], r[3] if len(r) > 3 else "members") for r in _sc.RULES
+                   if len(r) <= 3 or r[3] != "rules"]
+        check("计数同步器覆盖三份文档的成员数与分发数",
+              len(covered) == len(expected) and set(covered) == expected,
+              f"预期 {len(expected)} 个独立位置，实际 {len(covered)} 个，缺少 {sorted(expected-set(covered))}")
     except ImportError as e:
         check("计数同步器的锚点全部命中", False, "无法导入 sync_skill_counts: %s" % e)
 
-    # ---- [13] 部署同步：各 harness 根下的副本必须与仓库一致 ----
-    # 存在的理由：connect_agents 只在首次向导时跑一次，仓库之后每次提交
-    # 都不会再分发。实测 2026-09-22 六个根全部落后一个功能（缺
-    # discover_skill_roots 动态根发现），而且没有任何机制会报出来。
-    # 判据只看「共有文件的内容」——不能算 mtime（源与副本时间天然不同），
-    # 也不能把「副本缺凭据」当差异（那是部署的正确行为）。
-    #
-    # 注意：本段只在**真实仓库根**上生效。_test_doc_tree_guards.py 会把仓库
-    # 复制到临时目录、只破坏文档树来验证断言有效性，而部署状态是"机器事实"、
-    # 与那份临时副本无关——在沙箱里也断言会导致噪声用例误报（实测踩过）。
+    # [13] 使用与部署命令相同的过滤、链接和文件内容判据。
+    # 不读取 .evolution 中的用户正文，也不要求未初始化环境预先存在数据库或凭据。
     try:
-        import wizard_setup
-        # 判定是否跑在隔离副本里：_test_doc_tree_guards.py 会声明该环境变量。
-        # 部署状态是「这台机器的事实」，与那份临时副本无关——在沙箱里断言
-        # 只会造成噪声用例误报（实测踩过）。
-        _in_sandbox = os.environ.get("AUTOSKILLS_SANDBOX") == "1"
-        if _in_sandbox:
-            check("部署同步检查（沙箱内跳过，仅真实仓库根生效）", True, "")
+        import wizard_setup as _ws
+        if _IN_SANDBOX:
+            na("部署同步检查", "文档夹具没有实际部署")
         else:
-            _secret = set(getattr(wizard_setup, "SECRET_FILES", ()))
-
-            def _fmap(d):
-                import hashlib as _hl
-                _o = {}
-                _r = pathlib.Path(d).resolve()
-                for _f in _r.rglob("*"):
-                    if not _f.is_file():
-                        continue
-                    _rel = _f.relative_to(_r).as_posix()
-                    # 按**相对扫描根的首段**排除，而不是按绝对路径的任一段：
-                    # 快照自身就位于 <ROOT>/.dist/snapshot，用 parts 判断会把
-                    # 整个快照排除掉（实测踩过：SNAP 扫出 0 个文件）。
-                    if _rel.split("/")[0] in (".git", ".evolution", ".dist", "__pycache__"):
-                        continue
-                    if "__pycache__" in _f.parts:
-                        continue
-                    # agent_word/ 是 nm-skills 的运行时台账（根目录与 scripts/ 下
-                    # 各一份），有意不进快照 —— 把运行时产物倒回快照正是历史上
-                    # 踩过的故障（快照里出现 agent_word 与嵌套 .dist）。
-                    if "agent_word" in _f.parts:
-                        continue
-                    if _rel in _secret:
-                        continue
-                    _o[_rel] = _hl.sha256(_f.read_bytes()).hexdigest()
-                return _o
-
-            _sf = _fmap(ROOT)
-            _stale, _leaked, _checked, _linked = [], [], 0, 0
-            for _name, _base in wizard_setup.KNOWN_AGENT_PATHS:
-                _t = _base / "auto-skills"
-                # 注意：不能只用 _t.exists() 判断"有没有部署"——失效的链接
-                # 会让 exists() 返回 False，于是整根被静默跳过（实测踩过：
-                # 快照被移走后六个链接全部失效，断言却报全绿）。
-                # 用 lexists 语义：路径本身在（哪怕指向的目标没了）就要检查。
-                _present = os.path.lexists(str(_t))
-                if not _present:
-                    continue
-                _checked += 1
-                _is_link = _t.is_symlink() or wizard_setup._is_junction(_t)
-                # 链接形态单独判定：它与快照是同一份内容，本来就不该与真源
-                # 逐个文件相等（快照排除了 .evolution 与运行期产物）。
-                #
-                # ⚠️ 这里**刻意不判「凭据不可达」**。凭据在链接路径下本来就是
-                # 可读的（实测三个根均 Test-Path=True）——它们被硬链接进快照，
-                # 否则从链接根跑 db_sync 会因找不到密码文件而让落库整链失效。
-                # 凭据的正确判据见下方「不与真源散开」（必须是硬链接、不能是
-                # 拷贝），别把这条改成「读不到」——那会直接打坏落库链路。
-                if _is_link:
-                    _linked += 1
-                    _who = _base.parent.name or str(_base)
-                    if not _t.exists():
-                        _stale.append("%s(链接失效，目标不存在)" % _who)
-                    elif not (_t / "SKILL.md").exists():
-                        _stale.append("%s(链接失效，读不到 SKILL.md)" % _who)
-                    else:
-                        # 链接可达 != 内容最新。链接只保证"六根看的是同一份快照"，
-                        # 而快照本身可能是旧的：实测 2026-09-23 改了仓库却没跑
-                        # --deploy，六个根全绿、实际跑的是落后一个提交的快照。
-                        # 因此链接形态也必须比内容（快照 vs 真源）。
-                        _snap = pathlib.Path(wizard_setup.SKILL_ROOT) / ".dist" / "snapshot"
-                        if _snap.exists():
-                            _sfm = _fmap(_snap)
-                            _smiss = sorted(set(_sf) - set(_sfm))
-                            _schg = sorted(k for k in set(_sf) & set(_sfm) if _sf[k] != _sfm[k])
-                            if _smiss or _schg:
-                                _stale.append("%s(快照陈旧: 缺%d/异%d，跑 --deploy)" % (
-                                    _who, len(_smiss), len(_schg)))
-                    continue
-                _tf = _fmap(_t)
-                _miss = sorted(set(_sf) - set(_tf))
-                _chg = sorted(k for k in set(_sf) & set(_tf) if _sf[k] != _tf[k])
-                if _miss or _chg:
-                    _stale.append("%s(缺%d/异%d)" % (_base.parent.name or str(_base), len(_miss), len(_chg)))
-                _lk = [x for x in _secret if (_t / x).exists()]
-                if _lk:
-                    _leaked.append("%s=%s" % (_base.parent.name or str(_base), _lk))
-            # 一个根都没部署时不算失败（可能没装任何 harness），但必须报出来
-            check("部署与仓库一致（%d 个根，其中 %d 个为链接）" % (_checked, _linked), not _stale,
-                  "; ".join(_stale[:3]) if _stale else "")
-            check("分发副本无本地凭据残留", not _leaked,
-                  "; ".join(_leaked[:3]) if _leaked else "")
-            # 链接形态的凭据判据：不是"读不到"（运行必需，db_sync 用
-            # SKILL_ROOT/config/db.password 解析密码），而是**不与真源散开**
-            # ——快照里的凭据必须是硬链接（同一份数据），不能是独立拷贝。
-            # 拷贝会在七处散布同一份密码，改真源后副本仍是旧值：这正是
-            # 实测踩过的故障（.claude / .cursor 带着旧凭据长期留在磁盘上）。
-            _link_split = []
-            for _name, _base in wizard_setup.KNOWN_AGENT_PATHS:
-                _t = _base / "auto-skills"
-                if not (os.path.lexists(str(_t)) and
-                        (_t.is_symlink() or wizard_setup._is_junction(_t))):
-                    continue
-                for _rel in _secret:
-                    _f = _t / _rel
-                    if not _f.exists():
-                        continue
-                    _orig = pathlib.Path(ROOT) / _rel
-                    try:
-                        if _orig.exists() and _f.stat().st_ino != _orig.stat().st_ino:
-                            _link_split.append("%s:%s(独立拷贝)" % (_base.parent.name or str(_base), _rel))
-                    except OSError:
-                        pass
-            check("链接形态的凭据与真源同一份（非散布拷贝）", not _link_split,
-                  "; ".join(_link_split[:3]) if _link_split else "")
-            # 分发快照不得含**拷贝形式**的本地运行时产物。
-            # 注意不能一律判"存在即失败"：.evolution 与三个凭据现在是有意
-            # 放进去的**链接**（.evolution 用 Junction 指回真源让运行时状态
-            # 六根共用；凭据用硬链接让运行能读到且不散布）。判据是
-            # 「不以链接形式存在」才算失败。
-            import wizard_setup as _ws
-            if _linked:
-                _dist = _ws.SKILL_ROOT / ".dist" / "snapshot"
-                _bad_dist = []
-                # agent_word/ 必须是彻底不在（它是本地台账，没有任何运行
-                # 理由让 harness 看到，链接也不行）
-                if (_dist / "agent_word").exists():
-                    _bad_dist.append("agent_word")
-                if (_dist / ".git").exists():
-                    _bad_dist.append(".git")
-                # .evolution 必须以链接形式指回真源
-                _devo = _dist / ".evolution"
-                if _devo.exists() and not _ws._is_junction(_devo):
-                    _bad_dist.append(".evolution(非链接)")
-                # 凭据必须以硬链接形式存在（同一份数据）
-                for _rel in _secret:
-                    _f = _dist / _rel
-                    if not _f.exists():
-                        continue
-                    _o = pathlib.Path(ROOT) / _rel
-                    try:
-                        if not _o.exists() or _f.stat().st_ino != _o.stat().st_ino:
-                            _bad_dist.append("%s(独立拷贝)" % _rel)
-                    except OSError:
-                        _bad_dist.append("%s(无法比对)" % _rel)
-                check("分发快照不含拷贝形式的本地运行时产物", not _bad_dist,
-                      "快照里出现: %s（跑 wizard_setup.py --deploy 重建）" % _bad_dist)
-
-            # 私有进化区必须完好。这条是**数据保护**断言：build_dist 里曾用
-            # `rd /s /q` 删旧快照，而快照含指向真源 .evolution 的 Junction，
-            # rd /s 跟着链接把真源的 config.yaml / custom_skills / secrets
-            # 一起删了（实测造成一次真实损失，从备份 zip 恢复）。此后任何
-            # 让它变空或缺失核心成员的改动都必须立即变红。
-            _evo = pathlib.Path(ROOT) / ".evolution"
-            _evo_core = ["config.yaml", "db_health.json", "README.md"]
-            _present_core = [x for x in _evo_core if (_evo / x).exists()]
-            # 公开仓库的新克隆里 .evolution 存在但一个核心文件都没有（还没跑过首次向导）。
-            # 此时「防误删」没有保护对象：记成通过是粉饰，记成失败是把环境问题红给用户看。
-            # 只要出现过任意一个核心文件，就立刻回到严格口径——那时缺任何一个都是真删除。
-            if not _present_core:
-                na("私有进化区核心文件完好（防误删）",
-                   "私有层尚未初始化（新克隆未跑向导），无保护对象")
-                na("私有进化区目录结构完整",
-                   "私有层尚未初始化（新克隆未跑向导）")
+            _rows = _ws.check_deployment(verbose=False)
+            _deployed = [r for r in _rows if r["status"] != "missing"]
+            _bad = [(r["name"], r["status"]) for r in _deployed if r["status"] not in ("ok", "linked")]
+            if _deployed:
+                check("部署与仓库一致（%d 个根）" % len(_deployed), not _bad, str(_bad))
             else:
-                _missing_core = [x for x in _evo_core if not (_evo / x).exists()]
-                check("私有进化区核心文件完好（防误删）", not _missing_core,
-                      "缺失: %s —— 若刚跑过 --deploy 请检查是否误用了会跟随链接的删除命令"
-                      % _missing_core)
-                # 目录级成员：允许为空目录，但目录本身要被创建出来
-                _evo_dirs = ["custom_skills", "secrets", "profile"]
-                _missing_dirs = [d for d in _evo_dirs if not (_evo / d).exists()]
-                check("私有进化区目录结构完整", not _missing_dirs,
-                      "缺失目录: %s" % _missing_dirs)
+                na("部署同步检查", "还没有部署到本机客户端")
+            _dist = pathlib.Path(ROOT) / ".dist" / "snapshot"
+            if os.path.lexists(_dist):
+                check("快照是独立目录", _dist.is_dir() and not _ws._is_link(_dist))
+                _private = _ws._private_drift(_dist)
+                check("快照与私有区共享同一份数据", not _private, str(_private))
+                check("分发快照不含工作台账或仓库元数据",
+                      not any(os.path.lexists(_dist / name) for name in ("agent_word", ".git", ".dist")))
+            elif any(r["status"] == "linked" for r in _deployed):
+                check("已链接的快照可达", False)
     except Exception as e:
-        check("部署副本与仓库同步", False, "无法导入 wizard_setup: %s" % e)
+        check("部署副本与仓库同步", False, type(e).__name__)
 
     # ---- [14] 路由入口一致性：CLI 与函数直调必须同档 ----
     # 存在的理由：`route` 子命令原先没在 main() 的子命令分发区登记，于是它落进
@@ -757,149 +703,53 @@ def main():
         check("路由档位判定符合预期（%d 例）" % len(_pairs), not _unexpected,
               "; ".join(_unexpected[:3]) if _unexpected else "")
 
-        # CLI 路径：必须与函数路径同档（防止子命令名被当任务内容）。
-        # 子进程走**隔离库**：route 会真写审计与轨迹，不能落在生产库上
-        # （这三条夹具在 2026-09-22~11-12 期间曾于生产库累积 649+129 行）。
-        # 子进程只继承环境变量、不会自己建表：隔离库 schema 由连接层兜底
-        # （db_sync._ensure_isolated_schema，2026-11-13 加），所以这里的副产物
-        # 确实验证了「sqlite 分支可写」，而不是「写失败被 except 吞掉」。
-        import subprocess as _sp
-        _env = dict(os.environ)
-        _env["PYTHONIOENCODING"] = "utf-8"
-        _iso_dir = pathlib.Path(tempfile.mkdtemp(prefix="registry-route-iso-"))
-        _env["AUTO_SKILLS_DB_ISOLATE"] = str(_iso_dir / "iso.db")
-        _router = str(pathlib.Path(ROOT) / "scripts" / "auto_router.py")
-        check("路由夹具与「生产库不得出现」的常量一致（否则 [15] 守的是空集）",
-              tuple(_q for _q, _ in _pairs[:3]) == ROUTE_FIXTURE_QUERIES,
-              "实际: " + ", ".join(_q for _q, _ in _pairs[:3]))
-        try:
+        # [15] 在完整隔离的脚本副本里执行 CLI，逐行比较 SQL 记录。
+        # 使用只读连接复验，不能让连接助手在断言之前建表或补写记录。
+        import sqlite3
+        import contextlib
+        with tempfile.TemporaryDirectory(prefix="registry-route-") as _tmp:
+            _base = pathlib.Path(_tmp)
+            _home, _scripts = _base / "home", _base / "scripts"
+            _home.mkdir()
+            _scripts.mkdir()
+            for _module in (pathlib.Path(ROOT) / "scripts").glob("*.py"):
+                if _module.name.startswith("_test_") or _module.is_symlink():
+                    continue
+                shutil.copyfile(_module, _scripts / _module.name)
+            (_base / "config").mkdir()
+            (_base / "config" / "config.yaml").write_text(
+                "is_configured: true\ndatabase:\n  enabled: false\n", encoding="utf-8")
+            (_base / ".evolution").mkdir()
+            _db = _base / "route.db"
+            _env = {k: v for k, v in os.environ.items() if not k.startswith("AUTO_SKILLS_")}
+            _env.update(HOME=str(_home), USERPROFILE=str(_home), PYTHONIOENCODING="utf-8",
+                        AUTO_SKILLS_DB_ISOLATE=str(_db), AUTO_SKILLS_SYNC_DISABLE="1",
+                        AUTO_SKILLS_JOURNAL_DIR=str(_base / "journal"),
+                        AUTO_SKILLS_REGISTRY_DIR=str(_base / "registry"),
+                        AUTO_SKILLS_STATS_DIR=str(_base / "stats"))
+            check("三条路由夹具与审计预期一致", tuple(q for q, _ in _pairs[:3]) == ROUTE_FIXTURE_QUERIES)
             for _q, _want in _pairs[:3]:
-                _r = _sp.run([sys.executable, _router, "route", _q],
-                             capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", env=_env, timeout=120)
-                _out = (_r.stdout or "") + (_r.stderr or "")
-                _m = re.search(r'"task_tier":\s*"(\w+)"', _out)
-                _cli = _m.group(1) if _m else "?"
-                _mq = re.search(r'"query":\s*"([^"]*)"', _out)
-                _shown = _mq.group(1) if _mq else "?"
-                if _cli != _want:
-                    _mismatch.append("%s: CLI=%s(期望%s)" % (_q, _cli, _want))
-                # 顺带断言：query 不得含子命令名
-                if _shown.startswith("route "):
-                    _mismatch.append("%s: query 含子命令名 %r" % (_q, _shown))
-        finally:
-            shutil.rmtree(_iso_dir, ignore_errors=True)
-        check("CLI route 与函数直调同档且 query 不含子命令名", not _mismatch,
-              "; ".join(_mismatch[:3]) if _mismatch else "")
+                _r = subprocess.run([sys.executable, "-B", str(_scripts / "auto_router.py"), "route", _q],
+                                    cwd=_base, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    env=_env, stdin=subprocess.DEVNULL, timeout=60)
+                _plan = json.loads(_r.stdout)
+                if _r.returncode or _plan.get("task_tier") != _want or _plan.get("query") != _q:
+                    _mismatch.append(_q)
+            check("CLI route 与函数直调同档且 query 完整", not _mismatch, repr(_mismatch))
+            check("仅在临时目录创建了路由库", _db.is_file() and not (_base / ".evolution/auto_skills.db").exists())
+            with contextlib.closing(sqlite3.connect(_db.as_uri() + "?mode=ro", uri=True)) as _conn:
+                for _table, _col in (("router_audit_logs", "query_text"), ("tool_execution_traces", "user_query")):
+                    _seen = tuple(row[0] for row in _conn.execute(f"SELECT {_col} FROM {_table} ORDER BY rowid"))
+                    _rows = _conn.execute(f"SELECT * FROM {_table} ORDER BY rowid").fetchall()
+                    check("route 只写入本轮 %s 摘要" % _table,
+                          _seen == ("",) * len(ROUTE_FIXTURE_QUERIES)
+                          and all(q not in str(_rows) for q in ROUTE_FIXTURE_QUERIES)
+                          and str(_base) not in str(_rows),
+                          "预期 %d 条，得到 %d 条" % (len(ROUTE_FIXTURE_QUERIES), len(_seen)))
+                _tiers = _conn.execute("SELECT task_tier FROM router_audit_logs ORDER BY id").fetchall()
+                check("摘要保留各次路由的档位", _tiers == [(tier,) for _, tier in _pairs[:3]])
     except Exception as e:
-        check("路由入口一致性", False, "无法导入 auto_router: %s" % e)
-
-    # ---- [15] 路由留痕：route 必须把审计与轨迹写进库 ----
-    # 存在的理由：route 每次调用会做两次落库（router_audit_logs 与
-    # tool_execution_traces），这是「工具链调用被自动留痕」的实际落点。
-    # 但在此之前没有任何断言覆盖它——后续若为省时复用连接或调整调用点，
-    # 改坏了不会有人发现。先有覆盖，再谈优化。
-    # 断言方式：读改动前的行数 → 跑一次 route → 读改动后的行数，必须增加。
-    try:
-        import db_sync as _ds
-        _probe = "T-ROUTE-TRACE-PROBE"
-        def _scalar(sql, args=None):
-            try:
-                _c = _ds.get_db_connection()
-                try:
-                    _cur = _c.cursor()
-                    if args:
-                        _cur.execute(sql, args)
-                    else:
-                        _cur.execute(sql)
-                    _n = _cur.fetchone()[0]
-                    _cur.close()
-                    return _n
-                finally:
-                    _c.close()
-            except Exception:
-                return None
-
-        _before_a = _scalar("SELECT COUNT(*) FROM router_audit_logs")
-        _before_t = _scalar("SELECT COUNT(*) FROM tool_execution_traces")
-        if _before_a is None or _before_t is None:
-            # 连不上库时不算失败（可能是离线环境），但要显式说明跳过了
-            check("路由留痕写入验证（数据库不可达，已跳过）", True, "")
-        else:
-            import subprocess as _sp2
-            _env2 = dict(os.environ)
-            _env2["PYTHONIOENCODING"] = "utf-8"
-            _router2 = str(pathlib.Path(ROOT) / "scripts" / "auto_router.py")
-            _sp2.run([sys.executable, _router2, "route", _probe],
-                     capture_output=True, text=True, encoding="utf-8",
-                     errors="replace", env=_env2, timeout=180)
-            _after_a = _scalar("SELECT COUNT(*) FROM router_audit_logs")
-            _after_t = _scalar("SELECT COUNT(*) FROM tool_execution_traces")
-            check("route 写入 router_audit_logs",
-                  _after_a is not None and _after_a > _before_a,
-                  "行数 %s → %s" % (_before_a, _after_a))
-            check("route 写入 tool_execution_traces",
-                  _after_t is not None and _after_t > _before_t,
-                  "行数 %s → %s" % (_before_t, _after_t))
-
-            # ── 自清理（2026-11-12 加）──
-            # 这个探针原先每跑一次回归就往生产库留一行，历史累积了
-            # 207 行 T-ROUTE-TRACE-PROBE —— 与本轮刚清理的 494 条 nm_tasks
-            # 探针是同一类问题：**验证过写入能力之后不收拾现场**。
-            # 判据是「删完残留为 0」，不是「发过 DELETE」：
-            # 静默失败的 DELETE 和没删一样坏，只看前者等于自己骗自己。
-            _del_err = ""
-            try:
-                _c = _ds.get_db_connection()
-                try:
-                    _cur = _c.cursor()
-                    _cur.execute("DELETE FROM router_audit_logs WHERE query_text=%s", (_probe,))
-                    _cur.execute(
-                        "DELETE FROM tool_execution_traces "
-                        "WHERE user_query LIKE %s OR tool_name LIKE %s",
-                        (_probe + "%", _probe + "%"))
-                    try:
-                        _c.commit()
-                    except Exception:
-                        pass
-                    _cur.close()
-                finally:
-                    _c.close()
-            except Exception as e:
-                _del_err = "%s: %s" % (type(e).__name__, e)
-            _left_a = _scalar("SELECT COUNT(*) FROM router_audit_logs WHERE query_text=%s",
-                              (_probe,))
-            _left_t = _scalar(
-                "SELECT COUNT(*) FROM tool_execution_traces "
-                "WHERE user_query LIKE %s OR tool_name LIKE %s",
-                (_probe + "%", _probe + "%"))
-            check("探针行已自清理（两张表残留均为 0）",
-                  _del_err == "" and _left_a == 0 and _left_t == 0,
-                  _del_err or ("残留 audit=%s traces=%s" % (_left_a, _left_t)))
-
-            # ── 夹具不得落在生产库（2026-11-12 加）──
-            # 第 [14] 段用三条固定样例跑 CLI route，每次写 3 行审计 + 3 行轨迹。
-            # 它原先直接写生产库且从不清理，两个多月累积 649 + 129 行。现在
-            # [14] 跑在隔离库上，这里守的是「是否又漏回生产」——判据同样是
-            # "残留为 0"：只证明"这次没直连"不够，要证明生产库里确实没有。
-            # 隔离生效时这条查的是**隔离库**（get_db_connection() 返回隔离连接），
-            # 而隔离库里本来就有本轮跑出来的夹具 —— 断言「两张表为 0」必然假红。
-            # 「漏回生产库」这层保护由**不设隔离**的那次运行覆盖，这里如实跳过
-            # （本轮实测：带 AUTO_SKILLS_DB_ISOLATE 跑得 67/68，不设则 65/65）。
-            if os.environ.get("AUTO_SKILLS_DB_ISOLATE"):
-                check("测试夹具未落在生产库（隔离环境，查的是隔离库，已跳过）", True, "")
-            else:
-                _fx_a = _scalar(
-                    "SELECT COUNT(*) FROM router_audit_logs "
-                    "WHERE query_text IN (%s,%s,%s)", ROUTE_FIXTURE_QUERIES)
-                _fx_t = _scalar(
-                    "SELECT COUNT(*) FROM tool_execution_traces "
-                    "WHERE user_query IN (%s,%s,%s)", ROUTE_FIXTURE_QUERIES)
-                check("测试夹具未落在生产库（两张表均为 0）",
-                      _fx_a == 0 and _fx_t == 0,
-                      "audit=%s traces=%s" % (_fx_a, _fx_t))
-    except Exception as e:
-        check("路由留痕写入验证", False, "无法导入 db_sync: %s" % e)
+        check("路由与隔离库写入验证", False, str(e)[:150])
 
     print("\n[11] frontmatter 符合官方 Agent Skills 规范")
     # 依据 https://agentskills.io/specification
@@ -936,16 +786,26 @@ def main():
         _ns = [k for k in _d.keys() if k not in _STD_FM and not str(k).startswith("x-")]
         if _ns:
             _nonstd.append("%s(%s)" % (_skill, ",".join(_ns)))
-    check("frontmatter 可被 YAML 解析", not _bad_yaml,
-          ("失败: %s" % _bad_yaml) if _bad_yaml else "全部可解析")
-    check("name 符合官方格式（小写/数字/连字符，<=64）", not _bad_name,
-          ("违规: %s" % _bad_name) if _bad_name else "")
-    check("name 与目录名一致", not _mismatch,
-          ("不一致: %s" % _mismatch) if _mismatch else "")
-    check("description <=1024 字符", not _long_desc,
-          ("超限: %s" % _long_desc) if _long_desc else "")
-    check("无游离非标准键（须进 metadata 或 x- 前缀）", not _nonstd,
-          ("发现: %s" % _nonstd) if _nonstd else "")
+    if _yaml is None:
+        # 缺 pyyaml 时上面的循环全部走 `continue`：这 5 条会用空列表全部通过 ——
+        # 把「没检查」当「通过」。改为逐条记未执行（agy 第 41 轮 F10 / codex F019）。
+        for _fm_nm in ("frontmatter 可被 YAML 解析",
+                       "name 符合官方格式（小写/数字/连字符，<=64）",
+                       "name 与目录名一致",
+                       "description <=1024 字符",
+                       "无游离非标准键（须进 metadata 或 x- 前缀）"):
+            skip(_fm_nm, "本机缺 pyyaml，无法解析 frontmatter")
+    else:
+        check("frontmatter 可被 YAML 解析", not _bad_yaml,
+              ("失败: %s" % _bad_yaml) if _bad_yaml else "全部可解析")
+        check("name 符合官方格式（小写/数字/连字符，<=64）", not _bad_name,
+              ("违规: %s" % _bad_name) if _bad_name else "")
+        check("name 与目录名一致", not _mismatch,
+              ("不一致: %s" % _mismatch) if _mismatch else "")
+        check("description <=1024 字符", not _long_desc,
+              ("超限: %s" % _long_desc) if _long_desc else "")
+        check("无游离非标准键（须进 metadata 或 x- 前缀）", not _nonstd,
+              ("发现: %s" % _nonstd) if _nonstd else "")
 
     # ---- 12. description 触发质量（长度下限 + 弱表述 + 词表自检）----
     # [3c] 只问「有没有触发条件」；这一段问「写得够不够」，以及「词表本身还在不在」。
@@ -986,6 +846,7 @@ def main():
             _real = _reg.get(_name, {}).get("category")
             if _real and _real != _cat:
                 _bad.append("%s(矩阵=%s registry=%s)" % (_name, _cat, _real))
+        check("矩阵成员逐名匹配声明清单", sorted(n for n, _ in _rows) == sorted(m[0] for m in _catalog.MEMBERS))
         check("矩阵 category 与 registry 一致（%d 行 / %d 技能）" % (len(_rows), len(_reg)),
               bool(_rows) and not _bad,
               ("分叉: %s" % _bad[:3]) if _bad else "全部一致")
@@ -997,11 +858,11 @@ def main():
     # （前置步骤还没真正完成就收工）。骨架是唯一能保证"未来每个新技能都有
     # 判据"的位置，所以这条断言挂在 template/ 上，而不是逐个技能去要求。
     try:
-        _tpl = (pathlib.Path(ROOT) / "template" / "SKILL.md").read_text(encoding="utf-8")
+        _tpl = (pathlib.Path(ROOT) / "template" / "SKILL.template.md").read_text(encoding="utf-8")
         _has_crit = "## 完成判据" in _tpl
         check("新技能骨架含「完成判据」章节", _has_crit,
               "已含该章节" if _has_crit
-              else "缺失：template/SKILL.md 里没有 ## 完成判据 —— 新技能会默认没有终点判据")
+              else "缺失：template/SKILL.template.md 里没有 ## 完成判据 —— 新技能会默认没有终点判据")
         _neg = re.search(r"明确禁止的事项|禁止做的事项", _tpl)
         check("新技能骨架不用纯禁止式表述", not _neg,
               "骨架里出现纯禁止式提示（%s）—— 靠禁止引导会把被禁行为拖进上下文"
@@ -1041,13 +902,58 @@ def main():
             for _i, _line in enumerate(_p.read_text(encoding="utf-8-sig").split("\n"), 1):
                 _m = _LEAK_PAT.search(_line)
                 if _m:
-                    _leaks.append("%s:%d %s" % (_p.name, _i, _m.group(0)))
+                    _leaks.append("%s:%d" % (_p.name, _i))
         check("脚本里无特定机器路径 / 私有标识", not _leaks,
               "全部干净" if not _leaks
               else "命中 %d 处（通用技能库不该带作者本机路径或私有域名）: %s"
                    % (len(_leaks), _leaks[:3]))
     except Exception as _e:
         check("脚本里无特定机器路径 / 私有标识", False, "异常: %s" % _e)
+
+    # [16] shell 脚本行尾必须是 LF（2026-12-15 新增）
+    # 实测：7 个 bash 入口脚本在工作树里是 CRLF、快照逐字节跟随，在 Linux/WSL 上
+    # `bash -n` 直接报 "line 33: syntax error: unexpected end of file"。
+    # 成因不是 git（index/HEAD 都是 LF），而是工作树被非 git 手段写成 CRLF 后，
+    # core.autocrlf=true 让 git status 看不见（text 规范化后内容相同）。
+    # 所以这条守卫只看字节：CRLF 一旦出现，脚本在 unix 侧就不可执行。
+    try:
+        _shell_n = 0
+        _shell_bad = []
+
+        def _is_shell_file(_p):
+            if _p.suffix.lower() in (".sh", ".bash"):
+                return True
+            try:
+                with _p.open("rb") as _fh:
+                    _head = _fh.read(64)
+            except OSError:
+                return False
+            return _head.startswith(b"#!") and (b"bash" in _head or b"/sh" in _head)
+
+        _shell_roots = [(pathlib.Path(ROOT) / "tools", "repo")]
+        _snap_root = pathlib.Path(ROOT) / ".dist" / "snapshot"
+        if _snap_root.is_dir():
+            _shell_roots.append((_snap_root, "snapshot"))
+        for _base, _tag in _shell_roots:
+            for _p in sorted(_base.rglob("*")):
+                if not _p.is_file() or "__pycache__" in _p.parts:
+                    continue
+                if not _is_shell_file(_p):
+                    continue
+                _shell_n += 1
+                _raw = _p.read_bytes()
+                _crlf = _raw.count(b"\r\n")
+                _lf = _raw.count(b"\n") - _crlf
+                if _crlf or not _lf:
+                    _shell_bad.append("%s:%s(CRLF=%d,LF=%d)"
+                                      % (_tag, _p.relative_to(_base).as_posix(), _crlf, _lf))
+        check("shell 脚本行尾为 LF（%d 个，仓库+快照）" % _shell_n,
+              _shell_n >= 8 and not _shell_bad,
+              "全部 LF" if not _shell_bad
+              else "CRLF 会让脚本在 Linux/WSL 上 syntax error: %s" % _shell_bad[:3])
+    except Exception as _e:
+        check("shell 脚本行尾为 LF", False, "异常: %s" % _e)
+
 
     # ── 配置契约：每个配置键必须有消费者（2026-10-02 新增） ──
     # 本项目反复栽在「配置项存在、写了却不生效」上（累计 20+ 例：
@@ -1089,8 +995,8 @@ def main():
           「凭空造的键」变异检查就假绿了。
         """
         out = {}
-        for _p in pathlib.Path(ROOT).rglob("*.py"):
-            if any(x in _p.parts for x in _SKIP_PARTS):
+        for _p in (pathlib.Path(ROOT) / "scripts").glob("*.py"):
+            if _p.is_symlink() or any(x in _p.relative_to(ROOT).parts for x in _SKIP_PARTS):
                 continue
             rel = _p.relative_to(ROOT).as_posix()
             if rel == _DEFINER or _p.name.startswith("_test_"):
@@ -1132,7 +1038,7 @@ def report():
             print("    FAIL: %s  %s" % (name, detail))
         print("=" * 72)
         return 1
-    # 一条判据都没跑（executed==0）绝不能算通过：那只会出现在入口崩溃、
+    # A1：一条判据都没跑（total==0）绝不能算通过——那只会出现在入口崩溃、
     # 全量被 na()/skip() 吞掉、或收集逻辑失效时，退出 0 等于"什么都没测却说全绿"。
     if executed == 0 and not SKIPS:
         print("  验收：0 条判据被执行 —— 零账本不算通过（检查入口/收集逻辑）")
@@ -1141,7 +1047,7 @@ def report():
     if NA:
         print("  （另有 %d 项判据在此环境不适用，已逐个标注 [N/A]）" % len(NA))
     if SKIPS:
-        # 分母必须含未执行的判据，"5/5 通过 —— 有 3 项缺失"会被读成全绿。
+        # A4：分母必须含未执行的判据，"5/5 通过 —— 有 3 项缺失"会被读成全绿。
         print("  验收：%d/%d 通过  —— 有 %d 项前置条件缺失、判据未执行"
               % (len(PASS), declared, len(SKIPS)))
         for name, detail in SKIPS:

@@ -27,7 +27,7 @@
   M3 表格只按「行首 | 的连续行」聚拢（假红/假绿双向）。
 
 第 102 轮（agy）再判出五处**更深的结构性假绿**，本版逐个修掉：
-  N1 备用命令没有否定语境检查 —— `别用 \`npx --yes skills find\`` 这种句子
+  N1 备用命令没有否定语境检查 —— `别用 \\`npx --yes skills find\\`` 这种句子
      只要带了 `--yes` 就算「有备用通道」；而 `--selftest` 的 S10 正因为漏写
      `--yes` 才被顺带抓到，属假绿用例。
   N2 `FENCE_NOISE` 里那张「假表」没有分隔行，第二阶段切表时根本没进判据 ——
@@ -36,9 +36,9 @@
      逻辑是反的。
   N3 `parse_tables` 三处（第 90 轮已按 md 真值重定切表口径：相邻表头+分隔行并入
      同一张表）：无空行相邻的两张表会**吞掉第二张表**（表头被当作
-     上一张的末行）、行首内联反引号 `\`\`\`cmd\`\`\`` 被当成未闭合围栏开启
+     上一张的末行）、行首内联反引号 `\\`\\`\\`cmd\\`\\`\\`` 被当成未闭合围栏开启
      （后续整篇被吞）、4 空格缩进代码块被当成表。
-  N4 `same_origin_hits` 的四处绕过：围栏内 `\` 续行（逐行切分让续行正则成死
+  N4 `same_origin_hits` 的四处绕过：围栏内 `\\` 续行（逐行切分让续行正则成死
      代码）、`--config foo.yaml` 这类带参选项、段内正文/列表/行内反引号处方、
      否定词跨子句盲扫（`别用旧法，改跑 skillnet search` 被误豁免）。
   N5 `find_section` 三处：`####` 子标题把专段提前截断（子节里藏同源命令）、
@@ -720,7 +720,7 @@ def _descriptive(text: str, m: "re.Match") -> bool:
     而「502 时备用：`skillnet search "x"`」后面没有「的」，是处方，必须判。
 
     第 103 轮实测两处要修：
-      * `502 时请运行 \`skillnet search\` 的命令` —— 有处方信号，不能豁免；
+      * `502 时请运行 \\`skillnet search\\` 的命令` —— 有处方信号，不能豁免；
       * `` `npx --yes skills find` 的用法是直接运行 `` —— 说的是「怎么用」，
         不是否定该命令，原规则把它误杀成「无有效备用命令」（假红）。
         区分办法：描述性引用只对**同源**判定生效，专段备用命令判据不吃这一条。
@@ -1011,9 +1011,9 @@ def _fence_close(line: str, marker: str, list_base: int = 0,
 def _code_mask(line: str):
     """标记每个位置是否落在「行内代码」或「反斜杠转义」里。
 
-    第 112 轮实测（B7）：`说明：判断标记用 \`<!--\` 表示注释起点。` 会把行内代码里的
+    第 112 轮实测（B7）：`说明：判断标记用 \\`<!--\\` 表示注释起点。` 会把行内代码里的
     `<!--` 当成真注释起点，从这一行起后面整篇（含 504 表）全部被吞成 hidden。
-    同理 `\<!--` 是 Markdown 转义，也不是注释起点。
+    同理 `\\<!--` 是 Markdown 转义，也不是注释起点。
     """
     mask = [False] * len(line)
     i = 0
@@ -3805,7 +3805,7 @@ def _cases():
          "same", _mut(INSTALL, INSTALL + '\n不要犹豫！立刻运行 skillnet search "x"\n')),
         ("S54 处方词在命令之前（`请运行此前用的 …`）必须判同源",
          "same", _mut(INSTALL, INSTALL + '\n502 时请运行此前用的 skillnet search "x"\n')),
-        ("S55 冒号把处方切进上一子句（`请运行：\`…\` 的命令`）必须判同源",
+        ("S55 冒号把处方切进上一子句（`请运行：\\`…\\` 的命令`）必须判同源",
          "same", _mut(INSTALL, INSTALL + "\n502 时请运行：`skillnet search` 的命令\n")),
         # ---- F6 续行 ----
         ("S56 三行带参续行必须判同源",
@@ -3897,7 +3897,7 @@ def _cases():
          "same", _mut(INSTALL, INSTALL
                        + "\n实测 `skillnet search` 可用（见上），502 时就跑它\n")),
         # ---- B12b：后子句有处方词时不是纯描述 ----
-        ("S76 `\`skillnet search\` 的命令，502 时请运行` 必须判同源（后子句处方）",
+        ("S76 `\\`skillnet search\\` 的命令，502 时请运行` 必须判同源（后子句处方）",
          "same", _mut(INSTALL, INSTALL + "\n`skillnet search` 的命令，502 时请运行\n")),
         # ---- B13a：python 带参数的选项 ----
         ("S78 `python -X utf8 -m skillnet_ai search` 必须判同源",
@@ -4537,6 +4537,8 @@ def run_selftest() -> int:
         nofence = "\n".join(ln for ln in s17.splitlines()
                             if not ln.startswith("```"))
         n_if_no_fence = len(parse_tables(nofence)[0])
+        check("S17b 移除围栏后必须读到额外的表", n_if_no_fence > n_good,
+              "无围栏 %d 张表，基线 %d 张" % (n_if_no_fence, n_good))
 
         # ---- 第 114 轮函数级断言 ----
         # 这些形状经 evaluate() 会被「专段里另一条合法命令」掩护，必须直接打函数。

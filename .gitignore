@@ -67,3 +67,7 @@ id_rsa
 id_ed25519
 secrets/
 credentials*.json
+*.autoskills.guard
+.config.yaml.*.tmp
+.onboard-*.tmp/
+.registry.json.*.tmp

@@ -24,9 +24,8 @@ DSH / Codex / Claude / Cursor / Gemini 各自把「长期记忆 + 用户档案 +
    *.bak-*、session-orch/、以及 3 个项目级嵌套 .git 一律不进来 —— 它们要么是
    运行期状态，要么会把私有库撑爆，要么会在 git 里变成子仓库引用（gitlink）。
    导入用**白名单**而不是黑名单：黑名单的宿命就是漏。
-2. **跨端同步默认关闭**。开关是 `.evolution/memory/config.yaml` 的 `sync.enabled`；
-   关闭时 scripts/sync_evolution.py 会把 memory/ 排除出提交（写进本机的
-   .git/info/exclude，不动共享的 .gitignore），打开后才随私有库一起走。
+2. **跨端同步默认关闭**。每台机器在 .evolution/memory/config.yaml 设置 sync.enabled。
+   开启后只有审核通过的记忆文件会进入私有库，配置本身与本机运行状态始终排除。
 3. **写入是追加式**，条目格式与 DSH 一致（`[id:xxxxxxxx] [YYYY-MM-DD] 正文`，
    条目之间单独一行 `§`），这样两个 agent 读同一份文件时格式不打架。
 4. **失败必须可见**：写失败打印 `[ERROR]` 并非零退出，不静默吞（本项目踩过
@@ -42,21 +41,30 @@ DSH / Codex / Claude / Cursor / Gemini 各自把「长期记忆 + 用户档案 +
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:  # pragma: no cover - 老终端
-    pass
+if __package__:
+    from .runtime_io import configure_cli_streams, file_lock
+    from . import private_sync_policy as _policy
+else:
+    _scripts = str(Path(__file__).resolve().parent)
+    if _scripts not in sys.path and not any(
+            os.path.normcase(os.path.abspath(p)) == os.path.normcase(_scripts)
+            for p in sys.path if isinstance(p, str)):
+        sys.path.insert(0, _scripts)
+    from runtime_io import configure_cli_streams, file_lock
+    import private_sync_policy as _policy
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_ROOT = SCRIPT_DIR.parent
@@ -87,14 +95,14 @@ PROJECT_FILES = (
 
 DEFAULT_CONFIG = """\
 # auto-skills 私有记忆层配置
-# 本文件随私有库走；sync.enabled 是「跨端同步」的唯一开关。
-# 因为它随库同步，它是**全局开关**而不是每台机器一份：克隆私有库的新机器一落地就是
-# 库里记的值（`DEFAULT_CONFIG` 里的 false 只对「从没有过私有库」的首次初始化生效）。
+# 本文件只留本机。每台机器单独设置跨端同步开关 sync.enabled。
+# projects/index.json 只记录本机路径。换机后在对应目录运行 bind . --id 原项目ID。
+# 已跟踪的旧配置保留原状，自动同步不再提交该文件的变更。
 version: 1
 
 sync:
   # false = 只在本地（当前设置）：记忆照常读写，但不提交、不推送、不跨机器。
-  # true  = 随私有库 skills-private 一起同步（memory/ 会被纳入提交）。
+  # true  = 将审核通过的记忆文件纳入私有库同步。
   enabled: false
   remote: origin
   branch: main
@@ -157,7 +165,13 @@ def memory_dir() -> Path:
             return Path(os.path.expanduser(raw)).resolve()
         except (OSError, RuntimeError) as exc:
             raise OSError(f"记忆层根无法解析（疑似自环/循环链接）: {raw}（{exc}）") from exc
-    return DEFAULT_MEMORY_DIR
+    try:
+        approved = _policy.validate_evolution_root(DEFAULT_MEMORY_DIR.parent) / DEFAULT_MEMORY_DIR.name
+        if _is_link_like(approved):
+            raise OSError("默认记忆目录不可通过链接指向其他位置")
+        return approved
+    except _policy.PolicyError as exc:
+        raise OSError("私有目录不可用（%s）" % exc) from None
 
 
 def dsh_memories() -> Path:
@@ -285,7 +299,46 @@ def _expected_parent(root_res: Path, rel: str) -> Optional[Path]:
     return None
 
 
-def _landing(rel: str) -> Optional[Path]:
+def _ordinary_windows_target(value: str) -> Optional[str]:
+    """仅将语义不变的 Windows 扩展盘符或标准 UNC 路径转换为普通形式。"""
+    if not value.startswith("\\\\?\\"):
+        return None
+    tail = value[4:]
+    if re.match(r"^[a-zA-Z]:\\", tail):
+        ordinary = tail
+        parts = tail[3:].split("\\")
+    elif tail[:4].lower() == "unc\\":
+        ordinary = "\\\\" + tail[4:]
+        parts = tail[4:].split("\\")
+        if (len(parts) < 3 or len(parts[0]) > 253
+                or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                       for label in parts[0].split("."))
+                or parts[1].lower() in ("pipe", "mailslot", "ipc$")):
+            return None
+    else:
+        return None
+    for part in parts:
+        if (not part or part.endswith(".") or part[-1].isspace()
+                or re.search(r'[\x00-\x1f<>:"/|?*]', part)):
+            return None
+        stem = part.split(".", 1)[0].rstrip().lower()
+        if (stem in _WIN_RESERVED or stem in ("conin$", "conout$", "clock$")
+                or re.fullmatch(r"(?:com|lpt)[0¹²³]", stem)):
+            return None
+    return ordinary
+
+
+def _same_landing(actual: Path, want: Path) -> bool:
+    """并发创建目录时，Windows 的 resolve 可能仅一侧保留扩展路径前缀。"""
+    left, right = os.path.normcase(str(actual)), os.path.normcase(str(want))
+    if left == right:
+        return True
+    if os.name != "nt":
+        return False
+    return _ordinary_windows_target(left) == right or _ordinary_windows_target(right) == left
+
+
+def _landing(rel: str, *, quiet=False) -> Optional[Path]:
     """记忆层内的相对落点 -> 可写路径；越界 / 跨轨 / 被链接改道一律 None。
 
     为什么不能只判「解析后仍在层内」（`_inside_memory`）：若 `memory/projects`
@@ -299,11 +352,13 @@ def _landing(rel: str) -> Optional[Path]:
     try:
         root_res = memory_dir().resolve()
     except (OSError, RuntimeError) as exc:
-        print(f"[ERROR] 记忆层根无法解析，拒绝写入: {exc}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 记忆层根无法解析，拒绝写入: {exc}", file=sys.stderr)
         return None
     exp = _expected_parent(root_res, rel)
     if exp is None:
-        print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点形状非法（不属于记忆层任何一轨），已拒绝: {rel}", file=sys.stderr)
         return None
     path = memory_dir() / rel
     want = exp / Path(rel).name
@@ -316,22 +371,32 @@ def _landing(rel: str) -> Optional[Path]:
     # 注意：这一条与下面的 `path.is_symlink()` 功能重叠——变异 M24（把比较退回父目录）
     # 实测 170/170 仍全绿，因为同目录 symlink 已被 is_symlink 拦下。保留它是为了
     # 平台兜底（某些文件系统/挂载点上 is_symlink 与 resolve 的行为不一致）。
-    if actual is None or os.path.normcase(str(actual)) != os.path.normcase(str(want)):
-        print(f"[ERROR] 落点不在记忆层内（预置 junction/链接或跨轨），已拒绝: {path}", file=sys.stderr)
+    if actual is None or not _same_landing(actual, want):
+        if not quiet:
+            print(f"[ERROR] 落点不在记忆层内（预置 junction/链接或跨轨），已拒绝: {path}", file=sys.stderr)
         return None
     try:
         st = path.stat()
     except FileNotFoundError:
         st = None
     except OSError as exc:
-        print(f"[ERROR] 落点无法探测，拒绝写入: {path}: {exc}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点无法探测，拒绝写入: {path}: {exc}", file=sys.stderr)
         return None
     # is_symlink 不能挂在 `st is not None` 之下：悬空链接的 stat() 抛 FileNotFoundError，
     # 那样就永远跳过 symlink 检查（第 22 轮复核指出）。
-    if path.is_symlink() or (st is not None and getattr(st, "st_nlink", 1) > 1):
+    # POSIX 目录本身及其子目录的 .. 都计入链接数，不属于文件硬链接。
+    if st is not None and rel in ("daily", "projects"):
+        if _is_link_like(path) or not stat.S_ISDIR(st.st_mode):
+            if not quiet:
+                print(f"[ERROR] 记忆目录不可用，已拒绝: {path}", file=sys.stderr)
+            return None
+        return path
+    if path.is_symlink() or (st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1)):
         # 硬链接（NTFS 上无管理员也能建）resolve 看不出来，写进去等于写到层外那个文件；
         # symlink 已被上面的全路径比较挡住，这里再判一次防平台差异。
-        print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
+        if not quiet:
+            print(f"[ERROR] 落点是链接/硬链接（可能指向层外），已拒绝: {path}", file=sys.stderr)
         return None
     return path
 
@@ -388,7 +453,7 @@ def _fenced_child(root: Path, rel: str) -> Optional[Path]:
     # 硬链接同样能把内容搬出目录：NTFS 上普通用户就能 `os.link()`，resolve() 看不出来。
     # AGY 第 25 轮实测：目标侧预置 `MEMORY-archive.md` 硬链接指向层外文件后 export
     # 把层外 SECRET_TOKEN 读出来并入导出、还留档进 archive/，下轮 import 即污染私有库。
-    if path.is_symlink() or (st is not None and getattr(st, "st_nlink", 1) > 1):
+    if path.is_symlink() or (st is not None and (not stat.S_ISREG(st.st_mode) or st.st_nlink > 1)):
         print(f"[ERROR] 目标是链接/硬链接（可能指向目录外），已拒绝: {path}", file=sys.stderr)
         return None
     return path
@@ -420,8 +485,8 @@ def _read_strict(path: Path) -> str:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
-    except UnicodeDecodeError as exc:
-        raise OSError(f"{path} 不是 UTF-8（{exc.reason}），拒绝按替换字符读写") from exc
+    except UnicodeDecodeError:
+        raise OSError("记忆文件不是 UTF-8，已保留原始内容") from None
 
 
 def _project_file(pid: str, name: str) -> Optional[Path]:
@@ -450,18 +515,71 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _write(path: Path, text: str) -> bool:
-    """原子写（同目录临时文件 + 替换）。newline='\\n' 保证跨端 diff 稳定。"""
+@contextmanager
+def _mutation_lock(path: Path):
+    """同一文件的追加、重写和迁移共用锁。数据文件可在锁内原子替换。"""
+    guard = path.with_name("." + path.name + ".autoskills.guard")
+    if _link_unsafe(guard) or _link_unsafe(path):
+        raise OSError("记忆文件或其锁不是可写的普通文件")
+    with file_lock(path):
+        if _link_unsafe(path):
+            raise OSError("记忆文件在等待期间发生变化")
+        yield
+
+
+def _replacement_state(path: Path):
+    """在等待 Windows 读句柄关闭时识别文件被替换、删除和就地修改。"""
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if _policy._link(st) or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise OSError("写入落点不是普通单链接文件")
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _write(path: Path, text: str, *, expected: Optional[str] = None) -> bool:
+    """仅重试 Windows 短暂占用。每次重试前核对目录、原件与临时文件。"""
+    tmp = tmp_state = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex[:8])
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        parent = path.parent.stat()
+        before = _replacement_state(path)
+        candidate = path.with_name(path.name + ".tmp-" + uuid.uuid4().hex[:12])
+        with open(candidate, "x", encoding="utf-8", newline="\n") as fh:
+            tmp = candidate
             fh.write(text)
-        os.replace(tmp, path)
-        return True
+        tmp_state = _replacement_state(tmp)
+        delays = iter((.005, .01, .02, .04, .08, .16))
+        while True:
+            if (not os.path.samestat(parent, path.parent.stat())
+                    or _replacement_state(path) != before
+                    or _replacement_state(tmp) != tmp_state
+                    or (expected is not None and _read_strict(path) != expected)):
+                raise OSError("等待写入期间内容已更改，已保留现有文件，请重新核对")
+            try:
+                os.replace(tmp, path)
+            except OSError as exc:
+                if os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                delay = next(delays, None)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+            else:
+                tmp = None
+                return True
     except OSError as exc:
         print(f"[ERROR] 写入失败 {path}: {exc}", file=sys.stderr)
         return False
+    finally:
+        if tmp is not None:
+            try:
+                if (os.path.samestat(parent, path.parent.stat())
+                        and (tmp_state is None or _replacement_state(tmp) == tmp_state)):
+                    tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _append_text(path: Path, text: str) -> bool:
@@ -475,37 +593,81 @@ def _append_text(path: Path, text: str) -> bool:
         return False
 
 
-def read_config(strict: bool = False) -> Dict[str, str]:
-    """极简两层 YAML 读取（section.key -> str）。只认本项目自己写的这几个键，
-    避免为此引入新依赖；解析不了的复杂结构一律忽略而不是猜。
-
-    `strict=True` 时读失败上抛（CLI 的 `config`/`status` 用它）：打印空清单 + rc=0 会让
-    调用方以为「配置是空的」，而真相是「读不到」（非 UTF-8 / 权限 / 落点被链接改道），
-    两者在脚本里的处置完全不同（AGY 第 30 轮复核 P2）。
-    """
+def _basic_memory_config(text: str) -> Dict[str, str]:
+    """无 PyYAML 时仅支持本工具生成的两层格式，不推测复杂结构和重复项。"""
+    error = "配置超出简写格式或存在重复键，请安装项目 requirements.txt 后核对原件"
     out: Dict[str, str] = {}
+    seen = set()
     section = ""
+    for line in text.removeprefix("\ufeff").splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        entry = re.fullmatch(r"(  )?([A-Za-z_][\w-]*):(?: +([^#]*?))?(?: +#.*)? *", line)
+        if not entry:
+            raise OSError(error)
+        indent, key, value = entry.groups()
+        value = (value or "").strip()
+        if not indent:
+            if key in seen or not ((key in {"sync", "agents"} and not value)
+                                   or (key == "version" and value == "1")):
+                raise OSError(error)
+            seen.add(key)
+            section = key if key != "version" else ""
+            continue
+        dotted = f"{section}.{key}"
+        if dotted in out or not section or not value:
+            raise OSError(error)
+        if value.startswith('"'):
+            try:
+                value = json.loads(value)
+            except ValueError as exc:
+                raise OSError(error) from exc
+        elif not re.fullmatch(r"[\w~./\\-]+", value):
+            raise OSError(error)
+        out[dotted] = value
+    return out
+
+
+def _memory_config(text: str) -> Dict[str, str]:
+    """保留两层字符串接口，按配置文件真实层级读值，歧义键不得启用同步。"""
+    if not text.strip():
+        return {}
     try:
-        config_text = _layer_read("config.yaml")
+        parsed = _policy.yaml_mapping(text)
+    except ModuleNotFoundError as exc:
+        if exc.name != "yaml":
+            raise OSError("配置模块缺失，未启用同步") from exc
+        return _basic_memory_config(text)
+    except ImportError as exc:
+        raise OSError("配置解析依赖不可用，请安装项目 requirements.txt") from exc
+    except (ValueError, TypeError) as exc:
+        raise OSError("记忆配置格式无效或包含重复键，未启用同步") from exc
+    out = {}
+    for section, values in parsed.items():
+        if not isinstance(values, dict):
+            if section in ("sync", "agents") and values is not None:
+                raise OSError("记忆配置分组无效，未启用同步")
+            continue
+        for name, value in values.items():
+            if isinstance(value, (dict, list, set)):
+                if section == "sync" and name == "enabled":
+                    raise OSError("记忆同步开关必须是单个值")
+                continue
+            if isinstance(value, bool):
+                value = "true" if value else "false"
+            out[f"{section}.{name}"] = "" if value is None else str(value)
+    return out
+
+
+def read_config(strict: bool = False) -> Dict[str, str]:
+    """读取配置。CLI 要求严格读取，其他场景出错时关闭记忆同步。"""
+    try:
+        return _memory_config(_layer_read("config.yaml"))
     except OSError as exc:
-        # 非严格路径仍按「没有配置」走（不能让 where 抛栈），但必须留痕：
-        # 静默当空配置会把 sync.enabled 判成关闭，等于悄悄改变同步行为。
         if strict:
             raise
-        print(f"[ERROR] 配置读取失败，按无配置继续: {exc}", file=sys.stderr)
-        config_text = ""
-    for raw in config_text.splitlines():
-        line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
-        if not line.strip():
-            continue
-        if not line.startswith((" ", "\t")):
-            if line.strip().endswith(":"):
-                section = line.strip()[:-1]
-            continue
-        m = re.match(r"^\s+([\w.-]+)\s*:\s*(.*)$", line)
-        if m and section:
-            out[f"{section}.{m.group(1)}"] = m.group(2).strip().strip("'\"")
-    return out
+        print(f"[ERROR] 记忆配置读取失败，已关闭记忆同步（{type(exc).__name__}）", file=sys.stderr)
+        return {}
 
 
 def truthy(value: object, default: bool = False) -> bool:
@@ -519,9 +681,51 @@ def truthy(value: object, default: bool = False) -> bool:
     return default
 
 
+def sync_config_status(expected_directory: Optional[Path] = None) -> Tuple[bool, str]:
+    """私库只读预览与正式同步共用配置判定。失败时仅返回稳定原因，不回显路径。"""
+    try:
+        current = memory_dir()
+        if expected_directory is not None and current != expected_directory:
+            return False, "memory-directory"
+        path = _landing("config.yaml", quiet=True)
+        if path is None or path.parent != current:
+            return False, "memory-config-location"
+        text = _read_strict(path)
+    except (OSError, RuntimeError, ValueError):
+        return False, "memory-config-unreadable"
+    try:
+        value = _memory_config(text).get("sync.enabled", "false")
+        enabled = truthy(value, default=None)
+    except OSError:
+        return False, "memory-config-invalid"
+    return (False, "memory-config-invalid") if enabled is None else (enabled, "")
+
+
 def sync_enabled() -> bool:
-    """跨端同步开关。默认 False：没写配置也当关闭，绝不让记忆悄悄进公开/私有库。"""
-    return truthy(read_config().get("sync.enabled"), default=False)
+    """跨端同步默认关闭。只有能明确读取且已启用才允许共享。"""
+    enabled, issue = sync_config_status()
+    if issue:
+        print(f"[ERROR] 记忆同步未启用，请核对记忆配置（{issue}）", file=sys.stderr)
+    return enabled
+
+
+def _refresh_default_sync_rule(path: Path) -> None:
+    """仅为本安装的默认私库刷新忽略块。显式独立记忆目录不接管上级 Git。"""
+    if os.environ.get(MEMORY_ENV, "").strip() or DEFAULT_MEMORY_DIR != SKILL_ROOT / ".evolution/memory":
+        return
+    try:
+        root = _policy.validate_evolution_root(SKILL_ROOT / ".evolution")
+        if path != root / "memory/config.yaml" or not os.path.lexists(root / ".git"):
+            return
+        manifest = root.parent / "SKILL.md"
+        if (_is_link_like(manifest) or not manifest.is_file() or not _policy._check_root(root)):
+            return
+        with _policy.repository_lock(root, timeout=3):
+            enabled = truthy(read_config(strict=True).get("sync.enabled"), default=False)
+            _policy.refresh_memory_exclude(root, enabled)
+    except (OSError, ValueError, RuntimeError, _policy.PolicyError) as exc:
+        print(f"[WARN] 同步配置已保存，忽略规则未更新（{type(exc).__name__}）。"
+              "请检查私有库和 .git/info/exclude 后重试本命令。", file=sys.stderr)
 
 
 def set_config(dotted: str, value: str) -> Tuple[bool, str]:
@@ -529,46 +733,77 @@ def set_config(dotted: str, value: str) -> Tuple[bool, str]:
     path = _landing("config.yaml")
     if path is None:
         return False, "配置落点不在记忆层内（预置链接），未写入"
-    parts = dotted.split(".")
-    if len(parts) != 2:
-        return False, "只支持 section.key 形式，如 sync.enabled"
-    section, key = parts
     try:
-        text = _read_strict(path)
+        with _mutation_lock(path):
+            result = _set_config_locked(path, dotted, value)
     except OSError as exc:
-        # 读失败不能当「没配置」去陪 DEFAULT_CONFIG：写回会把既有 sync.enabled 整份重置。
-        return False, f"配置读取失败，未写入：{exc}"
-    if not text.strip():
-        text = DEFAULT_CONFIG
+        return False, f"配置未写入（{type(exc).__name__}）"
+    if result[0] and dotted == "sync.enabled":
+        _refresh_default_sync_rule(path)
+    return result
+
+
+def _set_config_locked(path: Path, dotted: str, value: str) -> Tuple[bool, str]:
+    if (not re.fullmatch(r"[\w-]+\.[\w-]+", dotted)
+            or any(ch in value for ch in "\r\n\0")):
+        return False, "只支持 section.key 和单行值，如 sync.enabled=true"
+    section, key = dotted.split(".")
+    if dotted == "sync.enabled":
+        if truthy(value, default=None) is None:
+            return False, "记忆同步开关必须是明确的布尔值"
+        value = "true" if truthy(value) else "false"
+    try:
+        previous = _read_strict(path)
+        text = previous if previous.strip() else DEFAULT_CONFIG
+        old = _memory_config(text)
+    except OSError as exc:
+        return False, f"配置读取失败，已保留原件（{exc}）"
+
     lines = text.splitlines()
-    sec_idx = next(
-        (i for i, ln in enumerate(lines) if ln.strip() == f"{section}:" and not ln.startswith((" ", "\t"))),
-        None,
-    )
-    if sec_idx is None:
-        lines += ["", f"{section}:", f"  {key}: {value}"]
-        return (_write(path, "\n".join(lines) + "\n"), dotted)
-    end = len(lines)
-    for j in range(sec_idx + 1, len(lines)):
-        ln = lines[j]
-        if ln.strip() and not ln.startswith((" ", "\t")):
-            end = j
-            break
-    for j in range(sec_idx + 1, end):
-        m = re.match(r"^(\s+)" + re.escape(key) + r"\s*:", lines[j])
-        if m:
-            lines[j] = f"{m.group(1)}{key}: {value}"
-            return (_write(path, "\n".join(lines) + "\n"), dotted)
-    lines.insert(sec_idx + 1, f"  {key}: {value}")
-    return (_write(path, "\n".join(lines) + "\n"), dotted)
+    heading = re.compile(r"^" + re.escape(section) + r"\s*:\s*(?:#.*)?$")
+    top = next((i for i, line in enumerate(lines) if heading.fullmatch(line.lstrip("\ufeff"))), None)
+    written = value if dotted == "sync.enabled" else json.dumps(value, ensure_ascii=False)
+    if top is None:
+        lines += ["", f"{section}:", f"  {key}: {written}"]
+    else:
+        replaced = False
+        for j in range(top + 1, len(lines)):
+            ln = lines[j]
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            if not ln.startswith((" ", "\t")):
+                break
+            prefix = re.match(r"^([ \t]+)" + re.escape(key) + r"\s*:", ln)
+            if prefix:
+                comment = re.search(r"([ \t]+#.*)$", ln)
+                lines[j] = f"{prefix.group(1)}{key}: {written}" + (comment.group(1) if comment else "")
+                replaced = True
+                break
+        if not replaced:
+            lines.insert(top + 1, f"  {key}: {written}")
+    updated = "\n".join(lines) + "\n"
+    try:
+        if _memory_config(updated) != {**old, dotted: value}:
+            return False, "配置不能原位更新，已保留原件"
+    except OSError:
+        return False, "配置不能原位更新，已保留原件"
+    return (updated == text or _write(path, updated, expected=previous), dotted)
 
 
 # --------------------------------------------------------------------------- #
 # 目录骨架
 # --------------------------------------------------------------------------- #
+def _ensure_file(path: Path, body: str) -> bool:
+    try:
+        with _mutation_lock(path):
+            return not path.exists() and _write(path, body)
+    except OSError as exc:
+        print(f"[ERROR] 创建记忆文件失败（{type(exc).__name__}）", file=sys.stderr)
+        return False
+
+
 def ensure_layout() -> List[str]:
     """建骨架，返回「本次新建了什么」（已存在的不动）。幂等。"""
-    root = memory_dir()
     created: List[str] = []
     for sub in ("daily", "projects"):
         d = _landing(sub)
@@ -591,14 +826,15 @@ def ensure_layout() -> List[str]:
         p = _landing(name)
         if p is None or p.exists():
             continue
-        if _write(p, body):
+        if _ensure_file(p, body):
             created.append(name)
     gi = _landing(".gitignore")
     if gi is not None and not gi.exists():
-        if _write(
+        if _ensure_file(
             gi,
             "# 记忆层只收「记忆形状」的文件；其它落到这里的运行期产物不进版本库\n"
-            "*.tmp*\n*.log\n__pycache__/\n**/.git/\n*.lock\n",
+            "/config.yaml\n/projects/index.json\n*.tmp*\n*.log\n__pycache__/\n**/.git/\n"
+            "*.lock\n*.autoskills.guard\n",
         ):
             created.append(".gitignore")
     return created
@@ -617,27 +853,35 @@ def make_entry(text: str, branch: str = "") -> str:
     return f"[id:{uuid.uuid4().hex[:8]}] [{datetime.now().strftime('%Y-%m-%d')}]{tag} {body}"
 
 
-def append_entry(path: Path, text: str, branch: str = "") -> bool:
-    """追加一条记忆。非空文件先确保以 § 收尾，再加条目，保持 DSH 的段落约定。"""
+def _append_entry_once(path: Path, text: str, branch: str = "") -> Tuple[bool, bool]:
+    """返回（操作成功，本次有新写入）。只在同一文件、同一分支比较完整正文。"""
     if not str(text).strip():
-        return False
+        return False, False
+    fresh = make_entry(text, branch)
     try:
-        existing = _read_strict(path)
+        with _mutation_lock(path):
+            existing = _read_strict(path)
+            body = entry_body(fresh)
+            if path.name in {"USER.md", "MEMORY.md", "KEY.md"} and body and body in existing:
+                tag = entry_branch(fresh)
+                if any(body in item and entry_branch(item) == tag and entry_body(item) == body
+                       for item in split_entries(existing)):
+                    return True, False
+            chunk = ""
+            if existing.strip() and not re.search(rf"(^|\n)\s*{re.escape(SEP)}\s*$", existing):
+                chunk = f"\n{SEP}\n"
+            elif existing and not existing.endswith("\n"):
+                chunk = "\n"
+            ok = _append_text(path, chunk + fresh + f"\n{SEP}\n")
+            return ok, ok
     except OSError as exc:
-        # 读失败不能当成「空文件」继续写：分不清上一条有没有收尾，硬追加会把新条目
-        # 粘到上一条正文尾部（两条合成一条，旧条目再也没法按 id 精确匹配）。
-        print(f"[ERROR] 读取失败，未追加 {path}: {exc}", file=sys.stderr)
-        return False
-    chunk = ""
-    if existing.strip() and not re.search(rf"(^|\n)\s*{re.escape(SEP)}\s*$", existing):
-        # 收尾必须是「独立一行」的 §：`...正文§`（无换行）或 `§正文` 都不算，
-        # 直接追加会粘成 `§[id:…]`，split_entries 的分隔行正则认不出来（第 20 轮自查）。
-        chunk += f"\n{SEP}\n"
-    elif existing and not existing.endswith("\n"):
-        # 末行没有换行符（手工编辑常见）：先补一个，否则新条目会粘在上一行尾部。
-        chunk += "\n"
-    chunk += make_entry(text, branch) + f"\n{SEP}\n"
-    return _append_text(path, chunk)
+        print(f"[ERROR] 读取或锁定失败，未追加 {path}: {exc}", file=sys.stderr)
+        return False, False
+
+
+def append_entry(path: Path, text: str, branch: str = "") -> bool:
+    """追加长期记忆。相同作用域中已有的完整记忆视作成功，保留原日期和编号。"""
+    return _append_entry_once(path, text, branch)[0]
 
 
 def append_daily(text: str, when: Optional[datetime] = None,
@@ -655,14 +899,23 @@ def append_daily(text: str, when: Optional[datetime] = None,
         return False, path
     if landed is None:
         return False, path
-    prefix = ""
-    if not path.exists():
-        prefix = f"# {when.strftime('%Y-%m-%d')}\n\n"
     br = " ".join(str(branch if branch is not None else _current_branch(Path.cwd()))
                   .replace("[", " ").replace("]", " ").split())
     tag = f" [git {br}]" if br else ""
     line = f"- [{when.strftime('%H:%M')}]{tag} {' '.join(str(text).strip().split())}\n"
-    return (_append_text(path, prefix + line)), path
+    try:
+        with _mutation_lock(path):
+            # 日志记录每次发生的事件。内容相同依然保留，日期标题仅生成一次。
+            if not path.exists() or not path.stat().st_size:
+                prefix = f"# {when.strftime('%Y-%m-%d')}\n\n"
+            else:
+                with path.open("rb") as stream:
+                    stream.seek(-1, os.SEEK_END)
+                    prefix = "" if stream.read(1) == b"\n" else "\n"
+            return _append_text(path, prefix + line), path
+    except OSError as exc:
+        print(f"[ERROR] 日志未追加（{type(exc).__name__}）", file=sys.stderr)
+        return False, path
 
 
 # --------------------------------------------------------------------------- #
@@ -983,7 +1236,6 @@ def drop_archived(text: str, rel: str) -> Tuple[str, int]:
     arc_rel = _archive_rel(rel)
     if not arc_rel:
         return text, 0
-    arc = memory_dir() / arc_rel
     # 不要前置 `.exists()`：悬空 symlink 与 3.14+ 的 OSError 都返回 False，会绕过
     # `_read_strict` 把归档轨当空 → 已归档条目静默复活（第 21 轮实测）。
     archived = split_entries(_layer_read(arc_rel))
@@ -1044,45 +1296,33 @@ def _tomb_load() -> Dict[str, Dict[str, set]]:
     # 读失败必须向上抛：把墓碑读成空 = 已删除的条目会被重新拉回主轨。
     # 调用方（import_from）按文件兜底，个别文件读失败只跳过该文件。
     # 走 `_layer_read` 而不是直接拼路径：墓碑被换成层外链接时不能跟着去读。
-    lines = _layer_read(TOMBSTONE_FILE).splitlines()
-    for line in lines:
+    # JSON 文本里的 U+2028、U+0085 等不是记录分隔符。
+    lines = _layer_read(TOMBSTONE_FILE).removeprefix("\ufeff").split("\n")
+    for number, line in enumerate(lines, 1):
         line = line.strip()
         if not line:
             continue
         try:
-            rec = json.loads(line)
-        except Exception as exc:
-            # 必须**中止**，不能跳过：墓碑少一条，已删除的记忆就会在下次快照里复活，
-            # 而 import 还会报 [OK] / rc=0（AGY 第 24 轮复核实测：删过的条目被写回主轨，
-            # 自动推送链路随后把它重新推上远端私有库）。
-            raise OSError(
-                f"墓碑行损坏，拒绝继续（已删除条目可能复活）: {line[:80]!r}: {exc}") from exc
-        if not isinstance(rec, dict):      # 合法 JSON 但不是对象（123 / null / [] / "x"）
-            raise OSError(f"墓碑行不是 JSON 对象，拒绝继续: {line[:80]!r}")
+            rec = _policy._parse_row(line)
+        except (ValueError, RecursionError):
+            raise OSError(f"墓碑第 {number} 行损坏，拒绝继续以保留已删除条目状态") from None
+        if not isinstance(rec, dict):
+            raise OSError(f"墓碑第 {number} 行不是 JSON 对象")
         rel_raw = rec.get("rel")
         if not isinstance(rel_raw, str) or not rel_raw.strip():
-            # 非字符串（123 / true / ["MEMORY.md"]）与纯空白同样算坏行：`str()` 强转会
-            # 安静造出一个永远配不上的键，等于放行（AGY 第 26 轮实测全部静默入表）。
-            raise OSError(f"墓碑行 rel 不是非空字符串，拒绝继续: {line[:80]!r}")
+            raise OSError(f"墓碑第 {number} 行缺少有效的 rel")
         rel = _tomb_key(rel_raw)
         if not rel or _has_parent_ref(rel_raw) or ".." in rel.split("/"):
-            # `{"rel":"./"}` 归一后是空键、`../x` 归一后能逃出记忆层：都不该进表。
-            raise OSError(f"墓碑行 rel 归一后非法，拒绝继续: {line[:80]!r}")
+            raise OSError(f"墓碑第 {number} 行的 rel 无效")
         tid = rec.get("id")
         ttext = rec.get("text")
-        for _k, _v in (("id", tid), ("text", ttext)):
-            if _v is not None and not isinstance(_v, str):
-                raise OSError(
-                    f"墓碑行 {_k} 不是字符串，拒绝继续（无法判定删过什么）: {line[:80]!r}")
-        # entry_id() 统一返回小写，墓碑也必须小写，否则 `[id:ABCDEF12]` 的墓碑
-        # 与 `abcdef12` 对不上，删过的条目在下一次 import 时原样复活（AGY 第 30 轮实测）。
+        for key, value in (("id", tid), ("text", ttext)):
+            if value is not None and not isinstance(value, str):
+                raise OSError(f"墓碑第 {number} 行的 {key} 不是字符串")
         tid = (tid or "").strip().lower()
         ttext = (ttext or "").strip()
         if not tid and not ttext:
-            # `{"rel":"MEMORY.md"}` 形状像墓碑、其实什么都没说：按「删过 0 条」放行，
-            # 已删条目会原样写回主轨且 rc=0（AGY 第 25 轮实测 resurrected=True）。
-            raise OSError(
-                f"墓碑行既无 id 也无 text，拒绝继续（已删除条目可能复活）: {line[:80]!r}")
+            raise OSError(f"墓碑第 {number} 行缺少 id 和 text，拒绝继续以保留已删除条目状态")
         slot = out.setdefault(rel, {"ids": set(), "texts": set()})
         if tid:
             slot["ids"].add(tid)
@@ -1130,6 +1370,23 @@ def _is_link_like(path: Path) -> bool:
     return tag in (_IO_REPARSE_TAG_SYMLINK, _IO_REPARSE_TAG_MOUNT_POINT)
 
 
+def _link_stays_inside(link_path: Path, root: Path) -> bool:
+    """链接/目录解析后是否仍在 `root` 之内（并再判一次记忆层）。
+
+    抽成谓词而不是写在 `projects` 分支里，是为了让判据在**建不出 junction 的环境**里
+    也能直接验这个判定——agy 第 45 轮 C1 实测：评审方沙箱里 `mklink /J` 失败，端到端
+    判据只剩 SKIP，等于「层内链接不误判」这条从未被执行。`projects` 分支与判据共用同一份
+    实现，改这里就是改那里。
+    """
+    try:
+        _link_real = Path(os.path.realpath(str(link_path)))
+        _root_real = Path(os.path.realpath(str(root)))
+        _link_real.relative_to(_root_real)
+        return _inside_memory(_link_real)
+    except (ValueError, OSError):
+        return False
+
+
 def _link_unsafe(path: Path) -> bool:
     """`path` 被预置成链接/硬链接（含悬空链接）时返回 True。
 
@@ -1145,7 +1402,7 @@ def _link_unsafe(path: Path) -> bool:
         return False
     except OSError:
         return True
-    return getattr(st, "st_nlink", 1) > 1
+    return not stat.S_ISREG(st.st_mode) or st.st_nlink > 1
 
 
 def _file_lock(lock_path: Path):
@@ -1236,10 +1493,11 @@ def _rel_of_path(path: Path) -> str:
         return ""
 
 
-def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -> bool:
+def _rewrite_entries(path: Path, entries: List[str], default_header: str = "", *,
+                     expected: Optional[str] = None) -> bool:
     """把条目列表写回文件：保留原文件头（或补 default_header），条目间用单独一行 `§` 分隔。"""
     try:
-        existing = _read_strict(path)
+        existing = _read_strict(path) if expected is None else expected
     except OSError as exc:
         # 读失败不能退化成「空文件头」：那会把文件头（如 `# MEMORY`）写没，
         # 且调用方拿到的仍是 True——归档/删除都走这里。
@@ -1250,7 +1508,7 @@ def _rewrite_entries(path: Path, entries: List[str], default_header: str = "") -
         header = default_header
     body = "\n\n§\n\n".join(entries).strip()
     text = header + (body + "\n" if body else "")
-    return _write(path, text)
+    return _write(path, text, expected=existing)
 
 
 def _archive_target(scope: str, project: Optional[str] = None) -> Optional[Path]:
@@ -1317,8 +1575,18 @@ def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict
     if src is None or dst is None:
         return {"ok": False, "reason": f"作用域 {scope} 没有可用的归档轨"}
     try:
-        entries = split_entries(_read_strict(src))
-        archived = split_entries(_read_strict(dst))   # 不前置 exists：见 drop_archived 的注释
+        with _mutation_lock(src), _mutation_lock(dst):
+            return _archive_locked(src, dst, ident)
+    except OSError as exc:
+        return {"ok": False, "reason": f"归档未完成（锁或 IO 失败）：{exc}"}
+
+
+def _archive_locked(src: Path, dst: Path, ident: str) -> Dict[str, object]:
+    try:
+        before_src = _read_strict(src)
+        entries = split_entries(before_src)
+        before_dst = _read_strict(dst)  # 不前置 exists：见 drop_archived 的注释
+        archived = split_entries(before_dst)
     except OSError as exc:
         # 归档轨或主轨读失败时**必须中止**：把读失败当成「空归档」写回去，
         # 会把既有归档整份抹掉（只剩这次移入的一条）。
@@ -1329,11 +1597,12 @@ def archive_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict
     if len(hits) > 1:
         return {"ok": False, "reason": f"匹配到 {len(hits)} 条，请改用条目 id 或更精确的正文"}
     moved = entries.pop(hits[0])
-    archived.append(moved)
-    if not _rewrite_entries(dst, archived, default_header=ARCHIVE_HEADER):
+    if moved not in archived:
+        archived.append(moved)
+    if not _rewrite_entries(dst, archived, default_header=ARCHIVE_HEADER, expected=before_dst):
         return {"ok": False, "reason": f"写入归档轨失败，主轨未改动：{dst}"}
-    if not _rewrite_entries(src, entries):
-        return {"ok": False, "reason": f"归档已写入但主轨写回失败（同一内容现在两处都有）：{src}"}
+    if not _rewrite_entries(src, entries, expected=before_src):
+        return {"ok": False, "reason": f"归档已写入但主轨写回失败（请核对现有内容后重试）：{src}"}
     return {"ok": True, "from": str(src), "to": str(dst), "moved": moved,
             "message": f"已归档到 {dst.name}：{moved[:60]}"}
 
@@ -1361,7 +1630,7 @@ def delete_entry(scope: str, ident: str, project: Optional[str] = None) -> Dict[
         return {"ok": False,
                 "reason": f"锁文件位置是链接/硬链接，拒绝删除：{lock_path}"}
     try:
-        with _file_lock(lock_path):
+        with _mutation_lock(src), _file_lock(lock_path):
             return _delete_locked(src, ident)
     except OSError as exc:
         return {"ok": False, "reason": f"删除未完成（锁/IO 失败，未改动主轨）：{exc}"}
@@ -1375,7 +1644,8 @@ def _delete_locked(src: Path, ident: str) -> Dict[str, object]:
     resurrected=True）。宁可这次不删，也不要删了又复活。
     """
     try:
-        entries = split_entries(_read_strict(src))
+        before_src = _read_strict(src)
+        entries = split_entries(before_src)
     except OSError as exc:
         return {"ok": False, "reason": f"读取失败，未删除：{exc}"}
     hits = _match_entries(entries, ident)
@@ -1387,7 +1657,7 @@ def _delete_locked(src: Path, ident: str) -> Dict[str, object]:
     if not _tomb_add(_rel_of_path(src), removed):
         return {"ok": False,
                 "reason": "墓碑写入失败，为免条目下次快照被拉回，本次未删除"}
-    if not _rewrite_entries(src, entries):
+    if not _rewrite_entries(src, entries, expected=before_src):
         return {"ok": False,
                 "reason": f"写回失败，未删除：{src}（墓碑已记录，可直接重试）"}
     return {"ok": True, "removed": removed, "message": f"已删除：{removed[:60]}"}
@@ -1420,22 +1690,32 @@ def inject_build(project: Optional[str] = None, branch: Optional[str] = None,
     if branch is None:
         # 只有「没传」才自动探测；显式传 "" 表示「按未知分支处理」（只给无标记条目）。
         probe = None
+        # 已绑定的项目 id **优先**：cwd 里恰好有同名目录时，不能让那个目录抢走分支探测
+        # （agy 第 34 轮 M3：`--project myid` 探到 ./myid 的 main，KEY.md 按错分支过滤）。
         try:
-            if project and Path(str(project)).expanduser().is_dir():
-                probe = Path(str(project)).expanduser()
+            # 一旦索引里有这个 id 的绑定路径，`--project <id>` 就**不再当相对路径**去探 cwd：
+            # 旧版跨机同步的 index.json 可能包含异机绑定，而 cwd 恰有同名目录，
+            # 那个目录会冒充真实项目探出错误分支（agy 第 44 轮 C2 实测）。
+            _bound_known = False
+            if project and not pid_err:
+                try:
+                    meta = (load_index(strict=True).get("projects", {}) or {}).get(pid, {})
+                except OSError as exc:
+                    # 索引坏了只影响「探分支」这一件事：记进 errors 后仍要输出合法 JSON。
+                    # 此处无保护调用会让 `inject --json` 吐空 stdout（AGY 第 24 轮复核实测）。
+                    meta = {}
+                    errors.append(f"branch: {exc}")
+                if isinstance(meta, dict) and meta.get("path"):
+                    _bound_known = True
+                    _bp = Path(str(meta["path"]))
+                    if _bp.is_dir():
+                        probe = _bp
+            if probe is None and project and not _bound_known:
+                _dp = Path(str(project)).expanduser()
+                if _dp.is_dir():
+                    probe = _dp
         except Exception:
             probe = None
-        if probe is None and not pid_err:
-            # 传的是已绑定的项目 id：用它的绑定路径探分支，否则会错用当前 cwd 仓库的分支。
-            try:
-                meta = (load_index(strict=True).get("projects", {}) or {}).get(pid, {})
-            except OSError as exc:
-                # 索引坏了只影响「探分支」这一件事：记进 errors 后仍要输出合法 JSON。
-                # 此处无保护调用会让 `inject --json` 吐空 stdout（AGY 第 24 轮复核实测）。
-                meta = {}
-                errors.append(f"branch: {exc}")
-            if isinstance(meta, dict) and meta.get("path"):
-                probe = Path(str(meta["path"]))
         br = _current_branch(probe or Path.cwd())
     else:
         br = str(branch).strip()
@@ -1518,10 +1798,10 @@ def load_index(strict: bool = False) -> Dict[str, Dict[str, str]]:
     if not raw.strip():
         return {"projects": {}}
     try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        data = _policy._parse_row(raw.removeprefix("\ufeff"))
+    except (ValueError, RecursionError):
         if strict:
-            raise OSError(f"index.json 不是合法 JSON（{exc.msg}），拒绝当作空索引") from exc
+            raise OSError("index.json 格式有误，请检查重复键与数值范围。已保留原索引") from None
         print("[ERROR] index.json 损坏，按空索引继续（不写回）", file=sys.stderr)
         return {"projects": {}}
     if (not isinstance(data, dict)
@@ -1544,13 +1824,44 @@ def save_index(data: Dict[str, Dict[str, str]]) -> bool:
     return _write(path, json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
 
 
+def _project_key(path_like: str) -> str:
+    """与绑定写入使用同一种绝对路径。仅 Windows 折叠路径大小写。"""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path_like))))
+
+
+def _bound_project(data: dict, key: str) -> Optional[str]:
+    for pid, meta in data.items():
+        if pid == "ids" or not isinstance(meta, dict):
+            continue
+        path = meta.get("path")
+        if isinstance(path, str) and path and os.path.normcase(os.path.normpath(path)) == key:
+            return pid
+    return None
+
+
 def derive_id(path_like: str) -> str:
-    """没有绑定时给路径派生一个稳定 id（md5 前 12 位）。
-    注意：DSH 自己的 id 是它内部算法，与这里不同源——所以「绑定」优先于派生。"""
+    """没有绑定时给路径派生稳定 id（md5 前 12 位）。绑定始终优先。"""
     import hashlib
 
-    key = os.path.normcase(os.path.abspath(os.path.expanduser(str(path_like)))).lower()
-    return hashlib.md5(key.encode("utf-8")).hexdigest()[:12]
+    return hashlib.md5(_project_key(path_like).encode("utf-8")).hexdigest()[:12]
+
+
+def _legacy_project_hint(key: str, data: dict, *, dirs=None) -> None:
+    """提示 POSIX 旧版折叠大小写的未绑定目录，不猜测归属或自动迁移。"""
+    if os.name == "nt" or key == key.lower():
+        return
+    old = derive_id(key.lower())
+    if old in data or old in (data.get("ids") or {}):
+        return
+    if dirs is not None:
+        if old not in dirs:
+            return
+    else:
+        root = _landing("projects")
+        if root is None or _is_link_like(root / old) or not (root / old).is_dir():
+            return
+    print(f"[WARN] 检测到旧版忽略大小写的项目目录 {old}。"
+          f"确认属于当前项目后，在该项目目录运行 agent_memory.py bind . --id {old}。", file=sys.stderr)
 
 
 def resolve_project(project: Optional[str]) -> Tuple[str, str]:
@@ -1579,12 +1890,10 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
         # 别去派生（派生 id 依赖 cwd，会静默写到另一个项目目录，第 21 轮实测）。
         return proj, "按已登记项目"
     raw = proj or os.getcwd()
-    norm = os.path.normcase(os.path.abspath(os.path.expanduser(raw))).lower()
-    for pid, meta in data.items():
-        if pid == "ids":
-            continue
-        if isinstance(meta, dict) and os.path.normcase(str(meta.get("path", ""))).lower() == norm:
-            return pid, f"按路径绑定 {meta.get('path')}"
+    norm = _project_key(raw)
+    bound = _bound_project(data, norm)
+    if bound is not None:
+        return bound, f"按路径绑定 {data[bound].get('path')}"
     # 只接受「纯目录名」形态的 id。此前这里直接 `memory_dir()/"projects"/proj`，
     # 而 pathlib 拼接绝对路径时会**替换掉**基路径：传 `--project C:\x\y` 时
     # `.../projects/C:\x\y` 变成 `C:\x\y` 本身，`is_dir()` 为真 → 把整条绝对路径
@@ -1616,6 +1925,7 @@ def resolve_project(project: Optional[str]) -> Tuple[str, str]:
                 f"裸名请先 `bind <路径> --id {proj}`（按路径派生会随 cwd 漂移，写进去也读不回）")
         print(f"[WARN] --project {proj!r} 不是已绑定 id，也不是已登记项目；"
               f"按路径派生 id={pid}（写 projects/{pid}/）", file=sys.stderr)
+    _legacy_project_hint(norm, data)
     return pid, f"派生自 {raw}"
 
 
@@ -1808,9 +2118,7 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
     """把一个 agent 的记忆目录按形状导入私有记忆层。幂等：只覆盖「源更新」的文件。
 
     `journal=False` 用于「推送到私有库之前自动快照」这条路径：import 会写一行
-    journal/ 记录，而 journal/ 本身是要提交的内容之一，写在 `git add -A` 之前就等于
-    「本轮必然有改动」，会让同步侧 `did_work` 的判空守卫失效（并发后到者每轮凭空
-    产出两个纯噪音提交）。调用方只在真正写入文件时才需要那条日志。
+    journal/ 记录。自动快照不写这条日志，以免没有新记忆时依然产生空转提交。
 
     内容相同一律跳过（先比内容、再比 mtime）：DSH 每轮都会重写当天日志，
     光看 mtime 会把「内容没变只被 touch」也算成一次改动，凭空制造提交。
@@ -1946,19 +2254,23 @@ def import_from(source: Optional[Path], dry: bool = False, force: bool = False,
         if dry:
             stats["planned"] += 1
             continue
-        if target.exists():
-            _backup(target, tag)
-        # 只有真的写进去才算「写入」：先计数再写会让「拒绝访问/占用」也报成成功，
-        # 而这条汇总正是事后判断「快照有没有生效」的唯一凭据。
-        if _write(target, src_text):
+        try:
+            with _mutation_lock(target):
+                # 慢速读取、合并与比较均在锁外进行。期间有人追加就保留新版本，下次再合并。
+                if _read_strict(target) != target_text:
+                    raise OSError("本地记忆已更新，未覆盖")
+                if target.exists():
+                    _backup(target, tag)
+                if not _write(target, src_text):
+                    raise OSError("写入失败")
             stats["copied"] += 1
-        else:
+        except OSError as exc:
             stats["failed"] += 1
-            print(f"[ERROR] 导入失败: {rel}", file=sys.stderr)
+            print(f"[ERROR] 导入失败: {rel}（{exc}）", file=sys.stderr)
     if not dry and journal:
         # ok 必须跟着 failed 走：全失败还写 ok=True，等于账本自证成功。
         journal_record("memory", ok=(stats["failed"] == 0), action="import",
-                       source=str(src), files=stats["copied"],
+                       files=stats["copied"],
                        skipped=stats["skipped"], failed=stats["failed"])
     _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
     if stats.get("archived_dropped"):
@@ -2076,7 +2388,7 @@ def export_to(target: Optional[Path], dry: bool = False, force: bool = False) ->
             print(f"[ERROR] 导出失败: {rel}", file=sys.stderr)
     if not dry:
         journal_record("memory", ok=(stats["failed"] == 0), action="export",
-                       target=str(dst), files=stats["copied"],
+                       files=stats["copied"],
                        failed=stats["failed"])
     _tail_note = f" / 失败 {stats['failed']}" if stats["failed"] else ""
     if dry:
@@ -2288,21 +2600,42 @@ def search(keyword: str, scopes: Optional[List[str]] = None,
     agents = root / "AGENTS.md"
     agents_err: Optional[str] = None
     try:
-        if _kind(agents) == "file":
+        _ak = _kind(agents)
+        if _ak == "file":
             targets.append((agents, "AGENTS.md"))
+        elif _ak is None and os.path.lexists(agents):
+            # 悬空/循环链接：`_kind` 不抛异常而是返回 None，旧写法因此静默漏过，
+            # 搜索照报 [OK] 但规则文件根本没参与（agy 第 34 轮 M1）。
+            agents_err = "落点不可用（悬空/循环链接）"
     except OSError as exc:
         # 先只记下来：它是否属于本次搜索范围要等 scope 过滤之后才知道。
         agents_err = str(exc)
     if scopes:
         targets = [(f, r) for f, r in targets if any(_scope_matches(r, s) for s in scopes)]
         if not targets:
-            # 一个文件都没匹配上，多半是拼错或用了不存在的别名：必须说出来，
-            # 否则「0 命中」与「作用域根本不存在」在输出上完全一样。
-            print(f"[ERROR] --scope 没有匹配到任何文件: {', '.join(scopes)}"
-                  f"（可用：{', '.join(sorted(_SCOPE_ALIAS))}，或直接写相对路径前缀）",
-                  file=sys.stderr)
-            if errors is not None:
-                errors.append(f"scope 未匹配: {', '.join(scopes)}")
+            # 只在**作用域名本身不像已知作用域**时报错：`--scope daily` 落在空的
+            # daily/ 上是合法的 0 命中，旧写法报成「作用域不存在」并 rc=1
+            # （agy 第 34 轮 M4）。
+            _valid = set(_SCOPE_ALIAS) | {"AGENTS.md"}
+            _bogus = []
+            for _s in scopes:
+                _head = _norm_rel(_s).split("/")[0]
+                if _head in _valid:
+                    continue
+                try:
+                    if (root / _head).is_dir():
+                        continue
+                except OSError:
+                    pass
+                _bogus.append(_s)
+            if _bogus:
+                # 拼错或用了不存在的别名：必须说出来，否则「0 命中」与
+                # 「作用域根本不存在」在输出上完全一样。
+                print(f"[ERROR] --scope 没有匹配到任何文件: {', '.join(_bogus)}"
+                      f"（可用：{', '.join(sorted(_SCOPE_ALIAS))}，或直接写相对路径前缀）",
+                      file=sys.stderr)
+                if errors is not None:
+                    errors.append(f"scope 未匹配: {', '.join(_bogus)}")
         if agents_err is not None and not any(_scope_matches("AGENTS.md", s) for s in scopes):
             # AGENTS.md 不在本次作用域里：它读不读得到，不影响这次搜索的完整性
             # （AGY 第 32 轮实测：`--scope memory` 曾被它的探测失败连带判成 rc=1）。
@@ -2356,6 +2689,11 @@ def list_tree() -> Dict[str, object]:
         # 把它抬到清单可见的位置，否则它只留在 stderr 里。
         errs.append(f"{stats['failed']} 个文件/目录无法探测")
     agents = _landing("AGENTS.md")
+    if agents is None and os.path.lexists(root / "AGENTS.md"):
+        # 文件在那儿、`_landing` 却拒绝（硬链接/junction 指向层外）：静默跳过会让
+        # `list` 报 [OK] 且少一份规则文件，退出码却是 0（agy 第 34 轮 M1）。
+        print("[ERROR] 规则文件落点被拒（未计入清单）: AGENTS.md", file=sys.stderr)
+        errs.append("AGENTS.md: 落点不在记忆层内（已拒绝，未计入文件数）")
     try:
         if agents is not None and _kind(agents) == "file":
             info["files"].append({"rel": "AGENTS.md", "bytes": agents.stat().st_size})
@@ -2369,7 +2707,14 @@ def status() -> Dict[str, object]:
     root = memory_dir()
     tree = list_tree()
     errs: List[str] = list(tree.get("errors") or [])
-    data = load_index(strict=True).get("projects", {})
+    try:
+        data = load_index(strict=True).get("projects", {})
+    except OSError as exc:
+        # status 是诊断入口：索引坏了更要出 JSON 并让退出码非零，而不是崩在输出之前
+        # （agy 第 34 轮 M2：stdout 为空，等于什么都没诊断出来）。
+        print(f"[ERROR] 项目索引读取失败（未当空索引）: {exc}", file=sys.stderr)
+        errs.append(f"projects/index.json: {exc}")
+        data = {}
     _pj = _landing("projects")
     try:
         real_projects = (sorted(p.name for p in _pj.iterdir() if p.is_dir())
@@ -2397,6 +2742,7 @@ def status() -> Dict[str, object]:
         "projects": len(real_projects),
         "bound_projects": len([k for k in data if k != "ids"]),
         "dsh_memories": str(dsh_memories()),
+        "dsh_agents": str(dsh_agents()),
         "codex_agents": str(codex_agents()),
         "current_branch": _current_branch(Path.cwd()),
     }
@@ -2406,7 +2752,10 @@ def status() -> Dict[str, object]:
 # 日志（可选依赖，缺失不影响主流程）
 # --------------------------------------------------------------------------- #
 try:
-    from op_journal import record as journal_record
+    if __package__:
+        from .op_journal import record as journal_record
+    else:
+        from op_journal import record as journal_record
 except Exception:  # pragma: no cover
     def journal_record(*_a, **_k):
         return False
@@ -2505,6 +2854,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.cmd == "where":
         print(f"memory_dir    : {memory_dir()}")
         print(f"dsh_memories  : {dsh_memories()}")
+        print(f"dsh_agents    : {dsh_agents()}")
         print(f"codex_agents  : {codex_agents()}")
         print(f"sync.enabled  : {sync_enabled()}")
         return 0
@@ -2534,7 +2884,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             # 骨架不完整时不能说「就绪」并返回 0：创建失败（悬空 junction / 权限）必须
             # 让调用方看得见（第 23 轮 codex 审查指出）。
             print(f"[ERROR] 记忆层不完整，缺少: {', '.join(missing)}", file=sys.stderr)
-            print(f"  已新建: " + (", ".join(created) if created else "（无）"))
+            print("  已新建: " + (", ".join(created) if created else "（无）"))
             return 1
         print(f"[OK] 记忆层就绪: {root}")
         print("  新建: " + (", ".join(created) if created else "（无，已存在）"))
@@ -2546,9 +2896,9 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                 print("[ERROR] 用法：--set sync.enabled=true", file=sys.stderr)
                 return 2
             key, value = args.set.split("=", 1)
-            ok, _ = set_config(key.strip(), value.strip())
+            ok, detail = set_config(key.strip(), value.strip())
             if not ok:
-                print("[ERROR] 写配置失败", file=sys.stderr)
+                print(f"[ERROR] 写配置失败（{detail}）", file=sys.stderr)
                 return 1
             print(f"[OK] {key.strip()} = {value.strip()}")
         try:
@@ -2594,11 +2944,14 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             if path is None:
                 print(f"[ERROR] 未知作用域或落点被拒: {args.scope}", file=sys.stderr)
                 return 2
-            ok = append_entry(path, args.text, branch=(args.branch or ""))
+            ok, created = _append_entry_once(path, args.text, branch=(args.branch or ""))
+            if ok and not created:
+                print(f"[OK] 相同记忆已存在，保留原记录 -> {path}")
+                return 0
         if not ok:
             print("[ERROR] 追加失败（空文本或写入异常）", file=sys.stderr)
             return 1
-        journal_record("memory", ok=True, action="append", scope=args.scope, target=str(path))
+        journal_record("memory", ok=True, action="append", scope=args.scope)
         print(f"[OK] 已追加 -> {path}")
         return 0
 
@@ -2665,23 +3018,32 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         return 0 if res in ("copied", "skipped") else 1
 
     if args.cmd == "bind":
-        try:
-            data = load_index(strict=True)
-        except OSError as exc:
-            # 读失败绝不能当空索引写回：那会把既有绑定整份清掉（第 20 轮实测）。
-            print(f"[ERROR] 项目索引读取失败，未写入: {exc}", file=sys.stderr)
-            return 1
-        proj = data.setdefault("projects", {})
         pid = args.pid or derive_id(args.path)
         if args.pid and not safe_project_id(pid):
             print("[ERROR] --id 只能是单层目录名（字母数字 _ - .；不能是 . / .. / 路径；"
                   "不能是 con/NUL/com1 等 Windows 设备名；不能以点结尾；不能叫 ids"
                   "——索引里 projects.ids 是保留键）", file=sys.stderr)
             return 2
-        proj[pid] = {"path": os.path.abspath(os.path.expanduser(args.path))}
-        data.setdefault("ids", {})[pid] = pid
-        if not save_index(data):
-            print("[ERROR] 写 index.json 失败", file=sys.stderr)
+        path = _landing("projects/index.json")
+        if path is None:
+            print("[ERROR] 项目索引读取失败，未写入", file=sys.stderr)
+            return 1
+        try:
+            with _mutation_lock(path):
+                data = load_index(strict=True)
+                projects = data.setdefault("projects", {})
+                previous = projects.get(pid, {})
+                if not isinstance(previous, dict):
+                    raise OSError("现有项目映射格式异常，已保留原件")
+                current = dict(previous, path=os.path.abspath(os.path.expanduser(args.path)))
+                changed = previous != current or data.get("ids", {}).get(pid) != pid
+                projects[pid] = current
+                data.setdefault("ids", {})[pid] = pid
+                if changed and not save_index(data):
+                    print("[ERROR] 写 index.json 失败", file=sys.stderr)
+                    return 1
+        except OSError as exc:
+            print(f"[ERROR] 项目索引读取失败，未写入: {exc}", file=sys.stderr)
             return 1
         print(f"[OK] 绑定 {args.path} <-> {pid}")
         return 0
@@ -2700,7 +3062,22 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             if root is not None and root.is_dir():
                 for _p in root.iterdir():
                     if _p.is_dir():
-                        dirs.append(_p.name)
+                        # 指向记忆层外的 junction 不是「一个项目」：计错而不是悄悄计数
+                        # （agy 第 34 轮 M2：层外 junction 被当成可用项目且 rc=0）。
+                        if _is_link_like(_p):
+                            # 判「链接解析后是否仍在 projects 目录内」。不能用
+                            # `_landing(f"projects/{_p.name}")`：2 段 `projects/<id>` 在
+                            # `_expected_parent` 里恒为 None（它只认 `projects/index.json`
+                            # 与 3 段 `projects/<id>/<file>`），那个判据等于把所有 junction
+                            # 项目目录都判成层外——层内 junction 与层外 junction 无法区分
+                            # （agy 第 44 轮 C1 实测：层内 junction 也报「层外链接」）。
+                            _link_inside = _link_stays_inside(_p, root)
+                            if _link_inside:
+                                dirs.append(_p.name)
+                            else:
+                                unreadable.append(_p.name + "（层外链接）")
+                        else:
+                            dirs.append(_p.name)
                     elif os.path.lexists(_p) and _is_link_like(_p):
                         # 悬空/循环链接的项目目录：不是「没有这个项目」，是读不到。
                         # 与 _rel_files / list 同口径计错，否则 projects 会把它们当成
@@ -2716,6 +3093,10 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
                   % ", ".join(sorted(unreadable)), file=sys.stderr)
             enum_failed = True
         print(f"记忆层项目目录 {len(dirs)} 个；已绑定 {len([k for k in data if k != 'ids'])} 个")
+        if dirs and os.name != "nt":
+            current = _project_key(os.getcwd())
+            if _bound_project(data, current) is None:
+                _legacy_project_hint(current, data, dirs=dirs)
         for pid in dirs:
             meta = data.get(pid) if isinstance(data.get(pid), dict) else {}
             print(f"  {pid}  {meta.get('path', '(未绑定)')}")
@@ -2726,4 +3107,7 @@ def _dispatch(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 
 if __name__ == "__main__":
+    json_output = ("--json" in sys.argv[1:] or sys.argv[1:2] == ["status"]) and not any(
+        flag in sys.argv[1:] for flag in ("-h", "--help"))
+    configure_cli_streams(json_output=json_output)
     sys.exit(main())

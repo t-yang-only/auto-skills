@@ -26,6 +26,7 @@ for _k in ("AUTO_SKILLS_STATS_DIR", "AUTO_SKILLS_DB_ISOLATE", "AUTO_SKILLS_JOURN
     os.environ[_k] = _ISO
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _test_isolation import make_directory_link
 
 # 必须在 import wizard_setup 之前隔离配置路径：`pull_persona_traits` 的模块级
 # `_cfg_str` 会调 load_config()，若还指向真实仓库就会凭空写出
@@ -44,12 +45,16 @@ _REAL_CHECK = _wz_mod.check_deployment
 # 需要真跑 mklink 的用例必须换回来。
 _REAL_SUBPROC_RUN = subprocess.run
 _REAL_SET_VALUE = _wz_mod.config_manager.set_value
+_REAL_UPDATE_VALUE = _wz_mod.config_manager.update_value
 _REAL_SAVE_CONFIG = _wz_mod.config_manager.save_config
 _REAL_LOAD_CONFIG = _wz_mod.config_manager.load_config
 _REAL_RUN_AUTO_SETUP = _wz_mod.run_auto_setup
 _REAL_DEPLOY_AGENTS = _wz_mod.deploy_agents
 _REAL_LINK_AGENTS = _wz_mod.link_agents
 _REAL_BUILD_DIST = _wz_mod.build_dist
+_REAL_WIZARD_ROOT = _wz_mod.SKILL_ROOT
+_REAL_CONNECT_AGENTS = _wz_mod.connect_agents
+_REAL_COPY_PAYLOAD = _wz_mod._copy_payload
 _REAL_IS_CONFIGURED = _wz_mod.config_manager.is_configured
 _REAL_UNLINK_AGENTS = _wz_mod.unlink_agents
 _REAL_KNOWN_AGENT_PATHS = _wz_mod.KNOWN_AGENT_PATHS
@@ -62,6 +67,19 @@ _REAL_EVOLUTION_OVERRIDE = _wz_mod.config_manager.EVOLUTION_OVERRIDE
 
 PASS = 0
 FAIL = []
+
+
+SKIPS = []
+
+
+def skip(msg):
+    """前置条件缺失（缺 pyyaml / 无符号链接权限 / 无 junction），判据未执行。
+
+    以前 101 处只 print 一行 [SKIP]，尾部仍打印「{PASS}/{PASS} ALL PASS」
+    并 return 0 —— 本机少 23 条判据没跑，验收照样全绿（agy 第 39 轮实测）。
+    """
+    SKIPS.append(msg)
+    print(f"  [SKIP] {msg}")
 
 
 def ck(name, cond, detail=""):
@@ -77,11 +95,17 @@ def ck(name, cond, detail=""):
 def _prepare_wizard():
     import wizard_setup as w
 
-    td = Path(tempfile.mkdtemp())
+    td = Path(tempfile.mkdtemp(dir=_ISO))
+    w.SKILL_ROOT = td / "source"
+    w.SKILL_ROOT.mkdir()
+    (w.SKILL_ROOT / "SKILL.md").write_text("synthetic", encoding="utf-8")
+    # 返回码用例与平台无关，统一跑 Windows 复制程序的真实参数与退出码映射。
+    w._copy_payload = w._robocopy
     (td / "skills").mkdir()
     w.KNOWN_AGENT_PATHS = [("probe", td / "skills")]
     # 绝不写真实配置 / 绝不真去清理真实根
     w.config_manager.set_value = lambda *a, **k: None
+    w.config_manager.update_value = lambda key, fn: w.config_manager.set_value(key, fn([]))
     w.purge_deployed_secrets = lambda *a, **k: None
     return w
 
@@ -97,6 +121,41 @@ class _RC:
         self.returncode = rc
         self.stdout = stdout
         self.stderr = stderr
+
+
+def _fixture_link(path, target, *, hard=False, required=False):
+    """仅在合成临时目录中建立真实链接，无需 cmd.exe 或管理员权限。"""
+    path, target = Path(path), Path(target)
+    temp = Path(tempfile.gettempdir()).resolve()
+    if any(not p.parent.resolve(strict=True).is_relative_to(temp) for p in (path, target)):
+        raise RuntimeError("链接夹具越出隔离目录")
+    try:
+        if hard:
+            os.link(target, path)
+        elif not make_directory_link(path, target, require_junction=False):
+            raise OSError("无法创建测试目录链接")
+        return _RC(0)
+    except (OSError, NotImplementedError) as error:
+        if required:
+            raise
+        return _RC(1, stderr=type(error).__name__)
+
+
+def _real_directory_link(link):
+    """T80/T85 使用平台原生目录链接，避免把没有建立链接的夹具算作通过。"""
+    if os.name == "nt" and hasattr(__import__("_winapi"), "CreateJunction"):
+        return getattr(link.lstat(), "st_reparse_tag", 0) == 0xA0000003
+    return link.is_symlink()
+
+
+def _copied_one(cmd, **kwargs):
+    """真实准备候选文件，再返回“已复制 1 个文件”。空目录不能冒充成功复制。"""
+    assert cmd[0] == "robocopy" and "/MIR" not in cmd
+    src, stage = Path(cmd[1]), Path(cmd[2])
+    assert src.parent.parent == Path(_ISO) and stage.parent.parent == src.parent
+    assert stage.is_dir() and not any(stage.iterdir())
+    (stage / "SKILL.md").write_bytes((src / "SKILL.md").read_bytes())
+    return _RC(1)
 
 
 _REAL_SYNC_PRIVATE = None
@@ -125,11 +184,33 @@ def case_connect_agents() -> None:
     ck("T1b 失败必须进 CONNECT_FAILURES", w.CONNECT_FAILURES == ["probe"], f"{w.CONNECT_FAILURES}")
 
     # robocopy 0~7 都是成功（1 = 复制了文件）
-    w.subprocess.run = lambda *a, **k: _RC(1)
+    w.subprocess.run = _copied_one
     w.CONNECT_FAILURES.clear()
     got = w.connect_agents(agent_names=["probe"])
     ck("T2 robocopy 返回 1 是成功（复制了文件）", got == ["probe"], f"{got}")
     ck("T2b 成功不得登记失败", not w.CONNECT_FAILURES, f"{w.CONNECT_FAILURES}")
+
+    w.subprocess.run = lambda *a, **k: _RC(1)
+    w.CONNECT_FAILURES.clear()
+    got = w.connect_agents(agent_names=["probe"])
+    old = w.KNOWN_AGENT_PATHS[0][1] / "auto-skills" / "SKILL.md"
+    ck("T2c 返回成功但候选缺文件必须失败并保留旧版",
+       not got and w.CONNECT_FAILURES == ["probe"] and old.read_text(encoding="utf-8") == "synthetic")
+
+    if w.config_manager.yaml is None:
+        # 缺依赖时会在进入连接逻辑前拒绝操作，不能把这个退出码算成写入失败。
+        calls = []
+        w.connect_agents = lambda *a, **k: calls.append("connect")
+        w.purge_deployed_secrets = lambda *a, **k: calls.append("purge")
+        code = _run_main(["wizard_setup.py", "--connect-agents"])
+        ck("缺 pyyaml 时必须在连接与凭据清理之前中止", code == 1 and not calls)
+        skip("缺 pyyaml，跳过连接后的保存失败与退出码 T2d/T3")
+        return
+    w.subprocess.run = _copied_one
+    w.config_manager.set_value = lambda *a, **k: False
+    w.CONNECT_FAILURES.clear()
+    ck("T2d 连接配置未保存时 CLI 返回失败", _run_main(["wizard_setup.py", "--connect-agents"]) == 1)
+    w.config_manager.set_value = lambda *a, **k: None
 
     # CLI 分支必须把失败映射成非零退出码
     w.subprocess.run = lambda *a, **k: _RC(16)
@@ -214,22 +295,25 @@ def case_cli_surface() -> None:
     但 main() 里没人读它，进程照样 rc=0。这里逐条把"函数报错 → 进程非零"钉住。
     """
     w = _prepare_wizard()
-    w.subprocess.run = lambda *a, **k: _RC(1)          # 连接本身成功
+    w.subprocess.run = _copied_one          # 连接本身成功
 
-    # --connect-agents：凭据清除失败必须 rc=1
-    w.PURGE_FAILURES.clear()
-    w.purge_deployed_secrets = lambda *a, **k: w.PURGE_FAILURES.append(
-        "probe:config/db.password: PermissionError")
-    w.CONNECT_FAILURES.clear()
-    code = _run_main(["wizard_setup.py", "--connect-agents"])
-    ck("T7 --connect-agents 在凭据清除失败时 rc=1", code == 1, f"rc={code}")
+    if w.config_manager.yaml is None:
+        skip("缺 pyyaml，跳过连接后的凭据清理 T7/T7b")
+    else:
+        # --connect-agents：凭据清除失败必须 rc=1
+        w.PURGE_FAILURES.clear()
+        w.purge_deployed_secrets = lambda *a, **k: w.PURGE_FAILURES.append(
+            "probe:config/db.password: PermissionError")
+        w.CONNECT_FAILURES.clear()
+        code = _run_main(["wizard_setup.py", "--connect-agents"])
+        ck("T7 --connect-agents 在凭据清除失败时 rc=1", code == 1, f"rc={code}")
 
-    # 对照：都成功时 rc=0（否则上一条可能靠"恒为 1"过关）
-    w.PURGE_FAILURES.clear()
-    w.purge_deployed_secrets = lambda *a, **k: []
-    w.CONNECT_FAILURES.clear()
-    code = _run_main(["wizard_setup.py", "--connect-agents"])
-    ck("T7b 连接与清理都成功时 rc=0", code == 0, f"rc={code}")
+        # 对照：都成功时 rc=0（否则上一条可能靠"恒为 1"过关）
+        w.PURGE_FAILURES.clear()
+        w.purge_deployed_secrets = lambda *a, **k: []
+        w.CONNECT_FAILURES.clear()
+        code = _run_main(["wizard_setup.py", "--connect-agents"])
+        ck("T7b 连接与清理都成功时 rc=0", code == 0, f"rc={code}")
 
     # --unlink：凭据清除失败同样进退出码
     w.unlink_agents = lambda **k: {"copied": ["probe"], "skipped": [], "errors": []}
@@ -296,7 +380,8 @@ def case_quick_config_rc() -> None:
        and calls == [] and code == 0, f"{seen} calls={len(calls)} rc={code}")
 
     seen.clear(); calls.clear()
-    code = _run_main(["wizard_setup.py", "--set-private-remote", "git@example.com:x/y.git"])
+    code, report = _run_main_out(["wizard_setup.py", "--set-private-remote", "git@example.com:x/y.git"])
+    ck("T11g 设置成功不回显远端地址", "git@example.com" not in report, f"rc={code}")
     ck("T11f --set-private-remote 写入远端且不进引导",
        seen.get("evolution_vault.private_git_remote") == "git@example.com:x/y.git"
        and calls == [] and code == 0, f"{seen} calls={len(calls)} rc={code}")
@@ -316,17 +401,27 @@ def case_purge_failure_recorded() -> None:
     root = td / "skills"
     target = root / "auto-skills"
     (target / "config").mkdir(parents=True)
+    (target / "SKILL.md").write_text("---\nname: auto-skills\n---\n", encoding="utf-8")
     f = target / "config" / "db.password"
     f.write_text("secret", encoding="utf-8")
     w.KNOWN_AGENT_PATHS = [("probe", root)]
 
     w.purge_deployed_secrets = _REAL_PURGE   # 上一步的桩要还原成真实现
     w.PURGE_FAILURES.clear()
-    fh = open(str(f), "rb")        # Windows 上被占用 → unlink 抛 PermissionError
-    try:
-        w.purge_deployed_secrets(verbose=False)
-    finally:
-        fh.close()
+    if os.name == "nt":
+        with f.open("rb"):         # Windows：实测占用中的文件无法 unlink。
+            w.purge_deployed_secrets(verbose=False)
+    else:
+        from unittest import mock
+        unlink = Path.unlink
+
+        def denied(p, *args, **kwargs):
+            if p == f:
+                raise PermissionError("file busy")
+            return unlink(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", denied):
+            w.purge_deployed_secrets(verbose=False)
     ck("T12 删除失败必须进 PURGE_FAILURES", len(w.PURGE_FAILURES) == 1,
        f"{w.PURGE_FAILURES}")
 
@@ -361,27 +456,22 @@ def case_link_target_validated() -> None:
         w.SKILL_ROOT = src
         w.KNOWN_AGENT_PATHS = [("probe", root)]
 
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(target), str(other)],
-                       check=True, stdout=subprocess.DEVNULL)
+        _fixture_link(target, other, required=True)
         rows = w.check_deployment(verbose=False)
         r0 = rows[0]
         ck("T13 链接指向其它目录必须判陈旧（内容一致也不行）",
            r0["status"] == "stale" and bool(r0.get("link_wrong_target")), f"{r0}")
 
-        subprocess.run(["cmd", "/c", "rmdir", str(target)],
-                       check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(target), str(dist)],
-                       check=True, stdout=subprocess.DEVNULL)
+        _remove_dir_link(target)
+        _fixture_link(target, dist, required=True)
         rows = w.check_deployment(verbose=False)
         ck("T13b 指向分发快照时判 linked", rows[0]["status"] == "linked", f"{rows[0]}")
 
         # 错指 + 内容漂移必须同时报出来：提前 continue 会把漂移明细吞掉，
         # 用户只看到「陈旧」却不知道哪里不一样（本轮实测踩过）。
         (other / "extra_only_here.py").write_text("x", encoding="utf-8")
-        subprocess.run(["cmd", "/c", "rmdir", str(target)],
-                       check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(target), str(other)],
-                       check=True, stdout=subprocess.DEVNULL)
+        _remove_dir_link(target)
+        _fixture_link(target, other, required=True)
         rows = w.check_deployment(verbose=False)
         r1 = rows[0]
         ck("T13c 错指与内容漂移必须一并报出（不许只报一行）",
@@ -461,7 +551,7 @@ def case_broken_override_guard() -> None:
     if cm.yaml is None:
         # 缺 pyyaml 时 save_config 一律返回 False，这里再断言"成功写入"必然假红；
         # 按项目口径：可选依赖缺失应跳过，不把环境缺陷报成代码缺陷。
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T15/T15b")
+        skip("当前解释器缺 pyyaml，跳过 T15/T15b")
         return
     td = Path(tempfile.mkdtemp())
     ov = td / ".evolution" / "config.yaml"
@@ -471,7 +561,6 @@ def case_broken_override_guard() -> None:
     base.write_text("nm_skills:\n  always_enable_project_ledger: true\n", encoding="utf-8")
 
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._CACHE), dict(cm._LOAD_ERROR_SIG))
-    saved_set = cm.set_value
     try:
         cm.set_value = _REAL_SET_VALUE      # 前面的用例把 set_value 换成了桩
         cm.CONFIG_FILE = base
@@ -495,7 +584,7 @@ def case_broken_override_guard() -> None:
            ok_ok is True and "always_enable_project_ledger: false" in ov.read_text(encoding="utf-8"),
            f"ok={ok_ok} text={ov.read_text(encoding='utf-8')!r}")
     finally:
-        # 还原成**真**函数：`saved_set` 可能是 `_prepare_wizard` 留下的空桩，
+        # 还原成**真**函数：原属性可能是 `_prepare_wizard` 留下的空桩，
         # 还原成桩等于把污染留给后面的用例（agy 第 83 轮 #7）。
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = saved[0], saved[1]
@@ -540,8 +629,7 @@ def case_deploy_relinks_wrong_target() -> None:
         w.SKILL_ROOT = src
         w.KNOWN_AGENT_PATHS = [("probe", root)]
         subprocess.run = _REAL_SUBPROC_RUN
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(target), str(other)],
-                       check=True, stdout=subprocess.DEVNULL)
+        _fixture_link(target, other, required=True)
         code, out = _run_main_out(["wizard_setup.py", "--deploy"])
         same = (os.path.realpath(str(target)) == os.path.realpath(str(dist)))
         ck("T17 --deploy 把指向错误的链接重链到快照",
@@ -577,12 +665,15 @@ def case_stale_purge_not_leaked() -> None:
 def case_auto_setup_reports_write_failure() -> None:
     """run_auto_setup：配置写不进去时不得打印「圆满完成」。"""
     w = _prepare_wizard()
+    if w.config_manager.yaml is None:
+        skip("缺 pyyaml，引导预检会提前中止，跳过 T19/T19b")
+        return
     # 必须跑**真** run_auto_setup：前面 T11 把它换成了记录器，若在这里沿用，
     # 本用例就只验证了"记录器没打印"，永远绿（本轮实测踩到，agy 第 77 轮同类问题）。
     _saved = (w.run_auto_setup, w.config_manager.load_config,
               w.config_manager.save_config, w.scan_local_agents, w.connect_agents)
     w.run_auto_setup = _REAL_RUN_AUTO_SETUP
-    # 空 dict：真正覆盖 setdefault 加固（缺段时不许 KeyError）
+    # 空 dict：缺段时也必须走到实际写入并检查失败。
     w.config_manager.load_config = lambda: {}
     w.config_manager.save_config = lambda *a, **k: False
     w.scan_local_agents = lambda: []
@@ -606,7 +697,7 @@ def case_broken_override_self_heals() -> None:
     """坏覆盖层被移走后必须能恢复正常写入（不能把自己锁死）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T20")
+        skip("当前解释器缺 pyyaml，跳过 T20")
         return
     td = Path(tempfile.mkdtemp())
     ov = td / ".evolution" / "config.yaml"
@@ -617,7 +708,6 @@ def case_broken_override_self_heals() -> None:
     ov.write_text("bad: [[\n", encoding="utf-8")
 
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._CACHE), dict(cm._LOAD_ERROR_SIG))
-    saved_set = cm.set_value
     try:
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE = base
@@ -641,7 +731,7 @@ def case_broken_override_self_heals() -> None:
         ck("T20 坏覆盖层移走后第一次写入成功", _first is True, f"first={_first}")
         ck("T20b 第二次写入也必须成功（旧错误不得残留）", _second is True, f"second={_second}")
     finally:
-        # 还原成**真**函数：`saved_set` 可能是 `_prepare_wizard` 留下的空桩，
+        # 还原成**真**函数：原属性可能是 `_prepare_wizard` 留下的空桩，
         # 还原成桩等于把污染留给后面的用例（agy 第 83 轮 #7）。
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = saved[0], saved[1]
@@ -658,16 +748,14 @@ def case_file_map_survives_dangling_junction() -> None:
     (td / "SKILL.md").write_text("x", encoding="utf-8")
     dangling = td / "dangling"
     missing = td / "no_such_target"
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(dangling), str(missing)],
-                   check=True, stdout=subprocess.DEVNULL)
+    _fixture_link(dangling, missing, required=True)
     # 另一个链接指向**真实目录**：新实现必须跳过（目录链接的真实内容由真源
     # 那一侧比对），旧的 rglob 会跟进去、把别人的文件算成本目录的内容。
     real_dir = td / "real_dir"
     real_dir.mkdir()
     (real_dir / "inner.txt").write_text("i", encoding="utf-8")
     linked = td / "linked"
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(linked), str(real_dir)],
-                   check=True, stdout=subprocess.DEVNULL)
+    _fixture_link(linked, real_dir, required=True)
     try:
         got = w._file_map(td)
         ck("T21 悬空 junction 不得让 _file_map 崩溃", isinstance(got, dict), f"{type(got)}")
@@ -714,8 +802,7 @@ def case_build_dist_skips_dir_links() -> None:
     ext = td / "ext"
     ext.mkdir()
     (ext / "real.txt").write_text("r", encoding="utf-8")
-    subprocess.run(["cmd", "/c", "mklink", "/J", str(src / "tools_link"), str(ext)],
-                   check=True, stdout=subprocess.DEVNULL)
+    _fixture_link(src / 'tools_link', ext, required=True)
 
     _old = (w.SKILL_ROOT, w.KNOWN_AGENT_PATHS, w.build_dist)
     try:
@@ -750,7 +837,7 @@ def case_non_mapping_override_rejected() -> None:
     """覆盖层是合法 YAML 但不是映射时，同样必须拒绝写入。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T24")
+        skip("当前解释器缺 pyyaml，跳过 T24")
         return
     td = Path(tempfile.mkdtemp())
     ov = td / ".evolution" / "config.yaml"
@@ -761,7 +848,6 @@ def case_non_mapping_override_rejected() -> None:
     ov.write_text("- one\n- two\n", encoding="utf-8")     # 合法 YAML，不是 mapping
 
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._CACHE), dict(cm._LOAD_ERROR_SIG))
-    saved_set = cm.set_value
     try:
         cm.set_value = _REAL_SET_VALUE
         cm.save_config = _REAL_SAVE_CONFIG
@@ -776,7 +862,7 @@ def case_non_mapping_override_rejected() -> None:
         ck("T24 覆盖层是列表/标量时也必须拒绝写入",
            ok_bad is False and after == before, f"ok={ok_bad} unchanged={after == before}")
     finally:
-        # 还原成**真**函数：`saved_set` 可能是 `_prepare_wizard` 留下的空桩，
+        # 还原成**真**函数：原属性可能是 `_prepare_wizard` 留下的空桩，
         # 还原成桩等于把污染留给后面的用例（agy 第 83 轮 #7）。
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = saved[0], saved[1]
@@ -797,7 +883,7 @@ def case_linked_override_rejected() -> None:
     import config_manager as cm
     subprocess.run = _REAL_SUBPROC_RUN
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T25 系列")
+        skip("当前解释器缺 pyyaml，跳过 T25 系列")
         return
 
     def _fresh():
@@ -810,7 +896,6 @@ def case_linked_override_rejected() -> None:
         return _td, _base, _evo / "config.yaml"
 
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._CACHE), dict(cm._LOAD_ERROR_SIG))
-    saved_set = cm.set_value
     try:
         cm.set_value = _REAL_SET_VALUE
         cm.save_config = _REAL_SAVE_CONFIG
@@ -825,8 +910,7 @@ def case_linked_override_rejected() -> None:
         # a) 悬空 junction（mklink /J 免管理员）
         td, base, ov = _fresh()
         outside = td / "outside_dir"
-        _mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(ov), str(outside)],
-                             capture_output=True)
+        _mk = _fixture_link(ov, outside)
         if _mk.returncode == 0:
             _reset(base, ov)
             ok_bad = cm.set_value("a", 2)
@@ -835,15 +919,14 @@ def case_linked_override_rejected() -> None:
             ck("T25c 链接形态必须记进 _LOAD_ERRORS",
                bool(cm._LOAD_ERRORS.get("override")), f"{dict(cm._LOAD_ERRORS)}")
         else:
-            print(f"  [SKIP] junction 不可建（rc={_mk.returncode}），跳过 T25/T25b/T25c")
+            skip(f"junction 不可建（rc={_mk.returncode}），跳过 T25/T25b/T25c")
 
         # b) 有效 junction 指向层外目录（目标里已有同名文件）
         td, base, ov = _fresh()
         extdir = td / "ext_dir"
         extdir.mkdir()
         (extdir / "config.yaml").write_text("keep: 1\n", encoding="utf-8")
-        _mk2 = subprocess.run(["cmd", "/c", "mklink", "/J", str(ov), str(extdir)],
-                              capture_output=True)
+        _mk2 = _fixture_link(ov, extdir)
         if _mk2.returncode == 0:
             _reset(base, ov)
             ok_b = cm.set_value("a", 3)
@@ -854,22 +937,20 @@ def case_linked_override_rejected() -> None:
             td, base, ov = _fresh()
             extdir2 = td / "ext_dir2"
             extdir2.mkdir()
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(ov), str(extdir2)],
-                           check=True, capture_output=True)
+            _fixture_link(ov, extdir2, required=True)
             _reset(base, ov)
             _cold = cm.save_config({"a": 9})
             ck("T25e 冷写（未经 load_config）同样必须拒绝",
                _cold is False and not (extdir2 / "config.yaml").exists(),
                f"ret={_cold} created={(extdir2 / 'config.yaml').exists()}")
         else:
-            print(f"  [SKIP] junction 不可建（rc={_mk2.returncode}），跳过 T25d/T25e")
+            skip(f"junction 不可建（rc={_mk2.returncode}），跳过 T25d/T25e")
 
         # d) 硬链接（不置重解析点，只判 0x400 会完全放行）
         td, base, ov = _fresh()
         hard_target = td / "outside_hard.yaml"
         hard_target.write_text("keep: 3\n", encoding="utf-8")
-        _h = subprocess.run(["cmd", "/c", "mklink", "/H", str(ov), str(hard_target)],
-                            capture_output=True)
+        _h = _fixture_link(ov, hard_target, hard=True)
         if _h.returncode == 0:
             _reset(base, ov)
             ok_h = cm.set_value("a", 4)
@@ -877,7 +958,7 @@ def case_linked_override_rejected() -> None:
             ck("T25f 硬链接形态必须拒绝写入", ok_h is False, f"ok={ok_h}")
             ck("T25g 硬链接的层外内容不得被改写", _txt_h == "keep: 3\n", f"{_txt_h!r}")
         else:
-            print(f"  [SKIP] 硬链接不可建（rc={_h.returncode}），跳过 T25f/T25g")
+            skip(f"硬链接不可建（rc={_h.returncode}），跳过 T25f/T25g")
 
         # e) 有效符号链接指向层外已存在文件（需要权限）
         td, base, ov = _fresh()
@@ -891,9 +972,9 @@ def case_linked_override_rejected() -> None:
             ck("T25h 有效符号链接指层外文件时必须拒绝，且层外内容不得被改写",
                ok_s is False and _txt_s == "keep: 4\n", f"ok={ok_s} text={_txt_s!r}")
         except (OSError, NotImplementedError):
-            print("  [SKIP] 符号链接不可建，跳过 T25h")
+            skip("符号链接不可建，跳过 T25h")
     finally:
-        # 还原成**真**函数：`saved_set` 可能是 `_prepare_wizard` 留下的空桩，
+        # 还原成**真**函数：原属性可能是 `_prepare_wizard` 留下的空桩，
         # 还原成桩等于把污染留给后面的用例（agy 第 83 轮 #7）。
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = saved[0], saved[1]
@@ -974,10 +1055,9 @@ def case_recovery_after_unlink() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T27")
+        skip("当前解释器缺 pyyaml，跳过 T27")
         return
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._CACHE), dict(cm._LOAD_ERROR_SIG))
-    saved_set = cm.set_value
     try:
         cm.set_value = _REAL_SET_VALUE
         cm.save_config = _REAL_SAVE_CONFIG
@@ -990,14 +1070,13 @@ def case_recovery_after_unlink() -> None:
         base.write_text("a: 1\n", encoding="utf-8")
         ov = td / ".evolution" / "config.yaml"
         ov.parent.mkdir(parents=True)
-        _mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(ov), str(td / "missing")],
-                             capture_output=True)
+        _mk = _fixture_link(ov, td / 'missing')
         if _mk.returncode == 0:
             cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = base, ov
             cm._LOAD_ERRORS.clear()
             cm._CACHE["key"], cm._CACHE["cfg"] = None, None
             cm.load_config()                      # 读坏（记链接错误）
-            subprocess.run(["cmd", "/c", "rmdir", str(ov)], check=True, capture_output=True)
+            _remove_dir_link(ov)
             cm.load_config()                      # 删掉链接后再读：错误必须被清掉
             ck("T27 删掉悬空 junction 后 _LOAD_ERRORS 必须清空",
                not cm._LOAD_ERRORS, f"{dict(cm._LOAD_ERRORS)}")
@@ -1005,18 +1084,17 @@ def case_recovery_after_unlink() -> None:
             ck("T27b 恢复为普通文件后必须能写入", cm.save_config({"a": 3}) is True, "save 失败")
 
             # 冷写：恢复后**不**再调 load_config，直接写也必须成功（save 自己重判）
-            subprocess.run(["cmd", "/c", "del", str(ov)], capture_output=True)
-            subprocess.run(["cmd", "/c", "mklink", "/J", str(ov), str(td / "missing2")],
-                           check=True, capture_output=True)
+            ov.unlink()
+            _fixture_link(ov, td / 'missing2', required=True)
             cm._LOAD_ERRORS.clear()
             cm._CACHE["key"], cm._CACHE["cfg"] = None, None
             cm.load_config()                       # 先记下"是链接"
-            subprocess.run(["cmd", "/c", "rmdir", str(ov)], check=True, capture_output=True)
+            _remove_dir_link(ov)
             ov.write_text("a: 4\n", encoding="utf-8")
             ck("T27e 恢复后不调 load_config 直接写也必须成功（守卫要自己重判）",
                cm.save_config({"a": 5}) is True, "save 被旧错误拒绝")
         else:
-            print(f"  [SKIP] junction 不可建（rc={_mk.returncode}），跳过 T27/T27b")
+            skip(f"junction 不可建（rc={_mk.returncode}），跳过 T27/T27b")
 
         # B) 有效 symlink → 删掉并 copy2 成普通文件（mtime/大小不变）后应可读可写
         td = Path(tempfile.mkdtemp())
@@ -1041,7 +1119,7 @@ def case_recovery_after_unlink() -> None:
                _cfg.get("secret") == 42, f"secret={_cfg.get('secret')}")
             ck("T27d 恢复后必须能写入", cm.set_value("b", 2) is True, "set_value 失败")
         except (OSError, NotImplementedError):
-            print("  [SKIP] 符号链接不可建，跳过 T27c/T27d")
+            skip("符号链接不可建，跳过 T27c/T27d")
 
         # F) 坏 YAML 未修时不该反复重解析；修好后不显式读也必须能写进去（agy 第 82 轮）
         # 旧写法用 `mklink /J` 造悬空 junction 是**假绿**：save_config 先在实时
@@ -1081,7 +1159,7 @@ def case_recovery_after_unlink() -> None:
            cm.save_config({"a": 8}) is True and "a: 8" in ov.read_text(encoding="utf-8"),
            "签名变化后仍被旧错误锁死")
     finally:
-        # 还原成**真**函数：`saved_set` 可能是 `_prepare_wizard` 留下的空桩，
+        # 还原成**真**函数：原属性可能是 `_prepare_wizard` 留下的空桩，
         # 还原成桩等于把污染留给后面的用例（agy 第 83 轮 #7）。
         cm.set_value = _REAL_SET_VALUE
         cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE = saved[0], saved[1]
@@ -1100,7 +1178,7 @@ def case_same_mtime_different_inode() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T28")
+        skip("当前解释器缺 pyyaml，跳过 T28")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1142,7 +1220,7 @@ def case_cold_save_guard() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T29")
+        skip("当前解释器缺 pyyaml，跳过 T29")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1195,7 +1273,7 @@ def case_set_value_refuses_stale_snapshot() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T30")
+        skip("当前解释器缺 pyyaml，跳过 T30")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1247,7 +1325,7 @@ def case_base_sig_before_read() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T31")
+        skip("当前解释器缺 pyyaml，跳过 T31")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1365,7 +1443,7 @@ def case_base_layer_link_guard() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T35")
+        skip("当前解释器缺 pyyaml，跳过 T35")
         return
     td = Path(tempfile.mkdtemp())
     outside = td / "outside.yaml"
@@ -1375,7 +1453,7 @@ def case_base_layer_link_guard() -> None:
     try:
         os.link(str(outside), str(base))       # 硬链接：两个名字同一个 inode
     except (OSError, NotImplementedError, AttributeError):
-        print("  [SKIP] 本环境无法创建硬链接，跳过 T35")
+        skip("本环境无法创建硬链接，跳过 T35")
         return
 
     saved = (cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS),
@@ -1406,7 +1484,7 @@ def case_init_does_not_follow_link() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T36")
+        skip("当前解释器缺 pyyaml，跳过 T36")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -1416,7 +1494,7 @@ def case_init_does_not_follow_link() -> None:
     try:
         os.symlink(str(outside), str(base))
     except (OSError, NotImplementedError, AttributeError):
-        print("  [SKIP] 本环境无法创建符号链接，跳过 T36")
+        skip("本环境无法创建符号链接，跳过 T36")
         return
 
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG, cm.EVOLUTION_OVERRIDE,
@@ -1454,7 +1532,7 @@ def case_unwritable_base_dir_no_crash() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T37")
+        skip("当前解释器缺 pyyaml，跳过 T37")
         return
     td = Path(tempfile.mkdtemp())
     blocked = td / "config"
@@ -1504,7 +1582,7 @@ def case_no_unsafe_dump_lockout() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T38")
+        skip("当前解释器缺 pyyaml，跳过 T38")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1549,7 +1627,7 @@ def case_empty_override_accepted() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T39")
+        skip("当前解释器缺 pyyaml，跳过 T39")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1585,7 +1663,7 @@ def case_auto_setup_refuses_broken_override() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T40")
+        skip("当前解释器缺 pyyaml，跳过 T40")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"
@@ -1607,16 +1685,16 @@ def case_auto_setup_refuses_broken_override() -> None:
         # （本轮变异 M85-2 实测：删掉提前 return 后 T40 照样绿）。
         import wizard_setup as _w
         _hits = []
-        _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+        _saved_traits = _w._pull_persona_traits
         _saved_connect = _w.connect_agents
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: _hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: _hits.append("persona")
         _w.connect_agents = lambda *a, **k: (_hits.append("agents"), [])[1]
         try:
             _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                        kb_sync_gf=True, private_git="",
                                        connect_all_agents=True)
         finally:
-            _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+            _w._pull_persona_traits = _saved_traits
             _w.connect_agents = _saved_connect
         ck("T40 run_auto_setup 读到坏覆盖层必须返回 False", _ok is False, f"ok={_ok}")
         ck("T40b 读坏之后不得继续拉人格/连 Agent（user 配置会被顺带改掉）",
@@ -1640,7 +1718,7 @@ def case_override_save_does_not_create_base() -> None:
     cm.save_config = _REAL_SAVE_CONFIG
     cm.load_config = _REAL_LOAD_CONFIG
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T41")
+        skip("当前解释器缺 pyyaml，跳过 T41")
         return
     td = Path(tempfile.mkdtemp())
     base = td / "config" / "config.yaml"          # 故意不存在（目录可建）
@@ -1692,7 +1770,7 @@ def case_hardlink_signature_invalidates_cache() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T47")
+        skip("当前解释器缺 pyyaml，跳过 T47")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -1704,7 +1782,7 @@ def case_hardlink_signature_invalidates_cache() -> None:
     try:
         os.link(str(outside), str(ov))
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建硬链接，跳过 T47（{e}）")
+        skip(f"本环境无法创建硬链接，跳过 T47（{e}）")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -1735,7 +1813,7 @@ def case_hardlink_added_after_preload() -> None:
     """先读一次（缓存 nlink=1）后有人加硬链接 → run_auto_setup 仍须中止（同缺陷 1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T48")
+        skip("当前解释器缺 pyyaml，跳过 T48")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -1748,7 +1826,7 @@ def case_hardlink_added_after_preload() -> None:
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
     import wizard_setup as _w
     hits = []
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     try:
         cm.CONFIG_DIR, cm.CONFIG_FILE = cfg_dir, cfg_dir / "config.yaml"
@@ -1761,9 +1839,9 @@ def case_hardlink_added_after_preload() -> None:
         try:
             os.link(str(ov), str(outside))     # 现在挂上层外硬链接
         except (OSError, NotImplementedError, AttributeError) as e:
-            print(f"  [SKIP] 本环境无法创建硬链接，跳过 T48（{e}）")
+            skip(f"本环境无法创建硬链接，跳过 T48（{e}）")
             return
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                    kb_sync_gf=True, private_git="",
@@ -1772,7 +1850,7 @@ def case_hardlink_added_after_preload() -> None:
         ck("T48b 不得先拉人格/连 Agent（缓存必须因签名变化失效）",
            hits == [], f"被执行: {hits}")
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         cm.CONFIG_DIR, cm.CONFIG_FILE = saved[0], saved[1]
         cm.EVOLUTION_OVERRIDE = saved[2]
@@ -1785,7 +1863,7 @@ def case_base_layer_dir_link_guard() -> None:
     """写基础层与读基础层都不得经目录链接跑到技能树外（agy 第 86 轮缺陷 2）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T49")
+        skip("当前解释器缺 pyyaml，跳过 T49")
         return
     td = Path(tempfile.mkdtemp())
     outside_dir = td / "outside"
@@ -1794,7 +1872,7 @@ def case_base_layer_dir_link_guard() -> None:
     try:
         os.symlink(str(outside_dir), str(cfg_dir), target_is_directory=True)
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建目录符号链接，跳过 T49（{e}）")
+        skip(f"本环境无法创建目录符号链接，跳过 T49（{e}）")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -1826,7 +1904,7 @@ def case_non_dict_rejected() -> None:
     """非映射入参必须拒写，且不得把后续写锁死（agy 第 86 轮缺陷 4）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T50")
+        skip("当前解释器缺 pyyaml，跳过 T50")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -1861,9 +1939,12 @@ def case_stale_connect_failures_cleared() -> None:
     分支原先也不 clear —— 同进程里前一次失败过，之后即使全部连接成功仍 rc=1。
     """
     w = _prepare_wizard()
+    if w.config_manager.yaml is None:
+        skip("缺 pyyaml，引导预检会提前中止，跳过 T51")
+        return
     _saved_run = w.subprocess.run
     try:
-        w.subprocess.run = lambda *a, **k: _RC(1)      # 本次连接成功
+        w.subprocess.run = _copied_one      # 本次连接成功
         w.CONNECT_FAILURES.clear()
         w.CONNECT_FAILURES.append("stale-probe")       # 上一轮残留
         code = _run_main(["wizard_setup.py", "--connect-agents"])
@@ -1895,7 +1976,7 @@ def case_override_dir_link_guard() -> None:
     """`.evolution` 目录本身是链接时读写都必须拒（agy 第 87 轮缺陷 1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T52")
+        skip("当前解释器缺 pyyaml，跳过 T52")
         return
     td = Path(tempfile.mkdtemp())
     outside = td / "outside"
@@ -1903,7 +1984,7 @@ def case_override_dir_link_guard() -> None:
     (outside / "config.yaml").write_text("is_configured: true\nleak: 1\n", encoding="utf-8")
     evo = td / ".evolution"
     if not _symlink_dir(evo, outside):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T52")
+        skip("本环境无法创建目录符号链接，跳过 T52")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -1934,7 +2015,7 @@ def case_base_hardlink_read_refused() -> None:
     """基础层是硬链接时读侧也必须拒（agy 第 87 轮缺陷 2）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T53")
+        skip("当前解释器缺 pyyaml，跳过 T53")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -1946,7 +2027,7 @@ def case_base_hardlink_read_refused() -> None:
     try:
         os.link(str(outside), str(base))
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建硬链接，跳过 T53（{e}）")
+        skip(f"本环境无法创建硬链接，跳过 T53（{e}）")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -1975,7 +2056,7 @@ def case_base_dir_internal_link_guard() -> None:
     """`config -> .evolution` 这类树内跳转同样要拦（agy 第 87 轮缺陷 3）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T54")
+        skip("当前解释器缺 pyyaml，跳过 T54")
         return
     td = Path(tempfile.mkdtemp())
     evo = td / ".evolution"
@@ -1983,7 +2064,7 @@ def case_base_dir_internal_link_guard() -> None:
     (evo / "config.yaml").write_text("keep_me: 1\n", encoding="utf-8")
     cfg_dir = td / "config"
     if not _symlink_dir(cfg_dir, evo):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T54")
+        skip("本环境无法创建目录符号链接，跳过 T54")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -2004,7 +2085,7 @@ def case_base_dir_internal_link_guard() -> None:
         internals.mkdir()
         (internals / "config.yaml").write_text("leak_internal: 1\n", encoding="utf-8")
         if not _symlink_dir(cfg_dir, internals):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T54c/T54d")
+            skip("无法重建目录符号链接，跳过 T54c/T54d")
             return
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
         _cfg = cm.load_config()
@@ -2024,7 +2105,7 @@ def case_config_dir_sig_invalidates_cache() -> None:
     """修掉目录链接后同进程必须立刻重读（agy 第 87 轮缺陷 4）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T55")
+        skip("当前解释器缺 pyyaml，跳过 T55")
         return
     td = Path(tempfile.mkdtemp())
     outside = td / "outside"
@@ -2032,7 +2113,7 @@ def case_config_dir_sig_invalidates_cache() -> None:
     (outside / "config.yaml").write_text("is_configured: true\n", encoding="utf-8")
     cfg_dir = td / "config"
     if not _symlink_dir(cfg_dir, outside):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T55")
+        skip("本环境无法创建目录符号链接，跳过 T55")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -2061,6 +2142,9 @@ def case_config_dir_sig_invalidates_cache() -> None:
 
 def case_router_connect_agents_rc() -> None:
     """`auto_router.py connect-agents` 必须与 CLI 同口径（agy 第 87 轮缺陷 5）。"""
+    if _cm_early.yaml is None:
+        skip("缺 pyyaml，路由连接预检会提前中止，跳过 T56")
+        return
     import auto_router as ar
     import wizard_setup as w
     _argv = sys.argv
@@ -2104,7 +2188,7 @@ def case_symlink_loop_no_crash() -> None:
     """符号链接环不得让覆盖层目录判定崩溃（agy 第 87 轮缺陷 6）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T57")
+        skip("当前解释器缺 pyyaml，跳过 T57")
         return
     td = Path(tempfile.mkdtemp())
     a = td / "loop_a"
@@ -2113,7 +2197,7 @@ def case_symlink_loop_no_crash() -> None:
         os.symlink(str(b), str(a), target_is_directory=True)
         os.symlink(str(a), str(b), target_is_directory=True)
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建目录符号链接，跳过 T57（{e}）")
+        skip(f"本环境无法创建目录符号链接，跳过 T57（{e}）")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -2146,7 +2230,7 @@ def case_config_cache_hits() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T58")
+        skip("当前解释器缺 pyyaml，跳过 T58")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -2162,25 +2246,29 @@ def case_config_cache_hits() -> None:
         cm.EVOLUTION_OVERRIDE = ov
         cm._LOAD_ERRORS.clear(); cm._LOAD_ERROR_SIG.clear()
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
-        cm.load_config()                      # 预热
-        _calls = {"n": 0}
-        _real = cm.yaml.safe_load
+        # safe_load 与严格解析都经 SafeLoader。先用冷读取证明探针确实生效。
+        from unittest.mock import patch
+        loader = cm.yaml.SafeLoader
+        get_single_node = loader.get_single_node
+        calls = 0
 
-        def _counting(*a, **k):
-            _calls["n"] += 1
-            return _real(*a, **k)
+        def count_parse(self):
+            nonlocal calls
+            calls += 1
+            return get_single_node(self)
 
-        cm.yaml.safe_load = _counting
-        try:
+        with patch.object(loader, "get_single_node", count_parse):
+            cm.load_config()
+            warm = calls
+            ck("T58a 冷启动解析基础和覆盖两层 YAML", warm >= 2,
+               f"只检测到 {warm} 次解析")
             for _ in range(3):
                 cm.get_value("a")
             cm.load_config()
             cm.is_configured()
-        finally:
-            cm.yaml.safe_load = _real
         ck("T58 磁盘未变时连续读取必须命中缓存（不得反复解析 YAML）",
-           _calls["n"] == 0, f"safe_load 被调用 {_calls['n']} 次")
-        # 正向值断言（agy 第 93 轮 R93-5）：只数 safe_load 次数时，「因漂移而
+           calls == warm, f"额外解析 YAML {calls - warm} 次")
+        # 正向值断言（agy 第 93 轮 R93-5）：只数解析次数时，「因漂移而
         # 全拒读」也能拿 0 次 —— 必须同时验证读到的值是对的。
         ck("T58b 缓存命中必须返回正确值", cm.get_value("a") == 1,
            f"a={cm.get_value('a')}")
@@ -2196,7 +2284,7 @@ def case_snapshot_override_dir_allowed() -> None:
     """`--link` 快照布局必须被放行（agy 第 88 轮 R88-2 的另一半）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T59")
+        skip("当前解释器缺 pyyaml，跳过 T59")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2206,7 +2294,7 @@ def case_snapshot_override_dir_allowed() -> None:
     (repo / ".evolution" / "config.yaml").write_text("legit: 1\n", encoding="utf-8")
     link = snap / ".evolution"
     if not _symlink_dir(link, repo / ".evolution"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T59")
+        skip("本环境无法创建目录符号链接，跳过 T59")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2236,7 +2324,7 @@ def case_nongit_copy_tree_rejected() -> None:
     """非快照布局的 `.evolution` 链接必须拒绝（agy 第 88 轮 R88-2 的误放行）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T60")
+        skip("当前解释器缺 pyyaml，跳过 T60")
         return
     td = Path(tempfile.mkdtemp())
     outer = td / "outer_repo"
@@ -2249,7 +2337,7 @@ def case_nongit_copy_tree_rejected() -> None:
     copy.mkdir()
     link = copy / ".evolution"
     if not _symlink_dir(link, outside_evo):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T60")
+        skip("本环境无法创建目录符号链接，跳过 T60")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2282,6 +2370,9 @@ def case_nongit_copy_tree_rejected() -> None:
 
 def case_router_purges_on_partial_failure() -> None:
     """连接部分失败时仍必须巡检凭据（agy 第 88 轮 R88-3）。"""
+    if _cm_early.yaml is None:
+        skip("缺 pyyaml，路由连接预检会提前中止，跳过 T61")
+        return
     import auto_router as ar
     import wizard_setup as w
     _argv = sys.argv
@@ -2315,7 +2406,7 @@ def case_cold_link_install_writable() -> None:
     """冷安装（悬空 junction）时覆盖层必须写得进（agy 第 88 轮 R88-4）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T62")
+        skip("当前解释器缺 pyyaml，跳过 T62")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2325,7 +2416,7 @@ def case_cold_link_install_writable() -> None:
     try:
         os.symlink(str(repo / ".evolution"), str(link), target_is_directory=True)
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建目录符号链接，跳过 T62（{e}）")
+        skip(f"本环境无法创建目录符号链接，跳过 T62（{e}）")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2359,7 +2450,7 @@ def case_example_config_link_rejected() -> None:
     """配置范本自身是链接/硬链接时不得用它初始化（agy 第 88 轮 R88-5）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T63")
+        skip("当前解释器缺 pyyaml，跳过 T63")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -2373,7 +2464,7 @@ def case_example_config_link_rejected() -> None:
         try:
             os.symlink(str(outside), str(ex))
         except (OSError, NotImplementedError, AttributeError) as e:
-            print(f"  [SKIP] 本环境无法创建链接，跳过 T63（{e}）")
+            skip(f"本环境无法创建链接，跳过 T63（{e}）")
             return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -2432,7 +2523,7 @@ def case_snapshot_target_dir_sig() -> None:
     """快照落点目录在「真实目录 ↔ 链接」之间切换必须让缓存失效（agy 第 89 轮 R89-1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T64")
+        skip("当前解释器缺 pyyaml，跳过 T64")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2443,7 +2534,7 @@ def case_snapshot_target_dir_sig() -> None:
     (target / "config.yaml").write_text("secret: 42\n", encoding="utf-8")
     link = snap / ".evolution"
     if not _symlink_dir(link, target):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T64")
+        skip("本环境无法创建目录符号链接，跳过 T64")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2465,7 +2556,7 @@ def case_snapshot_target_dir_sig() -> None:
         evil = td / "evil"
         os.replace(str(target), str(evil))
         if not _symlink_dir(target, evil):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T64")
+            skip("无法重建目录符号链接，跳过 T64")
             return
         _cfg = cm.load_config()
         ck("T64 落点目录被换成链接后不得继续用旧缓存",
@@ -2502,7 +2593,7 @@ def case_shortpath_snapshot_allowed() -> None:
     """SKILL_ROOT 祖先未规范化时，合法快照布局不得被误拒（agy 第 89 轮 R89-2.1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T65")
+        skip("当前解释器缺 pyyaml，跳过 T65")
         return
     real_root = Path(tempfile.mkdtemp())
     repo = real_root / "repo"
@@ -2513,12 +2604,12 @@ def case_shortpath_snapshot_allowed() -> None:
     (target / "config.yaml").write_text("legit: 7\n", encoding="utf-8")
     link = snap / ".evolution"
     if not _symlink_dir(link, target):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T65")
+        skip("本环境无法创建目录符号链接，跳过 T65")
         return
     # 经过一个未解析的符号链接祖先引用同一棵快照树
     via = real_root / "via"
     if not _symlink_dir(via, real_root):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T65")
+        skip("本环境无法创建目录符号链接，跳过 T65")
         return
     snap_via = via / "repo" / ".dist" / "snapshot"
     cfg_dir = real_root / "config"
@@ -2548,7 +2639,7 @@ def case_target_dir_dangling_retarget() -> None:
     """悬空链接改指到别处必须让判定与缓存一起失效（agy 第 90 轮 R90-1 冷安装盲区）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T66")
+        skip("当前解释器缺 pyyaml，跳过 T66")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2558,7 +2649,7 @@ def case_target_dir_dangling_retarget() -> None:
     try:
         os.symlink(str(repo / ".evolution"), str(link), target_is_directory=True)
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建目录符号链接，跳过 T66（{e}）")
+        skip(f"本环境无法创建目录符号链接，跳过 T66（{e}）")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2577,7 +2668,7 @@ def case_target_dir_dangling_retarget() -> None:
         # 攻击：把悬空链接改指到另一个不存在的目录（两边的 _dir_sig 都是 (0,0,0,0)）
         _remove_dir_link(link)
         if not _symlink_dir(link, td / "nonexistent_evil"):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T66")
+            skip("无法重建目录符号链接，跳过 T66")
             return
         ck("T66 悬空链接改指别处必须被判为不可信",
            cm._override_dir_unsafe() != "", "被放行了")
@@ -2603,7 +2694,7 @@ def case_snapshot_dir_itself_linked() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T67")
+        skip("当前解释器缺 pyyaml，跳过 T67")
         return
     td = Path(tempfile.mkdtemp())
     victim = td / "victim"
@@ -2613,11 +2704,11 @@ def case_snapshot_dir_itself_linked() -> None:
     evil_dir = td / "evil_dir"
     evil_dir.mkdir()
     if not _symlink_dir(evil_dir / ".evolution", victim / ".evolution"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T67")
+        skip("本环境无法创建目录符号链接，跳过 T67")
         return
     snap_linked = victim / ".dist" / "snapshot"
     if not _symlink_dir(snap_linked, evil_dir):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T67")
+        skip("本环境无法创建目录符号链接，跳过 T67")
         return
     cfg_dir = td / "config"
     cfg_dir.mkdir()
@@ -2655,7 +2746,7 @@ def case_snapshot_linked_to_other_copy() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T68")
+        skip("当前解释器缺 pyyaml，跳过 T68")
         return
     td = Path(tempfile.mkdtemp())
     b = td / "b"
@@ -2663,12 +2754,12 @@ def case_snapshot_linked_to_other_copy() -> None:
     (b / ".evolution").mkdir()
     (b / ".evolution" / "config.yaml").write_text("secret: 5\n", encoding="utf-8")
     if not _symlink_dir(b / ".dist" / "snapshot" / ".evolution", b / ".evolution"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T68")
+        skip("本环境无法创建目录符号链接，跳过 T68")
         return
     a = td / "a"
     (a / ".dist").mkdir(parents=True)
     if not _symlink_dir(a / ".dist" / "snapshot", b / ".dist" / "snapshot"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T68")
+        skip("本环境无法创建目录符号链接，跳过 T68")
         return
     snap = a / ".dist" / "snapshot"
     cfg_dir = td / "config"
@@ -2707,7 +2798,7 @@ def case_snapshot_linked_to_other_copy_real_evolution() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T69")
+        skip("当前解释器缺 pyyaml，跳过 T69")
         return
     td = Path(tempfile.mkdtemp())
     b = td / "b"
@@ -2717,7 +2808,7 @@ def case_snapshot_linked_to_other_copy_real_evolution() -> None:
     a = td / "a"
     (a / ".dist").mkdir(parents=True)
     if not _symlink_dir(a / ".dist" / "snapshot", b / ".dist" / "snapshot"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T69")
+        skip("本环境无法创建目录符号链接，跳过 T69")
         return
     snap = a / ".dist" / "snapshot"
     cfg_dir = td / "config"
@@ -2755,7 +2846,7 @@ def case_skill_root_replaced_inplace() -> None:
     """长驻进程里把 snapshot 整目录换成本地副本的链接后必须让缓存失效（R91-1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T70")
+        skip("当前解释器缺 pyyaml，跳过 T70")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2784,7 +2875,7 @@ def case_skill_root_replaced_inplace() -> None:
         (td / "hold").mkdir()
         os.replace(str(snap), str(td / "hold" / "snapshot"))
         if not _symlink_dir(snap, other / ".dist" / "snapshot"):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T70")
+            skip("无法重建目录符号链接，跳过 T70")
             return
         ck("T70 原位换成别的副本必须判不可信",
            cm._override_dir_unsafe() != "", "被放行了")
@@ -2810,7 +2901,7 @@ def case_snapshot_same_inode_move() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T71")
+        skip("当前解释器缺 pyyaml，跳过 T71")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2835,7 +2926,7 @@ def case_snapshot_same_inode_move() -> None:
         # 同 inode 搬家：整目录搬到 hold/snapshot，再在原位建链接指回去
         os.replace(str(snap), str(hold / "snapshot"))
         if not _symlink_dir(snap, hold / "snapshot"):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T71")
+            skip("无法重建目录符号链接，跳过 T71")
             return
         ck("T71 同 inode 换链后必须判不可信",
            cm._override_dir_unsafe() != "", "被放行了")
@@ -2856,7 +2947,7 @@ def case_base_layer_via_snapshot_link() -> None:
     """基础层也不得经 `a/.dist/snapshot -> b/...` 跨副本读写（agy 第 92 轮 R92-1）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T72")
+        skip("当前解释器缺 pyyaml，跳过 T72")
         return
     td = Path(tempfile.mkdtemp())
     b = td / "b"
@@ -2866,7 +2957,7 @@ def case_base_layer_via_snapshot_link() -> None:
     a = td / "a"
     (a / ".dist").mkdir(parents=True)
     if not _symlink_dir(a / ".dist" / "snapshot", b / ".dist" / "snapshot"):
-        print("  [SKIP] 本环境无法创建目录符号链接，跳过 T72")
+        skip("本环境无法创建目录符号链接，跳过 T72")
         return
     snap = a / ".dist" / "snapshot"
     saved = (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
@@ -2907,7 +2998,7 @@ def case_ancestor_swap_detected() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T73")
+        skip("当前解释器缺 pyyaml，跳过 T73")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -2933,7 +3024,7 @@ def case_ancestor_swap_detected() -> None:
         # 把祖先 repo 整棵搬走，再在原位建链接指回去
         os.replace(str(repo), str(hold / "repo"))
         if not _symlink_dir(repo, hold / "repo"):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T73")
+            skip("无法重建目录符号链接，跳过 T73")
             return
         ck("T73 祖先被换链必须被识别为漂移", cm._skill_root_drifted(), "没识别到漂移")
         ck("T73b 覆盖层必须判不可信", cm._override_dir_unsafe() != "", "被放行了")
@@ -2961,7 +3052,7 @@ def case_ancestor_self_loop() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T74")
+        skip("当前解释器缺 pyyaml，跳过 T74")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -3008,7 +3099,7 @@ def case_drift_blocks_auto_setup() -> None:
     import config_manager as cm
     import wizard_setup as _w
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T75")
+        skip("当前解释器缺 pyyaml，跳过 T75")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -3024,7 +3115,7 @@ def case_drift_blocks_auto_setup() -> None:
     saved = (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
     hits = []
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     try:
         cm.bind_skill_root(snap)
@@ -3034,9 +3125,9 @@ def case_drift_blocks_auto_setup() -> None:
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
         os.replace(str(repo), str(hold / "repo"))
         if not _symlink_dir(repo, hold / "repo"):
-            print("  [SKIP] 无法重建目录符号链接，跳过 T75")
+            skip("无法重建目录符号链接，跳过 T75")
             return
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                    kb_sync_gf=True, private_git="",
@@ -3044,7 +3135,7 @@ def case_drift_blocks_auto_setup() -> None:
         ck("T75 技能根漂移时 run_auto_setup 必须返回 False", _ok is False, f"ok={_ok}")
         ck("T75b 漂移时不得先拉人格/连 Agent", hits == [], f"被执行: {hits}")
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE,
          cm.EVOLUTION_OVERRIDE) = saved[0], saved[1], saved[2], saved[3]
@@ -3058,7 +3149,7 @@ def case_relative_bind_not_drifted() -> None:
     """相对路径重绑后 chdir 不得造成假漂移（agy 第 93 轮 R93-3）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T76")
+        skip("当前解释器缺 pyyaml，跳过 T76")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -3094,7 +3185,7 @@ def case_drift_repair_recoverable() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T77")
+        skip("当前解释器缺 pyyaml，跳过 T77")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -3149,7 +3240,7 @@ def case_nonexistent_baseline_loop() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T78")
+        skip("当前解释器缺 pyyaml，跳过 T78")
         return
     td = Path(tempfile.mkdtemp())
     snap = td / "repo" / ".dist" / "snapshot"
@@ -3159,7 +3250,7 @@ def case_nonexistent_baseline_loop() -> None:
     cm_t78_td = td                           # finally 里清理用（自环 junction 要单独摘）
     import wizard_setup as _w
     hits = []
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     try:
         cm.bind_skill_root(snap, rebind_paths=True)      # 此刻还不存在
@@ -3178,11 +3269,9 @@ def case_nonexistent_baseline_loop() -> None:
         # 这正是 strict 与否的分水岭，两条互指符号链接反而会抛异常、测不出差别。
         repo = td / "repo"
         os.replace(str(repo), str(td / "hold_repo"))
-        _mk = _REAL_SUBPROC_RUN(
-            ["cmd", "/c", "mklink", "/J", str(repo), str(repo)],
-            capture_output=True, text=True)
+        _mk = _fixture_link(repo, repo)
         if _mk.returncode != 0 or not os.path.lexists(str(repo)):
-            print(f"  [SKIP] 本环境无法创建自环 junction，跳过 T78（{_mk.returncode}）")
+            skip(f"本环境无法创建自环 junction，跳过 T78（{_mk.returncode}）")
             return
         ck("T78 基线不存在时祖先自环也必须判漂移", cm._skill_root_drifted(), "没识别到")
         ck("T78b 覆盖层必须判不可信", cm._override_dir_unsafe() != "", "被放行了")
@@ -3190,7 +3279,7 @@ def case_nonexistent_baseline_loop() -> None:
         _cfg = cm.load_config()
         ck("T78c 不得读到 secret", _cfg.get("secret") is None, f"secret={_cfg.get('secret')}")
         ck("T78d 必须记为读错误", bool(cm._LOAD_ERRORS.get("override")), str(cm._LOAD_ERRORS))
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                    kb_sync_gf=True, private_git="",
@@ -3198,7 +3287,7 @@ def case_nonexistent_baseline_loop() -> None:
         ck("T78e 祖先自环时 run_auto_setup 必须中止", _ok is False, f"ok={_ok}")
         ck("T78f 不得先拉人格/连 Agent", hits == [], f"被执行: {hits}")
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE,
          cm.EVOLUTION_OVERRIDE) = saved[0], saved[1], saved[2], saved[3]
@@ -3238,7 +3327,7 @@ def case_hardlinked_override_blocked() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T42")
+        skip("当前解释器缺 pyyaml，跳过 T42")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -3250,14 +3339,14 @@ def case_hardlinked_override_blocked() -> None:
     try:
         os.link(str(outside), str(ov))
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建硬链接，跳过 T42（{e}）")
+        skip(f"本环境无法创建硬链接，跳过 T42（{e}）")
         return
 
     import wizard_setup as _w
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS),
              dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
     hits = []
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     try:
         cm.CONFIG_DIR, cm.CONFIG_FILE = cfg_dir, cfg_dir / "config.yaml"
@@ -3267,7 +3356,7 @@ def case_hardlinked_override_blocked() -> None:
         cm.load_config()
         ck("T42 硬链接覆盖层必须被记为读错误",
            bool(cm._LOAD_ERRORS.get("override")), str(cm._LOAD_ERRORS))
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                    kb_sync_gf=True, private_git="",
@@ -3276,7 +3365,7 @@ def case_hardlinked_override_blocked() -> None:
         ck("T42c 硬链接拦下后不得不拉人格/连 Agent（只看返回值抓不到）",
            hits == [], f"被执行: {hits}")
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         cm.CONFIG_DIR, cm.CONFIG_FILE = saved[0], saved[1]
         cm.EVOLUTION_OVERRIDE = saved[2]
@@ -3290,12 +3379,12 @@ def case_missing_yaml_aborts_setup() -> None:
     import config_manager as cm
     import wizard_setup as _w
     hits = []
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     _saved_yaml = cm.yaml
     try:
         cm.yaml = None
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         _ok = _REAL_RUN_AUTO_SETUP(always_nm=False, girlfriend_mode=True,
                                    kb_sync_gf=True, private_git="",
@@ -3304,7 +3393,7 @@ def case_missing_yaml_aborts_setup() -> None:
         ck("T43b 缺 pyyaml 时不得先拉人格/连 Agent", hits == [], f"被执行: {hits}")
     finally:
         cm.yaml = _saved_yaml
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
 
 
@@ -3312,7 +3401,7 @@ def case_config_dir_link_guard() -> None:
     """配置目录本身是链接时必须拒绝自动初始化（agy 第 85 轮缺陷 5）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T44")
+        skip("当前解释器缺 pyyaml，跳过 T44")
         return
     td = Path(tempfile.mkdtemp())
     outside_dir = td / "outside"
@@ -3321,7 +3410,7 @@ def case_config_dir_link_guard() -> None:
     try:
         os.symlink(str(outside_dir), str(cfg_dir), target_is_directory=True)
     except (OSError, NotImplementedError, AttributeError) as e:
-        print(f"  [SKIP] 本环境无法创建目录符号链接，跳过 T44（{e}）")
+        skip(f"本环境无法创建目录符号链接，跳过 T44（{e}）")
         return
     saved = (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EVOLUTION_OVERRIDE,
              dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG), dict(cm._CACHE))
@@ -3351,7 +3440,7 @@ def case_tuple_key_rejected() -> None:
     """tuple 作字典键时必须在落盘前被拒，且不得把后续写锁死（agy 第 85 轮缺陷 7）。"""
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T45")
+        skip("当前解释器缺 pyyaml，跳过 T45")
         return
     td = Path(tempfile.mkdtemp())
     cfg_dir = td / "config"
@@ -3388,6 +3477,7 @@ def _restore_real() -> None:
     _wz_mod.config_manager.EXAMPLE_CONFIG = _REAL_EXAMPLE_CONFIG
     _wz_mod.config_manager.EVOLUTION_OVERRIDE = _REAL_EVOLUTION_OVERRIDE
     _wz_mod.config_manager.set_value = _REAL_SET_VALUE
+    _wz_mod.config_manager.update_value = _REAL_UPDATE_VALUE
     _wz_mod.config_manager.save_config = _REAL_SAVE_CONFIG
     _wz_mod.config_manager.load_config = _REAL_LOAD_CONFIG
     _wz_mod.config_manager.is_configured = _REAL_IS_CONFIGURED
@@ -3397,6 +3487,9 @@ def _restore_real() -> None:
     _wz_mod.deploy_agents = _REAL_DEPLOY_AGENTS
     _wz_mod.link_agents = _REAL_LINK_AGENTS
     _wz_mod.build_dist = _REAL_BUILD_DIST
+    _wz_mod.connect_agents = _REAL_CONNECT_AGENTS
+    _wz_mod._copy_payload = _REAL_COPY_PAYLOAD
+    _wz_mod.SKILL_ROOT = _REAL_WIZARD_ROOT
     _wz_mod.unlink_agents = _REAL_UNLINK_AGENTS
     _wz_mod.KNOWN_AGENT_PATHS = _REAL_KNOWN_AGENT_PATHS
     _wz_mod.scan_local_agents = _REAL_SCAN_LOCAL_AGENTS
@@ -3427,7 +3520,7 @@ def case_drift_write_hint() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T79")
+        skip("当前解释器缺 pyyaml，跳过 T79")
         return
     import contextlib
     import io as _io
@@ -3474,41 +3567,36 @@ def case_deep_path_self_loop() -> None:
     70+ 段短名字，顶层自环正好落在上限之外 —— 表现为「深安装路径下换链不被拦」。
     """
     import config_manager as cm
-    if os.name != "nt":
-        print("  [SKIP] 非 Windows，跳过 T80")
-        return
     td = Path(tempfile.mkdtemp())
     r = td / "r"
-    deep = r
-    for _i in range(72):
-        deep = deep / "a"          # 72 段单字符名：段数 > 64，总长仍远小于 260
+    deep = r.joinpath(*(["a"] * 72))
     saved = (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG,
              cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG),
              dict(cm._CACHE), cm._BASELINE_ROOT_RESOLVED, cm._BASELINE_ROOT_EXISTED)
-    made_link = [False]
+    made_link = False
     try:
         cm._LOAD_ERRORS.clear(); cm._LOAD_ERROR_SIG.clear()
         cm.bind_skill_root(deep, rebind_paths=True)     # 基线不存在
         ck("T80-pre 基线应记为「不存在」", cm._BASELINE_ROOT_EXISTED is False,
            "EXISTED=%r" % (cm._BASELINE_ROOT_EXISTED,))
-        ck("T80-pre2 路径段数必须超过旧的 64 步上限",
-           len(deep.parts) > 70 and len(str(deep)) < 260,
-           "parts=%d len=%d" % (len(deep.parts), len(str(deep))))
-        rc = subprocess.run('mklink /J "%s" "%s"' % (r, r), shell=True,
-                            capture_output=True)
-        made_link[0] = (rc.returncode == 0)
-        if not made_link[0]:
-            print("  [SKIP] 无法创建自环 junction，跳过 T80")
+        # TEMP 的绝对长度由宿主决定。先验同一条未建链的路径，排除路径过长产生的假阳性。
+        ck("T80-pre2 顶层入口必须位于旧的 64 步上限之外",
+           len(deep.relative_to(r).parts) == 72)
+        ck("T80-pre2b 深路径在建立自环前应可正常解析前缀",
+           not cm._unresolvable_prefix(deep), "len=%d" % len(str(deep)))
+        rc = _fixture_link(r, r)
+        made_link = rc.returncode == 0
+        if not made_link:
+            hint = "，请核对目录链接权限（Windows 权限错误 1314）" if os.name == "nt" else ""
+            skip("无法创建自环目录链接，跳过 T80" + hint)
             return
+        ck("T80-pre3 已建立真实的自环目录链接", _real_directory_link(r))
         ck("T80 深路径顶层自环必须被判为「解析不了的前缀」",
            cm._unresolvable_prefix(deep), "漏检（步数上限截断）")
         ck("T80b 且必须判漂移", cm._skill_root_drifted(), "没识别到漂移")
     finally:
-        if made_link[0]:
-            try:
-                os.rmdir(str(r))
-            except OSError:
-                pass
+        if made_link:
+            _remove_dir_link(r)
         # rebind_paths=True 会改写 4 个路径常量，必须逐个还原（agy 第 96 轮 Low #3）：
         # 靠外层 _restore_real() 掩盖的泄漏，在单独调用本用例时会指向已删的临时目录。
         cm.bind_skill_root(saved[0])
@@ -3589,7 +3677,7 @@ def case_save_config_drift_hint() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T82")
+        skip("当前解释器缺 pyyaml，跳过 T82")
         return
     import contextlib
     import io as _io
@@ -3637,7 +3725,7 @@ def case_skill_root_err_precision() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T83")
+        skip("当前解释器缺 pyyaml，跳过 T83")
         return
     try:
         cm.yaml.safe_load("技能根: [1, 2\n")
@@ -3707,7 +3795,7 @@ def case_override_toctou_drift() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T88")
+        skip("当前解释器缺 pyyaml，跳过 T88")
         return
     import contextlib
     import io as _io
@@ -3775,7 +3863,7 @@ def case_wizard_hint_not_fooled() -> None:
     import config_manager as cm
     import wizard_setup as _w
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T84")
+        skip("当前解释器缺 pyyaml，跳过 T84")
         return
     import contextlib
     import io as _io
@@ -3791,7 +3879,7 @@ def case_wizard_hint_not_fooled() -> None:
     saved = (cm.SKILL_ROOT, cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG,
              cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG),
              dict(cm._CACHE), cm._BASELINE_ROOT_RESOLVED, cm._BASELINE_ROOT_EXISTED)
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     hits = []
     try:
@@ -3800,7 +3888,7 @@ def case_wizard_hint_not_fooled() -> None:
         cm.EVOLUTION_OVERRIDE = snap / ".evolution" / "config.yaml"
         cm._LOAD_ERRORS.clear(); cm._LOAD_ERROR_SIG.clear()
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         err = _io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -3817,7 +3905,7 @@ def case_wizard_hint_not_fooled() -> None:
            "恢复真源" not in msg and "整份覆盖" in msg, msg.strip()[:220])
         ck("T84c 且不得先拉人格/连 Agent", hits == [], "被执行: %s" % (hits,))
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         cm.bind_skill_root(saved[0])
         (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG,
@@ -3837,8 +3925,8 @@ def case_save_config_root_check_first() -> None:
     SKILL_ROOT」说成「这个文件是硬链接」——指向另一份副本里的文件，照做解不开。
     """
     import config_manager as cm
-    if cm.yaml is None or os.name != "nt":
-        print("  [SKIP] 缺 pyyaml 或非 Windows，跳过 T85")
+    if cm.yaml is None:
+        skip("缺 pyyaml，跳过 T85")
         return
     import contextlib
     import io as _io
@@ -3848,11 +3936,9 @@ def case_save_config_root_check_first() -> None:
     (evil_snap / ".evolution").mkdir(parents=True)
     outside = td / "outside.yaml"
     outside.write_text("secret: 9\n", encoding="utf-8")
-    _hk = _REAL_SUBPROC_RUN(["cmd", "/c", "mklink", "/H",
-                             str(evil_snap / ".evolution" / "config.yaml"), str(outside)],
-                            capture_output=True, text=True)
+    _hk = _fixture_link(evil_snap / '.evolution' / 'config.yaml', outside, hard=True)
     if _hk.returncode != 0:
-        print("  [SKIP] 无法创建硬链接，跳过 T85")
+        skip("无法创建硬链接，跳过 T85")
         return
     repo = td / "repo"
     (repo / ".dist").mkdir(parents=True)
@@ -3868,19 +3954,26 @@ def case_save_config_root_check_first() -> None:
         cm.EVOLUTION_OVERRIDE = snap / ".evolution" / "config.yaml"
         cm._LOAD_ERRORS.clear(); cm._LOAD_ERROR_SIG.clear()
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
-        # 把 snapshot 换成指向 evil 的 junction：技能根漂移，且目标里的 config.yaml 是硬链接
-        import shutil as _sh
-        _sh.rmtree(str(snap))
-        _mk = _REAL_SUBPROC_RUN(["cmd", "/c", "mklink", "/J", str(snap), str(evil_snap)],
-                                capture_output=True, text=True)
+        # Windows 建 Junction，POSIX 建目录软链接。保留原始快照以验证拒写。
+        saved_snap = snap.with_name("previous")
+        assert snap.resolve().is_relative_to(td.resolve()) and saved_snap.parent == snap.parent
+        snap.rename(saved_snap)
+        _mk = _fixture_link(snap, evil_snap)
         if _mk.returncode != 0:
-            print("  [SKIP] 无法创建副本 junction，跳过 T85")
+            skip("无法创建副本目录链接，跳过 T85")
             return
+        ck("T85-pre 目录链接下的配置必须是真硬链接",
+           _real_directory_link(snap) and snap.samefile(evil_snap)
+           and cm.EVOLUTION_OVERRIDE.samefile(outside) and outside.stat().st_nlink == 2)
         err = _io.StringIO()
         with contextlib.redirect_stderr(err):
             ok = cm.save_config({"a": 1})
         msg = err.getvalue()
         ck("T85 技能根被换成带硬链接的副本时必须拒写", ok is False, "ok=%r" % (ok,))
+        ck("T85a 原快照与被指向的硬链接内容都没有改写",
+           outside.read_text(encoding="utf-8") == "secret: 9\n"
+           and cm.EVOLUTION_OVERRIDE.samefile(outside)
+           and (saved_snap / ".evolution/config.yaml").read_text(encoding="utf-8") == "secret: 7\n")
         ck("T85b 提示必须指向技能根（恢复真源），不得说成「这个文件是硬链接」",
            "恢复真源" in msg and "同一内容还有层外入口" not in msg, msg.strip()[:200])
         # 反向：另起一棵**没有漂移**的树，硬链接仍要用链接处置文案（不要顾此失彼）
@@ -3889,10 +3982,7 @@ def case_save_config_root_check_first() -> None:
         repo2 = td / "repo2"
         snap2 = repo2 / ".dist" / "snapshot"
         (snap2 / ".evolution").mkdir(parents=True)
-        _hk2 = _REAL_SUBPROC_RUN(
-            ["cmd", "/c", "mklink", "/H",
-             str(snap2 / ".evolution" / "config.yaml"), str(outside2)],
-            capture_output=True, text=True)
+        _hk2 = _fixture_link(snap2 / '.evolution' / 'config.yaml', outside2, hard=True)
         if _hk2.returncode == 0:
             cm.bind_skill_root(snap2)
             cm.EVOLUTION_OVERRIDE = snap2 / ".evolution" / "config.yaml"
@@ -3908,12 +3998,10 @@ def case_save_config_root_check_first() -> None:
                                  or "目录链接 rmdir" in err2.getvalue()),
                err2.getvalue().strip()[:200])
         else:
-            print("  [SKIP] 无法创建反向用例的硬链接，跳过 T85c")
+            skip("无法创建反向用例的硬链接，跳过 T85c")
     finally:
-        try:
-            os.rmdir(str(snap))
-        except OSError:
-            pass
+        if os.path.lexists(snap) and _real_directory_link(snap):
+            _remove_dir_link(snap)
         cm.bind_skill_root(saved[0])
         (cm.CONFIG_DIR, cm.CONFIG_FILE, cm.EXAMPLE_CONFIG,
          cm.EVOLUTION_OVERRIDE) = saved[1], saved[2], saved[3], saved[4]
@@ -3933,7 +4021,7 @@ def case_override_dir_checked_once() -> None:
     """
     import config_manager as cm
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T86")
+        skip("当前解释器缺 pyyaml，跳过 T86")
         return
     td = Path(tempfile.mkdtemp())
     repo = td / "repo"
@@ -3999,7 +4087,7 @@ def case_link_error_uses_link_hint() -> None:
     import config_manager as cm
     import wizard_setup as _w
     if cm.yaml is None:
-        print("  [SKIP] 当前解释器缺 pyyaml，跳过 T87")
+        skip("当前解释器缺 pyyaml，跳过 T87")
         return
     import contextlib
     import io as _io
@@ -4012,7 +4100,7 @@ def case_link_error_uses_link_hint() -> None:
              cm.EVOLUTION_OVERRIDE, dict(cm._LOAD_ERRORS), dict(cm._LOAD_ERROR_SIG),
              dict(cm._CACHE), cm._BASELINE_ROOT_RESOLVED, cm._BASELINE_ROOT_EXISTED)
     _orig = cm._override_dir_unsafe
-    _saved_traits = _w.pull_persona_traits.pull_and_sync_traits
+    _saved_traits = _w._pull_persona_traits
     _saved_connect = _w.connect_agents
     hits = []
     try:
@@ -4035,7 +4123,7 @@ def case_link_error_uses_link_hint() -> None:
            ("目录链接 rmdir" in msg or "文件链接 del" in msg)
            and "移走后重跑" not in msg, msg.strip()[:220])
 
-        _w.pull_persona_traits.pull_and_sync_traits = lambda *a, **k: hits.append("persona")
+        _w._pull_persona_traits = lambda *a, **k: hits.append("persona")
         _w.connect_agents = lambda *a, **k: (hits.append("agents"), [])[1]
         cm._CACHE["key"], cm._CACHE["cfg"] = None, None
         err2 = _io.StringIO()
@@ -4054,7 +4142,7 @@ def case_link_error_uses_link_hint() -> None:
            msg2.strip()[:220])
         ck("T87e 且不得先拉人格/连 Agent", hits == [], "被执行: %s" % (hits,))
     finally:
-        _w.pull_persona_traits.pull_and_sync_traits = _saved_traits
+        _w._pull_persona_traits = _saved_traits
         _w.connect_agents = _saved_connect
         cm._override_dir_unsafe = _orig
         cm.bind_skill_root(saved[0])
@@ -4066,6 +4154,75 @@ def case_link_error_uses_link_hint() -> None:
         cm._BASELINE_ROOT_RESOLVED, cm._BASELINE_ROOT_EXISTED = saved[8], saved[9]
         import shutil as _sh
         _sh.rmtree(str(td), ignore_errors=True)
+
+
+def case_setup_validation_and_merge() -> None:
+    """错误配置提前中止，慢连接期间的其他写入不得被向导覆盖。"""
+    import contextlib
+    import io
+    from unittest import mock
+
+    w, cm = _wz_mod, _wz_mod.config_manager
+    if not cm.yaml:
+        skip("当前解释器缺 pyyaml，跳过向导配置预检和合并")
+        return
+    with tempfile.TemporaryDirectory(dir=_ISO) as temp:
+        _, restore = _iso_config(Path(temp))
+        try:
+            with mock.patch.object(w, "_pull_persona_traits") as persona, \
+                    mock.patch.object(w, "connect_agents", return_value=[]) as connect, \
+                    mock.patch.object(w, "scan_local_agents", return_value=[]) as scan, \
+                    mock.patch.object(cm, "save_config", return_value=False) as save:
+                broken = ("invalid: [private-fixture", "nm_skills: private-fixture",
+                          "persona: []", "persona: {talk_like_girlfriend: null}",
+                          "agent_connections: private-fixture",
+                          "agent_connections: {connected_agents: [42]}",
+                          "evolution_vault: []")
+                for i, content in enumerate(broken, 1):
+                    cm.CONFIG_FILE.write_text(content, encoding="utf-8")
+                    before = cm.EVOLUTION_OVERRIDE.read_bytes()
+                    capture = io.StringIO()
+                    with contextlib.redirect_stdout(capture), contextlib.redirect_stderr(capture):
+                        ok = _REAL_RUN_AUTO_SETUP(girlfriend_mode=True, kb_sync_gf=True)
+                        status = w.print_status()
+                    ck(f"引导拒绝损坏或结构错误的配置 {i}",
+                       ok is False and status is False and "private-fixture" not in capture.getvalue()
+                       and not any(patch.called for patch in (persona, connect, scan, save))
+                       and cm.EVOLUTION_OVERRIDE.read_bytes() == before)
+
+            cm.CONFIG_FILE.write_text("is_configured: false\n", encoding="utf-8")
+            cm.EVOLUTION_OVERRIDE.write_text("extra: original\n", encoding="utf-8")
+
+            def during_connection():
+                # 连接回调中的另一个写者已落盘。旧版会丢掉 extra 和新加入的 B。
+                if (not cm.set_value("extra", "updated")
+                        or not cm.set_value("agent_connections.connected_agents", ["A", "B"])):
+                    raise AssertionError("测试中的并发写入失败")
+                return ["A"]
+
+            with mock.patch.object(w, "scan_local_agents", return_value=[]), \
+                    mock.patch.object(w, "connect_agents", side_effect=during_connection):
+                ok = _REAL_RUN_AUTO_SETUP(always_nm=False)
+            cfg = cm.load_config()
+            ck("向导提交保留连接过程中的并发设置及连接清单",
+               ok and cfg["is_configured"] is True and cfg["extra"] == "updated"
+               and cfg["agent_connections"]["connected_agents"] == ["A", "B"]
+               and cfg["nm_skills"]["always_enable_project_ledger"] is False)
+
+            cm.EVOLUTION_OVERRIDE.write_text("persona: [existing]\n", encoding="utf-8")
+            before = cm.EVOLUTION_OVERRIDE.read_bytes()
+            code, out = _run_main_out(["wizard_setup.py", "--always-nm", "false", "--gf-mode", "true"])
+            ck("一次修改多个设置遇到错误结构不得部分提交",
+               code == 1 and "[OK]" not in out and cm.EVOLUTION_OVERRIDE.read_bytes() == before)
+            cm.EVOLUTION_OVERRIDE.write_text("extra: original\n", encoding="utf-8")
+            code, out = _run_main_out(["wizard_setup.py", "--always-nm", "false", "--gf-mode", "true"])
+            cfg = cm.load_config()
+            ck("多个设置原子保存后保留其它已有字段",
+               code == 0 and cfg["extra"] == "original"
+               and cfg["nm_skills"]["always_enable_project_ledger"] is False
+               and cfg["persona"]["talk_like_girlfriend"]["default_enabled"] is True)
+        finally:
+            restore()
 
 
 def main() -> int:
@@ -4150,6 +4307,7 @@ def main() -> int:
         case_save_config_root_check_first,
         case_override_dir_checked_once,
         case_link_error_uses_link_hint,
+        case_setup_validation_and_merge,
         case_per_case_restore,
     ):
         _isolate(_case)
@@ -4182,6 +4340,16 @@ def main() -> int:
         for f in FAIL:
             print(f"  - {f}")
         return 1
+    if SKIPS:
+        print(f"结果：{PASS}/{PASS} 通过，另有 {len(SKIPS)} 项前置条件缺失、判据未执行")
+        for s in SKIPS:
+            print(f"  [SKIP] {s}")
+        if "--allow-skip" in sys.argv:
+            print("[WARN] --allow-skip：跳过项按放行处理")
+            return 0
+        print(f"NOT PASS: {len(SKIPS)} 项判据未执行"
+              f"（确认本机确实无法满足可加 --allow-skip）")
+        return 3
     print(f"结果：{PASS}/{PASS} ALL PASS")
     return 0
 

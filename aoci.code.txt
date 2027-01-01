@@ -1,103 +1,146 @@
 #AOCI-CODE-VOLUME: 1
 
-
 ===config===
-config.example.yaml[CG5S]: F:实现 config.example.yaml 核心逻辑 | R:- | A:- | S:-
-config.yaml[CG5S]: F:实现 config.yaml 核心逻辑 | R:- | A:- | S:-
+config.example.yaml[FC6S]: F:首次配置的字段示例与默认开关 | R:config_manager | A:database, private_sync, knowledge | S:只提供示例值，实际凭据保存在各自机器
+config.yaml[FC8S]: F:路由、项目、数据库与索引的公共默认值 | R:config_manager | A:cognition, private_sync, knowledge | S:按层合并私有覆盖，修改基础层会影响所有引用它的客户端
 
 ===scripts===
-_test_aoci_cognition.py[CG5S]: F:实现 _test_aoci_cognition.py 核心逻辑 | R:- | A:- | S:-
-_test_cli_smoke.py[CG5S]: F:实现 _test_cli_smoke.py 核心逻辑 | R:- | A:- | S:-
-_test_concurrent_claim.py[CG5S]: F:实现 _test_concurrent_claim.py 核心逻辑 | R:- | A:- | S:-
-_test_conn_reuse.py[CG5S]: F:实现 _test_conn_reuse.py 核心逻辑 | R:- | A:- | S:-
-_test_deploy_guards.py[CG5S]: F:实现 _test_deploy_guards.py 核心逻辑 | R:- | A:- | S:-
-_test_doc_tree_guards.py[CG5S]: F:实现 _test_doc_tree_guards.py 核心逻辑 | R:- | A:- | S:-
-_test_failover.py[CG5S]: F:实现 _test_failover.py 核心逻辑 | R:- | A:- | S:-
-_test_hk_channel.py[CG5S]: F:实现 _test_hk_channel.py 核心逻辑 | R:- | A:- | S:-
-_test_hk_link_live.py[CG5S]: F:实现 _test_hk_link_live.py 核心逻辑 | R:- | A:- | S:-
-_test_mutex_guards.py[CG5S]: F:实现 _test_mutex_guards.py 核心逻辑 | R:- | A:- | S:-
-_test_obsidian_import.py[CG5S]: F:实现 _test_obsidian_import.py 核心逻辑 | R:- | A:- | S:-
-_test_registry.py[CG5S]: F:实现 _test_registry.py 核心逻辑 | R:- | A:- | S:-
-_test_silent_failures.py[CG5S]: F:实现 _test_silent_failures.py 核心逻辑 | R:- | A:- | S:-
-_test_undefined_names.py[CG5S]: F:实现 _test_undefined_names.py 核心逻辑 | R:- | A:- | S:-
-_test_untrusted_text.py[CG5S]: F:实现 _test_untrusted_text.py 核心逻辑 | R:- | A:- | S:-
-aoci_cognition.py[CG5S]: F:实现 aoci_cognition.py 核心逻辑 | R:- | A:- | S:-
-aoci_inventory.py[CG5S]: F:实现 aoci_inventory.py 核心逻辑 | R:- | A:- | S:-
-auto_router.py[CG5S]: F:实现 auto_router.py 核心逻辑 | R:- | A:- | S:-
-config_manager.py[CG5S]: F:实现 config_manager.py 核心逻辑 | R:- | A:- | S:-
-db_sync.py[CG5S]: F:实现 db_sync.py 核心逻辑 | R:- | A:- | S:-
-experience_mining.py[CG5S]: F:实现 experience_mining.py 核心逻辑 | R:- | A:- | S:-
-git_push_notify.py[CG5S]: F:实现 git_push_notify.py 核心逻辑 | R:- | A:- | S:-
-hk_channel.py[CG5S]: F:实现 hk_channel.py 核心逻辑 | R:- | A:- | S:-
-hk_link_live.py[CG5S]: F:实现 hk_link_live.py 核心逻辑 | R:- | A:- | S:-
-init_evolution_vault.py[CG5S]: F:实现 init_evolution_vault.py 核心逻辑 | R:- | A:- | S:-
-knowledge_base.py[CG5S]: F:实现 knowledge_base.py 核心逻辑 | R:- | A:- | S:-
-nm_register.py[CG5S]: F:实现 nm_register.py 核心逻辑 | R:- | A:- | S:-
-notify_push.py[CG5S]: F:实现 notify_push.py 核心逻辑 | R:- | A:- | S:-
-obsidian_bridge.py[CG5S]: F:实现 obsidian_bridge.py 核心逻辑 | R:- | A:- | S:-
-pull_persona_traits.py[CG5S]: F:实现 pull_persona_traits.py 核心逻辑 | R:- | A:- | S:-
-sync_evolution.py[CG5S]: F:实现 sync_evolution.py 核心逻辑 | R:- | A:- | S:-
-sync_skill_counts.py[CG5S]: F:实现 sync_skill_counts.py 核心逻辑 | R:- | A:- | S:-
-tool_onboarder.py[CG5S]: F:实现 tool_onboarder.py 核心逻辑 | R:- | A:- | S:-
-untrusted_text.py[CG5S]: F:实现 untrusted_text.py 核心逻辑 | R:- | A:- | S:-
-wizard_setup.py[CG5S]: F:实现 wizard_setup.py 核心逻辑 | R:- | A:- | S:-
+_doc_tables.py[LQ5L]: F:识别 Markdown 表格、分隔行与不支持的嵌套写法 | R:_test_registry, _test_doc_tables | A:parse_tables, is_sep, is_table_row | S:表格与正文边界以对拍用例为准
+_test_agent_memory.py[TQ5L]: F:验证跨域记忆读写、归档、导入导出与项目目录绑定 | R:agent_memory | A:脚本自检 | S:-
+_test_aoci_cognition.py[TQ5M]: F:验证Git 与普通目录扫描、阈值、卷格式及草稿边界 | R:aoci_cognition, aoci_inventory | A:脚本自检 | S:-
+_test_auto_sync_lock.py[TQ5L]: F:验证同步锁竞争、待处理轮次与回执 | R:sync_evolution | A:脚本自检 | S:-
+_test_check_surface.py[TQ5M]: F:验证输出文本检查的匹配结果与隐私边界 | R:check_surface | A:脚本自检 | S:-
+_test_cli_smoke.py[TQ5L]: F:验证协作命令的输入、状态变化与退出码 | R:nm_register | A:脚本自检 | S:-
+_test_concurrent_claim.py[TQ7M]: F:验证多进程争用同号任务及交叠文件 | R:nm_register | A:脚本自检 | S:-
+_test_conn_reuse.py[TQ5M]: F:验证数据库连接复用与生命周期 | R:db_sync | A:脚本自检 | S:-
+_test_db_disabled.py[TQ5M]: F:验证数据库关闭时各入口的行为 | R:db_sync | A:脚本自检 | S:-
+_test_deploy_guards.py[TQ7L]: F:验证快照部署、目录链接、故障恢复与旧副本保护 | R:wizard_setup | A:脚本自检 | S:-
+_test_discovery_fallback.py[TQ5L]: F:验证技能发现渠道失效时的替代流程约束 | R:skill-discovery | A:脚本自检 | S:-
+_test_doc_tables.py[TQ5L]: F:验证表格识别、转义、分隔与嵌套边界 | R:_doc_tables | A:脚本自检 | S:-
+_test_doc_tree_guards.py[TQ5M]: F:验证文档目录删除、重复和结构变异能否被识别 | R:_test_registry | A:脚本自检 | S:-
+_test_exit_codes.py[TQ7L]: F:验证子命令失败时的退出状态和错误信息 | R:auto_router, wizard_setup, sync_evolution | A:脚本自检 | S:-
+_test_failover.py[TQ5M]: F:验证数据库断线、熔断、恢复与失败补传 | R:db_sync | A:脚本自检 | S:默认离线，连接测试 MySQL 要显式启用
+_test_hk_channel.py[TQ5S]: F:验证离线替身下的通道选择与进程调用 | R:hk_channel | A:脚本自检 | S:-
+_test_hk_link_live.py[TQ5S]: F:验证本地进程与网关健康报告的解析和失败处理 | R:hk_link_live | A:脚本自检 | S:-
+_test_isolation.py[TQ7M]: F:验证运行期数据库、日志和配置的测试隔离 | R:db_sync, op_journal, project_registry | A:脚本自检 | S:用于构造隔离环境，另有独立自检
+_test_knowledge_base.py[TQ5M]: F:验证笔记目录登记、并发迁移、检索范围与失效默认库 | R:knowledge_base | A:脚本自检 | S:-
+_test_knowledge_entries.py[TQ7L]: F:验证知识准入、审核冲突、撤回、摘要校验与跨项目隔离 | R:knowledge_entries, knowledge_base | A:脚本自检 | S:-
+_test_ledger_isolation.py[TQ5L]: F:验证内部派发统计在隔离环境中的落点 | R:skill_usage | A:脚本自检 | S:-
+_test_md_fuzz.py[TQ5S]: F:验证固定种子的 Markdown 结构变体与表格识别对拍 | R:_doc_tables | A:脚本自检 | S:-
+_test_md_parity.py[TQ5L]: F:验证表格边界与 Markdown 解析器的一致性 | R:_doc_tables | A:脚本自检 | S:-
+_test_member_contract.py[TQ5L]: F:验证声明成员的名称、定位和调用约定 | R:skill_catalog, auto_router | A:脚本自检 | S:-
+_test_mutex_guards.py[TQ5L]: F:验证多进程文件锁与异常释放后的恢复 | R:nm_register | A:脚本自检 | S:-
+_test_obsidian_import.py[TQ5M]: F:验证从笔记目录导入技能的内容和路径检查 | R:obsidian_bridge | A:脚本自检 | S:-
+_test_onboarder_gate.py[TQ5L]: F:验证技能纳管门槛、冲突和卸载回滚 | R:tool_onboarder | A:脚本自检 | S:-
+_test_op_journal.py[TQ5M]: F:验证日志事件、个人笔记与结构化摘要的存放规则 | R:op_journal | A:脚本自检 | S:-
+_test_private_repo.py[TQ5L]: F:验证首次提示、建库授权、时间线和用户文件保留 | R:private_repo | A:脚本自检 | S:-
+_test_private_sync_policy.py[TQ7L]: F:验证临时 Git 仓库上的准入、暂存保留、历史、快进与空同步 | R:private_sync_policy, sync_evolution | A:脚本自检 | S:仅在临时仓库中测试，不连接真实远端
+_test_project_registry.py[TQ5L]: F:验证项目识别、自动登记、重建与路径分离 | R:project_registry | A:脚本自检 | S:-
+_test_r12_hardening.py[TQ5L]: F:验证协调锁回收、特殊任务标识、异常时间与接管 | R:nm_register | A:脚本自检 | S:-
+_test_registry.py[TQ5L]: F:验证路由清单、成员说明、文档目录与数量一致性 | R:skill_contract, skill_catalog | A:脚本自检 | S:-
+_test_registry_redact.py[TQ5L]: F:验证项目登记的敏感字段处理及超限保护 | R:project_registry | A:脚本自检 | S:-
+_test_router_routes.py[TQ5L]: F:验证多语言任务描述下的技能选择、否定意图和档位 | R:auto_router | A:脚本自检 | S:-
+_test_run_checks.py[TQ7L]: F:验证验收工具的发现、隔离、进程退出和跳过报告 | R:run_checks | A:脚本自检 | S:使用独立微型项目，不递归运行全套测试
+_test_runtime_helpers.py[TQ5L]: F:验证配置、运行期辅助函数和只读降级的跨模块契约 | R:config_manager, auto_router, runtime_io | A:脚本自检 | S:-
+_test_silent_failures.py[TQ5S]: F:验证失败分支是否提供必要诊断 | R:runtime_io | A:脚本自检 | S:-
+_test_skill_usage.py[TQ5M]: F:验证内部派发记录、读取与汇总 | R:skill_usage | A:脚本自检 | S:-
+_test_storage_integrity.py[TQ7L]: F:验证连接隔离、事务回滚、队列补传和查询副作用 | R:db_sync | A:脚本自检 | S:-
+_test_sync_skill_counts.py[TQ5S]: F:验证计数更新、歧义、并发变更与只读核查 | R:sync_skill_counts | A:脚本自检 | S:-
+_test_undefined_names.py[TQ5S]: F:验证静态检查未定义的模块符号 | R:scripts | A:脚本自检 | S:-
+_test_untrusted_text.py[TQ5S]: F:验证非可信文本的控制字符过滤与指令识别 | R:untrusted_text | A:脚本自检 | S:-
+_test_vector_store.py[TQ7L]: F:验证离线向量适配器、撤回后的匹配复核与分区清理 | R:vector_store, knowledge_entries | A:脚本自检 | S:使用本地确定性模型替身
+agent_memory.py[PD9L]: F:管理共享及项目记忆的追加、归档、导入导出和上下文组装 | R:private_sync_policy, op_journal | A:append_entry, inject_build, resolve_project, import_from, export_to | S:项目路径绑定表留在本机，跨端按项目标识关联
+aoci_cognition.py[AW6L]: F:探测项目规模、创建索引骨架、起草和校验本地卷 | R:aoci_inventory, config_manager, auto_router | A:read_project_cognition_status, check_project_cognition_need, verify_cognition_assets | S:草稿仅供核对，本地结构通过不表示业务描述准确
+aoci_inventory.py[KD6M]: F:枚举源码、统计有效文件和非空行、判断规模阈值 | R:aoci_cognition | A:scan_source_files, calculate_metrics, evaluate_thresholds | S:Git 文件清单不可用时停止，不退回遍历全部已忽略文件
+auto_router.py[EW9L]: F:解析任务意图与复杂度，选择技能并分派子命令 | R:skill_catalog, config_manager, nm_register, wizard_setup | A:build_smart_plan, classify_task_tier, main | S:预览不做正式登记，调用方须识别降级预览
+config_manager.py[CC9L]: F:加载合并配置，核对技能根目录，串行化本机设置变更 | R:runtime_io, wizard_setup | A:read_only_config, load_config, setup_status, update_values | S:不要用回退值覆盖无法解析的已有配置
+db_sync.py[PD9L]: F:向 SQLite 或 MySQL 写入业务事件，管理连接、事务、熔断和补传 | R:config_manager, runtime_io | A:init_database_tables, get_db_connection, spool_replay, print_db_doctor | S:按数据流启用，MySQL 去重回执表需显式初始化
+experience_mining.py[DA5S]: F:从既有追踪记录检索相关经验与工具统计 | R:db_sync, auto_router | A:search_experience_by_query, print_top_tools_stats | S:查询不创建缺失的数据源
+git_push_notify.py[IO6S]: F:封装显式的 Git 提交、推送和结果通知 | R:notify_push, sync_evolution | A:git_commit_push_and_notify | S:运行前确认目标仓库和通知目的地
+hk_channel.py[IN4M]: F:使用已配置的远端通道运行运维命令和文件传输 | R:hk_link_live | A:probe, pick_host, hk_run, hk_scp | S:连接目标由本机维护
+hk_link_live.py[IO4M]: F:查看本地进程和已配置的节点健康状态 | R:hk_channel | A:check_local_pm2, parse_health, check_gateway_node | S:离线测试用替身
+init_evolution_vault.py[OC7M]: F:检查并建立本机私有区和公共仓库忽略规则 | R:private_repo, private_sync_policy | A:init_evolution_structure, check_evolution_status | S:先核对源码根与私有区边界
+knowledge_base.py[EU8L]: F:登记 Markdown 目录并提供检索、知识审核和向量运维命令 | R:knowledge_entries, vector_store | A:load_registry, find_kb, iter_markdown, search, main | S:默认库失效时显式选库，登记目录不会批准笔记
+knowledge_entries.py[DD9L]: F:规范候选条目并维护待审、批准、拒绝和撤回状态 | R:project_registry, private_sync_policy, untrusted_text, nm_register | A:KnowledgeStore, validate_project, is_approved_payload | S:项目和正文决定标识，审核摘要绑定具体版本
+nm_register.py[AW9L]: F:协调项目任务的认领、续约、接管、释放和结果登记 | R:project_registry, db_sync | A:FileMutex, claim_task_atomic, renew_task_atomic, complete_task_atomic | S:由同代脚本维护台账，后续写入使用当前租约
+notify_push.py[IM7L]: F:解析本地渠道、筛选目标、发送通知并报告结果 | R:config_manager | A:load_channels_config, resolve_notify_policy, broadcast_message | S:测试发送也会触达实际接收者
+obsidian_bridge.py[IE7L]: F:管理笔记目录和在线配置，导入与导出技能文档 | R:config_manager, tool_onboarder | A:load_config, import_skills_from_obsidian, export_skill_to_obsidian | S:导入资料需重新核对来源，状态查询不触发导入
+op_journal.py[PO7M]: F:分别记录本机明细和受限字段的跨机事件，提供历史检索 | R:runtime_io, private_sync_policy | A:record, remember, is_summary_record, journal_paths | S:个人笔记和旧混合日志只在本机保留
+private_repo.py[OD8L]: F:检查私有仓库条件，生成说明和时间线，按授权建库 | R:agent_memory, private_sync_policy, sync_evolution | A:status, build_project, build_timeline, init | S:建库预演不写入，既有用户文档需要保留
+private_sync_policy.py[DS9L]: F:按路径、正文、暂存状态与提交历史筛选待同步内容 | R:knowledge_entries, project_registry, op_journal | A:validate_evolution_root, path_reason, payload_reason, inspect, explain, history | S:后续移除文件不能抵消待推历史中已有的风险
+project_registry.py[PD9L]: F:记录项目事件并生成摘要、索引和本机路径映射 | R:private_sync_policy, sync_evolution | A:register_event, find_projects, migrate_paths, doctor, rebuild | S:本机路径与可移植记录分开，旧资料需逐项目确认
+pull_persona_traits.py[IU4M]: F:从选定笔记目录提取当前助手使用的偏好配置 | R:config_manager, wizard_setup | A:resolve_kb_path, pull_and_sync_traits | S:派生缓存不自动同步
+run_checks.py[TQ8L]: F:发现离线测试，在临时副本中执行并聚合退出状态 | R:_test_isolation, _test_run_checks | A:discover, snapshot, run_one, main | S:有跳过项目时报告未完整执行
+runtime_io.py[CR8L]: F:提供进程间文件锁、结构化追加、严格 YAML 加载和错误诊断 | R:config_manager, op_journal, skill_usage | A:file_lock, append_jsonl, strict_yaml_load, log_db_error | S:重复显式配置键会被拒绝，合并继承允许覆盖
+skill_catalog.py[CE8L]: F:枚举内置、可选与本机自建成员，解析入口文件 | R:auto_router, config_manager | A:get_all_members, resolve_member_path, discover_skill_roots | S:找到说明文件仍需核对独立运行依赖
+skill_contract.py[FC5T]: F:定义技能描述与纳管质量检查共用的判据和样本 | R:tool_onboarder, _test_registry | A:TRIGGER_RE, WEAK_RE, MIN_DESC_LEN | S:-
+skill_usage.py[PO6L]: F:追加派发统计并按时间和技能汇总使用情况 | R:runtime_io, sync_evolution | A:record_route, record_invocation, report | S:统计记录反映派发，不代表任务实际完成
+sync_evolution.py[OD9L]: F:协调私有库预览、同步、快进拉取和回执收尾 | R:private_sync_policy, op_journal, project_registry | A:print_status, sync_private_evolution, pull_private_evolution | S:本地预览不刷新远端引用，自动同步保留手动暂存
+sync_skill_counts.py[XV6S]: F:核对并更新文档中的成员数和分发目录数 | R:skill_catalog, _test_sync_skill_counts | A:dir_count, member_count, sync | S:计数锚点不明确时拒绝覆盖
+tool_onboarder.py[AE8L]: F:预检新增技能，管理分类、台账更新与卸载恢复 | R:skill_contract, sync_evolution, op_journal | A:preflight_skill_dir, maintenance_status, add_external_tool, remove_tool | S:确认目标属于私有或公共工具区后再写入
+untrusted_text.py[LS7S]: F:清理不可见控制字符并标记外部文本中的指令特征 | R:knowledge_entries, project_registry | A:detect, sanitize, wrap | S:外部内容只作参考，不能替代授权
+vector_store.py[ID8L]: F:定义嵌入和向量库适配接口，提供 SQLite 索引与本地文本回退 | R:knowledge_entries | A:Embedder, VectorStore, SQLiteVectorStore, sync_index, retrieve, prune | S:显式接入模型，按项目、模型和维度分区，检索时核对当前批准版本
+wizard_setup.py[OV9L]: F:配置宿主并部署、切换、检查和恢复共享快照与独立副本 | R:config_manager, runtime_io | A:deployment_source_issue, build_dist, deploy_agents, check_deployment | S:从源码维护部署，含本机私有资料的独立副本需人工更新
 
 ===tools===
-registry.json[CG5S]: F:实现 registry.json 核心逻辑 | R:- | A:- | S:-
+registry.json[FC8M]: F:公共成员的分类、描述与触发条件 | R:skill_catalog, tool_onboarder | A:tools | S:私有扩展另有专用目录
 
 ===tools/brainstorming/scripts===
-helper.js[CG5S]: F:实现 helper.js 核心逻辑 | R:- | A:- | S:-
-server.cjs[CG5S]: F:实现 server.cjs 核心逻辑 | R:- | A:- | S:-
-start-server.sh[CG5S]: F:实现 start-server.sh 核心逻辑 | R:- | A:- | S:-
-stop-server.sh[CG5S]: F:实现 stop-server.sh 核心逻辑 | R:- | A:- | S:-
+helper.js[EU4S]: F:浏览器预览界面的交互、重连和事件处理 | R:server.cjs | A:nextReconnectDelay | S:-
+server.cjs[IN4L]: F:在本地提供交互式方案预览与事件通信 | R:helper.js, start-server.sh | A:Node.js | S:-
+start-server.sh[OV4M]: F:创建预览会话并返回其访问地址 | R:server.cjs | A:--project-dir, --host, --url-host | S:-
+stop-server.sh[OV4S]: F:根据会话目录停止对应预览进程 | R:start-server.sh | A:session_dir | S:-
 
 ===tools/cli-creator/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 cli-creator 的客户端显示和默认提示 | R:cli-creator | A:interface | S:-
 
 ===tools/codex-memory-guard/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 codex-memory-guard 的客户端显示和默认提示 | R:codex-memory-guard | A:interface | S:-
 
 ===tools/codex-memory-guard/scripts===
-codex-memory-guard.ps1[CG5S]: F:实现 codex-memory-guard.ps1 核心逻辑 | R:- | A:- | S:-
-initialize-memory-system.ps1[CG5S]: F:实现 initialize-memory-system.ps1 核心逻辑 | R:- | A:- | S:-
-install.ps1[CG5S]: F:实现 install.ps1 核心逻辑 | R:- | A:- | S:-
-test.ps1[CG5S]: F:实现 test.ps1 核心逻辑 | R:- | A:- | S:-
-uninstall.ps1[CG5S]: F:实现 uninstall.ps1 核心逻辑 | R:- | A:- | S:-
-validate-handoff.ps1[CG5S]: F:实现 validate-handoff.ps1 核心逻辑 | R:- | A:- | S:-
+codex-memory-guard.ps1[MW5T]: F:为开始会话与压缩上下文准备项目交接信息 | R:validate-handoff.ps1 | A:-Mode | S:-
+initialize-memory-system.ps1[OV5T]: F:从模板补齐项目记忆文件 | R:codex-memory-guard.ps1 | A:PowerShell | S:-
+install.ps1[OV5T]: F:在指定客户端安装记忆守卫 | R:codex-memory-guard.ps1 | A:PowerShell | S:-
+test.ps1[TQ4S]: F:在独立目录校验记忆守卫行为 | R:codex-memory-guard.ps1 | A:-ScratchRoot | S:-
+uninstall.ps1[OV5T]: F:从选定客户端移除守卫配置 | R:install.ps1 | A:-CodexHome | S:-
+validate-handoff.ps1[TQ5T]: F:检查提供的交接文档是否满足约定 | R:codex-memory-guard.ps1 | A:-Path | S:-
 
 ===tools/gh-fix-ci/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 gh-fix-ci 的客户端显示和默认提示 | R:gh-fix-ci | A:interface | S:-
 
 ===tools/gh-fix-ci/scripts===
-inspect_pr_checks.py[CG5S]: F:实现 inspect_pr_checks.py 核心逻辑 | R:- | A:- | S:-
+inspect_pr_checks.py[IV5L]: F:查看指定拉取请求的检查状态并提取相关日志 | R:GitHub CLI | A:--repo, --json | S:-
 
 ===tools/jupyter-notebook/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 jupyter-notebook 的客户端显示和默认提示 | R:jupyter-notebook | A:interface | S:-
 
 ===tools/jupyter-notebook/scripts===
-new_notebook.py[CG5S]: F:实现 new_notebook.py 核心逻辑 | R:- | A:- | S:-
+new_notebook.py[XV4S]: F:从模板创建实验或教程笔记本 | R:Jupyter | A:--title, --kind, --out | S:-
 
 ===tools/memory-consolidate/scripts===
-scan_memory.mjs[CG5S]: F:实现 scan_memory.mjs 核心逻辑 | R:- | A:- | S:-
+scan_memory.mjs[KD5M]: F:扫描记忆条目并给出相似候选报告 | R:memory-consolidate | A:--dir, --out, --threshold | S:-
+
+===tools/nm-skills/scripts===
+nm_register.py[EW7T]: F:将成员目录的协同命令转发给主脚本 | R:scripts/nm_register.py | A:runpy | S:始终使用同一份租约实现
 
 ===tools/no-negative-echo===
-.no-negative-echo-provenance.json[CG5S]: F:实现 .no-negative-echo-provenance.json 核心逻辑 | R:- | A:- | S:-
+.no-negative-echo-provenance.json[FO3T]: F:保存该成员的来源记录 | R:no-negative-echo | A:JSON | S:-
 
 ===tools/no-negative-echo/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 no-negative-echo 的客户端显示和默认提示 | R:no-negative-echo | A:interface | S:-
 
 ===tools/no-negative-echo/scripts===
-check_surface.py[CG5S]: F:实现 check_surface.py 核心逻辑 | R:- | A:- | S:-
+check_surface.py[TQ5M]: F:检查输出文本中指定词项的命中情况 | R:no-negative-echo | A:CLI | S:结果不回显命中词项
 
 ===tools/playwright/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 playwright 的客户端显示和默认提示 | R:playwright | A:interface | S:-
 
 ===tools/playwright/scripts===
-playwright_cli.sh[CG5S]: F:实现 playwright_cli.sh 核心逻辑 | R:- | A:- | S:-
+playwright_cli.sh[IE4T]: F:启动 Playwright 命令行并转发会话参数 | R:npx | A:--session | S:-
 
 ===tools/security-best-practices/agents===
-openai.yaml[CG5S]: F:实现 openai.yaml 核心逻辑 | R:- | A:- | S:-
+openai.yaml[FU3T]: F:定义 security-best-practices 的客户端显示和默认提示 | R:security-best-practices | A:interface | S:-
 
 ===tools/skillnet/scripts===
-skillnet_create.py[CG5S]: F:实现 skillnet_create.py 核心逻辑 | R:- | A:- | S:-
-skillnet_validate.py[CG5S]: F:实现 skillnet_validate.py 核心逻辑 | R:- | A:- | S:-
+skillnet_create.py[XE4S]: F:按所选输入来源创建技能 | R:skillnet | A:--github, --prompt, --office, --trajectory | S:-
+skillnet_validate.py[TQ4S]: F:离线检查指定技能目录的结构 | R:skillnet | A:validate, --strict | S:-

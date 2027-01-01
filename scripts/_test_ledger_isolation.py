@@ -15,18 +15,21 @@
      的回归套件，必须带上至少一个隔离记号。
 
 乙段是「守卫的守卫」：它不跑那些套件（跑一次要几分钟且互相耦合），只按源码形状
-判定，成本近乎为零。它的局限也写在用例里（间接 import 后调用抓不到），所以另有
-L10 的负向对照，保证这条静态判定本身不是空转。
+判定。调用目标仍按字面量匹配，拼接生成的名字可能漏报，注释也可能命中；
+隔离记号须有对应的语法结构。静态检查不证明执行顺序、条件分支或实际隔离目录，
+因此另有 L11 负向对照，运行时仍须用独立的目录和环境。
 
 用法：python scripts/_test_ledger_isolation.py
 退出码：0 全过；1 有用例失败。
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -92,7 +95,7 @@ def case_behavior() -> None:
         ck("L1 无隔离变量时落真实账本目录", got == real, f"got={got} want={real}")
 
         # L2 STATS_DIR 最高优先
-        tmp = Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".") / "_ledger_L2"
+        tmp = Path(tempfile.gettempdir()).resolve() / "_ledger_L2"
         os.environ["AUTO_SKILLS_STATS_DIR"] = str(tmp)
         ck("L2 STATS_DIR 生效", su.stats_dir() == tmp.resolve(), f"got={su.stats_dir()}")
 
@@ -205,14 +208,12 @@ SPAWN_PATTERNS = (
     r"\brecord_invocation\b",
 )
 ISO_TOKENS = (
-    "AUTO_SKILLS_STATS_DIR",
-    "AUTO_SKILLS_REGISTRY_DIR",
-    "AUTO_SKILLS_JOURNAL_DIR",
-    "AUTO_SKILLS_DB_ISOLATE",
+    *_VARS,
     "isolate_journal",
     "isolate_registry",
     "isolate_database",
     "isolate_stats",
+    "isolate_coordination",
 )
 SELF = "_test_ledger_isolation.py"
 
@@ -224,19 +225,13 @@ ALLOW: dict[str, str] = {
         "只跑 `auto_router.py aoci …`；aoci 子命令在 main() 的 aoci 分支里 dispatch 后"
         "直接 return/exit，早于同函数里的 build_smart_plan 与 maybe_auto_sync"
     ),
-    "_test_deploy_guards.py": (
-        "同进程内跑 `wizard_setup --check-deploy` 一类只读校验；它不起 wizard_setup 子进程，"
-        "也不经 route / claim 路径，因此不写技能账本"
-    ),
     "_test_untrusted_text.py": (
         "只在字符串样本里出现 `auto_router.py:224` 这个说明位置，从不执行该脚本"
     ),
     "_test_check_surface.py": (
         "只在模块 docstring 里列举「同一件事的三处」时提到 wizard_setup/tool_onboarder，不执行"
     ),
-    "_test_db_disabled.py": (
-        "只在注释里说明 `auto_router route` 的 JSON 计划会被挤掉，不执行该 CLI"
-    ),
+
     "_test_silent_failures.py": (
         "只在 docstring 里说明 nm_register 锁释放失败会静默，不执行该脚本"
     ),
@@ -244,7 +239,7 @@ ALLOW: dict[str, str] = {
         "全部提及都在注释与文档样例字符串里（判据是检查文档有没有写出纳管命令"
         "`python scripts/auto_router.py install-skill`）；本文件只 import "
         "json/pathlib/re/shutil/sys/tempfile/time/unicodedata，既不 import auto_router、"
-        "也不导入 subprocess，实测连跑两次后真实账本 242807 字节未变"
+        "也不导入 subprocess，不会写入真实调用账本"
     ),
 }
 
@@ -254,6 +249,48 @@ def _mentions(text: str) -> bool:
     if any(h in text for h in SPAWN_HINTS):
         return True
     return any(re.search(p, text) for p in SPAWN_PATTERNS)
+
+
+def _has_isolation(text: str) -> bool:
+    """找出助手调用或环境设置语法，拒绝只在注释、导入和读取中出现的记号。"""
+    if not any(t in text for t in ISO_TOKENS):
+        return False
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+    def key(node):
+        return isinstance(node, ast.Constant) and node.value in _VARS
+
+    helpers = set(ISO_TOKENS).difference(_VARS)
+    key_groups = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and isinstance(node.value, (ast.Tuple, ast.List)):
+            if any(key(item) for item in node.value.elts):
+                key_groups.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        if isinstance(node, ast.ImportFrom) and node.module == "_test_isolation":
+            helpers.update(item.asname for item in node.names if item.name in helpers and item.asname)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) and key(node.slice):
+            return True
+        if isinstance(node, ast.Dict) and any(key(item) for item in node.keys):
+            return True
+        if not isinstance(node, ast.Call):
+            continue
+        name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+        if name in helpers:
+            return True
+        if name in ("dict", "update") and any(kw.arg in _VARS for kw in node.keywords):
+            return True
+        if name == "setdefault" and len(node.args) >= 2 and key(node.args[0]):
+            return True
+        # 部署夹具统一用 dict.fromkeys(keys, 临时目录) 设置多项环境变量。
+        if (name == "fromkeys" and len(node.args) >= 2 and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in key_groups):
+            return True
+    return False
 
 
 def _scan_violations(text_of: dict, allow: dict | None = None) -> tuple[list[str], list[str], list[str]]:
@@ -272,7 +309,7 @@ def _scan_violations(text_of: dict, allow: dict | None = None) -> tuple[list[str
         hits += [p.pattern for p in _pat if p.search(text)]
         if not hits:
             continue
-        if any(t in text for t in ISO_TOKENS):
+        if _has_isolation(text):
             ok.append(name)
         elif name in allow:
             ok.append(f"{name}[豁免]")
@@ -282,7 +319,7 @@ def _scan_violations(text_of: dict, allow: dict | None = None) -> tuple[list[str
     stale = [n for n in allow
              if n not in text_of
              or not _mentions(text_of.get(n, ""))
-             or any(t in text_of.get(n, "") for t in ISO_TOKENS)]
+             or _has_isolation(text_of.get(n, ""))]
     return bad, ok, stale
 
 
@@ -348,6 +385,27 @@ def case_static() -> None:
     _missed = [n for n, t in _bypass.items() if not _scan_violations({n: t})[0]]
     ck("L11c7 负向对照：getattr/别名/函数引用写账本都必须被抓",
        not _missed, f"漏检: {_missed}")
+    # 协同助手必须真的被调用。仅提及名字、导入、读取环境都不能代替设置隔离。
+    claim = 'subprocess.run(["python", "nm_register.py", "claim"])\n'
+    coord = {
+        "_test_coord_direct.py": 'from _test_isolation import isolate_coordination\n'
+                                 'isolate_coordination("direct")\n' + claim,
+        "_test_coord_module.py": 'import _test_isolation\n'
+                                 '_test_isolation.isolate_coordination("module")\n' + claim,
+    }
+    coord_bad = {
+        "_test_coord_missing.py": claim,
+        "_test_coord_import.py": "from _test_isolation import isolate_coordination\n" + claim,
+        "_test_coord_comment.py": "# isolate_coordination()\n" + claim,
+        "_test_coord_string.py": 'print("isolate_coordination()")\n' + claim,
+        "_test_coord_typo.py": "isolate_coordination_skipped()\n" + claim,
+        "_test_coord_env_read.py": 'os.environ.get("AUTO_SKILLS_STATS_DIR")\n' + claim,
+    }
+    violations, isolated, _ = _scan_violations({**coord, **coord_bad}, allow={})
+    ck("L11c8 共用协同助手的直接与模块调用都识别", set(isolated) == set(coord), str(isolated))
+    ck("L11c9 未隔离或只有文字记号的协同调用必须报告",
+       {x.split("(", 1)[0] for x in violations} == set(coord_bad), str(violations))
+
     # 腐化检查与豁免分支是否真的活着：靠注入假白名单验证（不能依赖真实 ALLOW 恰好为空/非空）
     ghost = {"_test_ghost.py": "已经删掉的文件"}
     _b3, _o3, stale3 = _scan_violations(fake, allow=ghost)

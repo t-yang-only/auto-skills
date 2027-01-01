@@ -4,8 +4,11 @@
 
 只依赖标准库与 nm_register；全部在临时目录里跑，不碰真实台账。
 """
+import contextlib
+import io
 import json
 import os
+from unittest import mock
 import sys
 import tempfile
 import time
@@ -42,6 +45,146 @@ def ck(name, cond, extra=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else " :: " + str(extra)))
     if not cond:
         FAILS.append(name)
+
+
+def _notification_policy_checks(root):
+    """仅在临时安装和假网络上验证通知开关、接收确认及并发修改。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import config_manager as cm
+    import notify_push as notify
+
+    install = root / "notification-policy"
+    primary = install / ".evolution/secrets/notify_channels.json"
+    primary.parent.mkdir(parents=True)
+    marker = "PRIVATE_FIXTURE_LABEL"
+    cfg = notify.create_default_config("demo")
+    cfg["channels"]["serverchan"]["name"] = marker
+    cfg["future_option"] = "retained"
+    source = json.dumps(cfg).encode()
+    primary.write_bytes(source)
+    fallback = install / "fallback.json"
+    fallback.write_bytes(source)
+    messages = io.StringIO()
+    output = io.StringIO()
+    with contextlib.ExitStack() as ctx:
+        ctx.enter_context(mock.patch.object(notify, "SKILL_ROOT", install))
+        ctx.enter_context(mock.patch.object(notify, "CONFIG_LOCATIONS", [primary, fallback]))
+        ctx.enter_context(mock.patch.object(cm, "deployment_write_scope", return_value=(False, None)))
+        value = ctx.enter_context(mock.patch.object(cm, "read_value_status"))
+        direct = ctx.enter_context(mock.patch.object(notify.urllib.request, "urlopen",
+                                                       side_effect=AssertionError("unexpected request")))
+        opener = ctx.enter_context(mock.patch.object(notify.urllib.request, "build_opener"))
+        response = opener.return_value.open.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b'{"code":0}'
+        ctx.enter_context(contextlib.redirect_stderr(messages))
+
+        results = []
+        with mock.patch.object(notify, "load_channels_config") as read, contextlib.redirect_stdout(output):
+            for bad in (({}, "INVALID_OVERRIDE"), ({}, "MISSING_PYYAML"), ([], None),
+                        ({"enabled": "false"}, None), ({"channels": 42}, None),
+                        ({"channels": ["unknown"]}, None), ({"channels": ["  "]}, None),
+                        RuntimeError(marker)):
+                value.side_effect = bad if isinstance(bad, Exception) else None
+                value.return_value = bad
+                denied = notify.resolve_notify_policy() == (False, None)
+                report = notify.broadcast_message("test", "body")
+                results.append(denied and report["failed_count"] == 1 and report["skipped"])
+            value.side_effect = None
+            value.return_value = ({"enabled": False}, None)
+            muted = notify.broadcast_message("test", "body")
+        ck("策略不可用或配置无效时不读取渠道、不发送、不回显原文",
+           all(results) and not read.called and not opener.called and marker not in messages.getvalue())
+        ck("全局关闭保留静默语义", muted["skipped"] and muted["failed_count"] == 0)
+        raw = io.BytesIO()
+        with io.TextIOWrapper(raw, encoding="ascii", errors="strict", write_through=True) as strict:
+            with contextlib.redirect_stderr(strict), contextlib.redirect_stdout(output):
+                muted = notify.notify_task_complete("test")
+            ck("宿主限制诊断编码时保留原流配置和静默结果",
+               muted["skipped"] and muted["failed_count"] == 0 and raw.getvalue().isascii()
+               and strict.encoding == "ascii" and strict.errors == "strict")
+
+        with contextlib.redirect_stdout(output):
+            value.return_value = ({"enabled": None, "channels": []}, None)
+            report = notify.broadcast_message("test", "body")
+            value.return_value = ({"channels": " serverchan,serverchan "}, None)
+            selected = notify.resolve_notify_policy()
+            filtered = notify.broadcast_message("test", "body")
+            value.return_value = ({"channels": ["wecom"]}, None)
+            blocked = notify.send_to_serverchan(cfg["channels"]["serverchan"], "test", "body")
+            targeted = notify.broadcast_message("test", "body", target_channel="serverchan")
+            after = notify.send_to_serverchan(cfg["channels"]["serverchan"], "test", "body")
+        ck("默认兼容启用渠道，筛选去重且单次显式选择不影响后续调用",
+           all(r["success_count"] == 1 for r in (report, filtered, targeted))
+           and selected == (True, ["serverchan"]) and not blocked[0] and not after[0]
+           and opener.return_value.open.call_count == 3 and marker not in str(report))
+        value.side_effect = [({}, None), ({"enabled": False}, None)]
+        with contextlib.redirect_stdout(output):
+            changed = notify.broadcast_message("test", "body")
+        ck("广播期间关闭通知时在提交 HTTP 前重新检查",
+           changed["failed_count"] == 1 and opener.return_value.open.call_count == 3)
+        value.side_effect = None
+        value.return_value = ({}, None)
+        opener.return_value.open.side_effect = OSError(marker)
+        with contextlib.redirect_stdout(output):
+            unavailable = notify.notify_task_complete("test")
+        ck("通知失败不污染自动调用 stdout，不输出服务响应或私有名称",
+           unavailable["failed_count"] == 1 and not output.getvalue()
+           and marker not in messages.getvalue() and marker not in str(unavailable))
+
+        dummy = {"sendkey": "demo", "webhook_url": "https://fixture.invalid",
+                 "token": "demo", "bot_token": "demo", "chat_id": -100,
+                 "device_key": "demo", "secret": ""}
+        refused = []
+        with mock.patch.object(notify, "http_post_json") as http:
+            for text in (marker, json.dumps([marker]),
+                         json.dumps({"errcode": 403, "code": 403, "ok": False, "msg": marker,
+                                     "message": marker, "errmsg": marker, "description": marker})):
+                http.return_value = (True, text)
+                for cid in ("serverchan", "wecom", "feishu", "dingtalk", "pushplus", "telegram", "bark"):
+                    http.reset_mock()
+                    ok, msg = notify.DISPATCH_MAP[cid](dummy, "test", "body")
+                    refused.append(not ok and marker not in msg and http.call_count == 1
+                                   and http.call_args.kwargs.get("channel") == cid)
+                    if cid == "pushplus":
+                        refused.append(http.call_args.args[0] == "https://www.pushplus.plus/send")
+                    if cid == "telegram":
+                        refused.append(http.call_args.args[1]["chat_id"] == "-100")
+        ck("七种渠道的拒绝与异常响应均不泄漏服务内容，内置 PushPlus 用 HTTPS", all(refused))
+        ck("测试仅使用本机网络替身，无真实请求", not direct.called)
+
+        malformed = b'{"channels":{},"channels":{}}'
+        primary.write_bytes(malformed)
+        duplicate = notify.load_channels_config()
+        ck("重复字段不回退、不改写", duplicate.get("config_error")
+           and not notify.save_channels_config(cfg) and primary.read_bytes() == malformed)
+        excessive = b'{"channels":{},"extra":{"rate":-1e500}}'
+        primary.write_bytes(excessive)
+        ck("溢出数值不回退、不改写", notify.load_channels_config().get("config_error")
+           and not notify.save_channels_config(cfg) and primary.read_bytes() == excessive)
+        primary.unlink()
+        os.link(fallback, primary)
+        linked = notify.load_channels_config()
+        ck("多重链接配置文件不能作为渠道来源或更新目标",
+           linked.get("config_error") and not notify.toggle_channel("serverchan", False)
+           and fallback.read_bytes() == source)
+        primary.unlink()
+        primary.write_bytes(source)
+
+        save = notify.save_channels_config
+
+        def delayed_write(data):
+            time.sleep(0.015)
+            return save(data)
+
+        names = ("wecom", "feishu", "pushplus")
+        with mock.patch.object(notify, "save_channels_config", delayed_write):
+            with ThreadPoolExecutor(max_workers=len(names)) as workers:
+                writes = list(workers.map(lambda channel: notify.toggle_channel(channel, True), names))
+        saved = json.loads(primary.read_bytes())
+        ck("并发修改渠道保留全部选择、未知字段及其他安装内容",
+           all(writes) and all(saved["channels"][name]["enabled"] for name in names)
+           and saved.get("future_option") == "retained" and fallback.read_bytes() == source)
 
 
 def main():
@@ -587,7 +730,12 @@ def main():
         gpn.git_commit_push_and_notify(_leak, sendkey="SCTOKEN")
         ck("脱敏不可用时不外发明文", "TAIL" not in _seen.get("summary", ""), _seen.get("summary"))
         ck("脱敏不可用时标题也不外发", "TAIL" not in _seen.get("task_name", ""), _seen.get("task_name"))
-        gpn._redact_for_notify = _orig_redact  # 复原：后面的多行用例要跑在正常脱敏下
+        _seen.clear()
+        gpn.git_commit_push_and_notify("simple fixture", project_name="sample project", tags="sample tag")
+        ck("脱敏不可用时所有自由文本仅显示占位，不会重新导入绕过失败",
+           "simple fixture" not in str(_seen) and "sample project" not in str(_seen)
+           and "sample tag" not in str(_seen) and "隐去" in _seen.get("task_name", ""))
+        gpn._redact_for_notify = _orig_redact
 
         _seen.clear()
         gpn.git_commit_push_and_notify("feat: 首行标题\n\n详细说明第二段", sendkey="SCTOKEN")
@@ -595,11 +743,78 @@ def main():
            "首行标题" in _seen.get("task_name", "") and "详细说明" not in _seen.get("task_name", ""),
            _seen.get("task_name"))
         ck("多行说明正文保留详情", "详细说明" in _seen.get("summary", ""), _seen.get("summary"))
+        _seen.clear()
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
+            gpn.git_commit_push_and_notify("fixture title\n" + _leak,
+                                           project_name=_leak, tags=_leak)
+        ck("通知附属字段与控制台均不回显自由文本中的私密值",
+           "TAIL" not in str(_seen) + log.getvalue() and bool(_seen.get("summary")))
+        _seen.clear()
+        gpn.git_commit_push_and_notify("a" * 300)
+        ck("标题留出项目名前缀的空间，正文比标题详细",
+           0 < len(_seen["task_name"]) <= 140 and len(_seen["summary"]) > len(_seen["task_name"]))
+
+        for command in ("status", "add", "commit", "push"):
+            called = []
+
+            def fail_one(argv):
+                called.append(argv[1])
+                return (1, "", "internal fixture") if argv[1] == command else _fake_run(argv)
+
+            _seen.clear()
+            gpn.run_cmd = fail_one
+            outcome = gpn.git_commit_push_and_notify("fixture")
+            ck("%s 失败不继续或发送成功通知" % command,
+               not outcome and not _seen and called[-1] == command, called)
+        _seen.clear()
+        gpn.run_cmd = lambda cmd: (0, str(root / ".evolution"), "")
+        ck("通用项目命令不会直接处理私有库",
+           not gpn.git_commit_push_and_notify("fixture") and not _seen)
     finally:
         gpn.run_cmd = _orig_run
         gpn.notify_task_complete = _orig_notify
         gpn._redact_for_notify = _orig_redact
 
+    import notify_push as notify
+    config_root = root / "notify-fixture"
+    primary = config_root / ".evolution/secrets/notify_channels.json"
+    fallback = config_root / "fallback.json"
+    with contextlib.ExitStack() as ctx:
+        ctx.enter_context(mock.patch.object(notify, "SKILL_ROOT", config_root))
+        ctx.enter_context(mock.patch.object(notify, "CONFIG_LOCATIONS", [primary, fallback]))
+        ctx.enter_context(mock.patch.object(notify, "resolve_notify_policy", return_value=(True, None)))
+        send = ctx.enter_context(mock.patch.object(notify, "broadcast_message", return_value={}))
+        with contextlib.redirect_stdout(io.StringIO()):
+            listed = notify.print_config_list()
+        ck("查看通知配置不创建目录、配置或锁文件", listed and not config_root.exists())
+        notify.notify_task_complete("sample", summary="x" * 300)
+        ck("通知截断标记也计入字符预算", len(send.call_args.kwargs["desp"]) <= 280)
+        send.reset_mock()
+        primary.parent.mkdir(parents=True)
+        primary.write_text("{incomplete", encoding="utf-8")
+        fallback.write_text(json.dumps(notify.create_default_config()), encoding="utf-8")
+        readonly = notify.load_channels_config()
+        ck("现有通知配置损坏不改投其他渠道也不覆盖原文件",
+           bool(readonly.get("config_error")) and primary.read_text() == "{incomplete")
+        primary.write_text(json.dumps(notify.create_default_config()), encoding="utf-8")
+        before = primary.read_bytes()
+        with mock.patch.object(notify, "save_channels_config", return_value=False):
+            res = notify.notify_task_complete("fixture", sendkey="fixture-selection")
+            ck("覆盖配置失败不把任务通知发给旧渠道",
+               not send.called and res["failed_count"] == 1 and primary.read_bytes() == before)
+            ck("渠道设置未落盘时报告失败",
+               not notify.set_channel_config("serverchan", "fixture-selection")
+               and not notify.toggle_channel("serverchan", False))
+        ck("渠道开关只写入示例配置", notify.toggle_channel("serverchan", False)
+           and notify.load_channels_config()["channels"]["serverchan"]["enabled"] is False)
+        with mock.patch.object(notify.os, "replace", side_effect=OSError("fixture")):
+            ck("替换失败保留上次已保存配置且不留临时文件",
+               not notify.toggle_channel("serverchan", True)
+               and notify.load_channels_config()["channels"]["serverchan"]["enabled"] is False
+               and not list(primary.parent.glob("*.tmp")))
+
+    _notification_policy_checks(root)
     print("\nRESULT %s (%d fails)" % ("OK" if not FAILS else "FAILED", len(FAILS)))
     return 1 if FAILS else 0
 

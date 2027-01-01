@@ -27,12 +27,16 @@ _test_agent_memory.py — 私有记忆层（scripts/agent_memory.py）回归
 import os
 import shutil
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 from datetime import datetime
 from pathlib import Path
 
@@ -44,19 +48,264 @@ try:
 except Exception:
     pass
 
-# 日志也要隔离：agent_memory 会记 memory 事件，跑到真实日志里就是污染
-try:
-    from _test_isolation import isolate_journal
-except Exception:  # pragma: no cover
-    def isolate_journal(_tag):
-        return None
+# 日志和临时链接都用独立夹具，缺少隔离助手时禁止写入默认位置。
+from _test_isolation import isolate_journal, make_directory_link, remove_directory_link
 
 RESULTS = []
+
+
+# 环境不支持的判据不能静默算「通过」：进账本、结尾汇总、逐条给原因
+# （agy 第 44 轮 C1：mklink 失败时只打一行 [SKIP]，rc 仍是 0，看起来全绿）。
+SKIPS = []
 
 
 def check(name, cond, detail=""):
     RESULTS.append((name, bool(cond), detail))
     print(("  [PASS] " if cond else "  [FAIL] ") + name + (f"  <- {detail}" if detail and not cond else ""))
+
+
+def skip(tag, reason):
+    SKIPS.append((tag, reason))
+    print(f"  [SKIP] {tag}: {reason}")
+
+
+_WRITE_FIXTURE = r"""
+import sys
+from datetime import datetime
+from pathlib import Path
+import agent_memory as am
+
+worker = sys.argv[1]
+root = am.memory_dir()
+am.ensure_layout()
+path = root / "MEMORY.md"
+if am.main(["bind", str(root.parent / ("workspace-" + worker)), "--id", "project" + worker]) != 0:
+    raise RuntimeError("bind")
+when = datetime(2026, 2, 9, 8, 30)
+for i in range(24):
+    if not am.append_entry(path, "长期记录 " + worker + "-" + str(i)):
+        raise RuntimeError("append")
+    if not am.append_daily("日记 " + worker + "-" + str(i), when=when, branch="work")[0]:
+        raise RuntimeError("daily")
+    if not am.append_entry(path, "相同内容", branch="work"):
+        raise RuntimeError("deduplicate")
+for _ in range(2):
+    if not am.append_daily("重复执行", when=when, branch="work")[0]:
+        raise RuntimeError("daily repeat")
+archived = am.archive_entry("memory", "长期记录 " + worker + "-0")
+if not archived.get("ok"):
+    raise RuntimeError("archive: " + str(archived.get("reason")))
+deleted = am.delete_entry("memory", "长期记录 " + worker + "-1")
+if not deleted.get("ok"):
+    raise RuntimeError("delete: " + str(deleted.get("reason")))
+"""
+
+
+def _parallel_memory(am, tmp):
+    root = tmp / "concurrent" / "memory"
+
+    def run(worker):
+        return subprocess.run([sys.executable, "-B", "-c", _WRITE_FIXTURE, str(worker)],
+                              cwd=SCRIPT_DIR, env=dict(os.environ), capture_output=True,
+                              encoding="utf-8", errors="replace", timeout=90)
+
+    with mock.patch.dict(os.environ, {"AUTO_SKILLS_MEMORY_DIR": str(root),
+                                      "AUTO_SKILLS_SYNC_DISABLE": "1",
+                                      "AUTO_SKILLS_JOURNAL_DIR": str(root.parent / "journal")}):
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(run, range(3)))
+        check("三个独立进程同时建立记忆目录、绑定、写入、归档与删除",
+              all(p.returncode == 0 and "[ERROR]" not in p.stderr for p in results),
+              [(p.returncode, p.stderr) for p in results if p.returncode or "[ERROR]" in p.stderr])
+        entries = am.read_entries("memory")
+        bodies = Counter(am.entry_body(item) for item in entries)
+        unique = Counter("长期记录 %d-%d" % (p, n) for p in range(3) for n in range(2, 24))
+        unique["相同内容"] = 1
+        check("长期记忆内容无遗漏，完全相同的分支记录仅一次", bodies == unique,
+              (len(entries), len(unique)))
+        check("归档轨保留全部并发移入的内容",
+              {am.entry_body(s) for s in am.read_entries("archive-memory")} ==
+              {"长期记录 %d-0" % p for p in range(3)})
+        check("并发绑定不相互覆盖",
+              set(am.load_index()["projects"]) == {"project0", "project1", "project2"})
+        daily = root / "daily/2026-02-09.md"
+        lines = daily.read_text(encoding="utf-8").splitlines() if daily.is_file() else []
+        expected = Counter("- [08:30] [git work] 日记 %d-%d" % (p, n)
+                           for p in range(3) for n in range(24))
+        expected["- [08:30] [git work] 重复执行"] = 6
+        check("同一天只有一个日期标题，保留全部流水及重复执行",
+              lines[:2] == ["# 2026-02-09", ""] and Counter(lines[2:]) == expected, len(lines))
+        main_path = root / "MEMORY.md"
+        old_bytes = main_path.read_bytes() if main_path.exists() else b""
+        out = io.StringIO()
+        with mock.patch.object(am, "journal_record") as journal, contextlib.redirect_stdout(out):
+            rc = am.main(["append", "memory", "--text", "相同内容", "--branch", "work"])
+        check("CLI 重试同一条记忆保留原编号和日期，不重复记账",
+              rc == 0 and not journal.called and "已存在" in out.getvalue()
+              and main_path.read_bytes() == old_bytes, out.getvalue())
+        am.append_entry(main_path, "相同内容", "other")
+        am.append_entry(main_path, "相同内容")
+        am.append_entry(root / "USER.md", "相同内容", "work")
+        check("同文不同分支与不同文件各自独立",
+              {am.entry_branch(s) for s in am.read_entries("memory") if am.entry_body(s) == "相同内容"}
+              == {"", "work", "other"} and len(am.read_entries("user")) == 1)
+        # 导入比较之后、写回之前发生追加，导入必须放弃旧快照，保留用户新写入的内容。
+        src = root.parent / "snapshot"
+        src.mkdir()
+        (src / "MEMORY.md").write_text("旧快照", encoding="utf-8")
+        actual_lock = am._mutation_lock
+        changed = []
+
+        @contextlib.contextmanager
+        def interleave(path):
+            if path == main_path and not changed:
+                changed.append(True)
+                am.append_entry(main_path, "合并期间新增")
+            with actual_lock(path):
+                yield
+
+        with mock.patch.object(am, "_mutation_lock", interleave):
+            result = am.import_from(src, force=True, journal=False)
+        check("导入期间的追加不会被旧快照覆盖",
+              result.get("failed") == 1 and result.get("copied") == 0
+              and any(am.entry_body(e) == "合并期间新增" for e in am.read_entries("memory")), result)
+
+
+def _windows_path_forms(am, tmp):
+    normal = am._ordinary_windows_target
+    drive = r"\\?\D:\测试 空间\memory\daily"
+    unc = r"\\?\UNC\files.example\share\memory\daily"
+    check("扩展路径仅转换标准盘符和 UNC 的等价前缀",
+          normal(drive) == r"D:\测试 空间\memory\daily" and
+          normal(unc) == r"\\files.example\share\memory\daily")
+    invalid = (
+        r"\\?\D:\工作.\daily", "\\\\?\\D:\\folder \\daily", r"\\?\D:\..\daily",
+        r"\\?\D:\con.txt\daily", r"\\?\D:\aux .txt\daily", r"\\?\D:\COM¹\daily",
+        r"\\?\D:\LPT0\daily", r"\\?\D:\conin$\daily", r"\\?\D:\x:data\daily",
+        r"\\?\D:memory\daily", r"\\?\D:\memory\\daily", r"\\?\D:\memory/foo\daily",
+        r"\\.\D:\memory\daily", r"\\?\Volume{1234}\memory\daily", r"\\?\GLOBALROOT\device",
+        r"\\?\UNC\server", r"\\?\UNC\server\share", r"\\?\UNC\\share\daily",
+        r"\\?\UNC\server\\daily", r"\\?\UNC\..\share\daily", r"\\?\UNC\server\pipe\daily",
+        r"\\?\UNC\server\bad.\daily", r"\\?\UNC\server\IPC$\daily",
+    )
+    check("设备路径、尾点、尾空格及非标准 UNC 不接受前缀等价",
+          all(normal(s) is None for s in invalid), [s for s in invalid if normal(s) is not None])
+    if os.name != "nt":
+        check("POSIX 不把 Windows 风格文件名视为同一路径",
+              not am._same_landing(Path(drive), Path(normal(drive))))
+        return
+    root = tmp / "shared-launch" / "memory"
+    root.mkdir(parents=True)
+    original = Path.resolve
+    target = root / "daily"
+
+    def prefixed(path, *args, **kwargs):
+        resolved = original(path, *args, **kwargs)
+        if path == target:
+            return Path("\\\\?\\" + str(resolved))
+        return resolved
+
+    with mock.patch.dict(os.environ, {am.MEMORY_ENV: str(root)}), \
+            mock.patch.object(Path, "resolve", prefixed):
+        check("Windows 目录初建时解析两侧仅扩展前缀不同仍定位同一轨",
+              am._landing("daily") == target)
+    check("Windows 扩展前缀不允许跨目录或跨共享落点",
+          not am._same_landing(Path(drive), Path(r"D:\测试 空间\projects\daily"))
+          and not am._same_landing(Path(unc), Path(r"\\files.example\other\memory\daily")))
+
+
+def _archive_contention(am, tmp):
+    root = tmp / "contention" / "memory"
+    src, dst = root / "MEMORY.md", root / "MEMORY-archive.md"
+    real_replace = os.replace
+
+    def bodies(scope):
+        return Counter(am.entry_body(e) for e in am.read_entries(scope))
+
+    def no_temps():
+        return not any(root.glob("*.tmp-*"))
+
+    with mock.patch.dict(os.environ, {am.MEMORY_ENV: str(root),
+                                     "AUTO_SKILLS_JOURNAL_DIR": str(root.parent / "journal")}):
+        am.ensure_layout()
+        assert am.append_entry(src, "目标")
+        assert am.append_entry(src, "保留")
+        original = (src.read_bytes(), dst.read_bytes())
+        with mock.patch.object(am.os, "replace", side_effect=OSError("数据不可写")) as broken, \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = am.archive_entry("memory", "目标")
+        check("不可重试的写入失败立即报告，保留两轨及其原始字节",
+              not result["ok"] and broken.call_count == 1 and no_temps()
+              and original == (src.read_bytes(), dst.read_bytes()), result)
+
+        # 模拟外部编辑器在写完归档、写回主轨之间添加独立条目。
+        def external_edit(temp, path):
+            real_replace(temp, path)
+            if path == dst:
+                with src.open("a", encoding="utf-8") as edited:
+                    edited.write("\n\n§\n\n[id:87654321] [2026-01-01] 编辑器新增\n")
+
+        with mock.patch.object(am.os, "replace", external_edit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            result = am.archive_entry("memory", "目标")
+        check("归档过程中外部新增条目不能被旧主轨覆盖",
+              not result["ok"] and no_temps() and bodies("archive-memory") == {"目标": 1}
+              and bodies("memory") == {"目标": 1, "保留": 1, "编辑器新增": 1}, result)
+        result = am.archive_entry("memory", "目标")
+        check("归档写回失败可以重试，不重复归档且保留新增条目",
+              result["ok"] and bodies("archive-memory") == {"目标": 1}
+              and bodies("memory") == {"保留": 1, "编辑器新增": 1}, result)
+
+        if os.name != "nt":
+            return
+
+        # Windows 普通读句柄未共享删除权限。执行真实替换，观察失败后关闭读者。
+        blocked = []
+        with src.open("rb") as src_reader, dst.open("rb") as dst_reader:
+            readers = {src: src_reader, dst: dst_reader}
+
+            def observe(temp, path):
+                try:
+                    return real_replace(temp, path)
+                except OSError as exc:
+                    if path in readers and not readers[path].closed:
+                        blocked.append((path.name, getattr(exc, "winerror", None)))
+                        readers[path].close()
+                    raise
+
+            with mock.patch.object(am.os, "replace", observe):
+                result = am.archive_entry("memory", "保留")
+        check("Windows 两轨短暂读取占用时，真实替换失败后各重试并且只归档一次",
+              result["ok"] and [name for name, code in blocked if code in (5, 32, 33)] ==
+              [dst.name, src.name] and bodies("memory") == {"编辑器新增": 1}
+              and bodies("archive-memory") == {"目标": 1, "保留": 1} and no_temps(),
+              (result, blocked))
+
+        original = (src.read_bytes(), dst.read_bytes())
+        with dst.open("rb"), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(am.os, "replace", wraps=real_replace) as busy:
+            result = am.archive_entry("memory", "编辑器新增")
+        check("Windows 持续占用按有限次数停止，不清空原件或遗留临时文件",
+              not result["ok"] and 1 < busy.call_count <= 8 and no_temps()
+              and original == (src.read_bytes(), dst.read_bytes()), (result, busy.call_count))
+
+        with dst.open("rb") as reader:
+            def edit_while_busy(temp, path):
+                try:
+                    return real_replace(temp, path)
+                except OSError:
+                    if path == dst and not reader.closed:
+                        with dst.open("a", encoding="utf-8") as edited:
+                            edited.write("\n\n§\n\n[id:12345678] [2026-01-01] 归档修订\n")
+                        reader.close()
+                    raise
+
+            with mock.patch.object(am.os, "replace", edit_while_busy), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                result = am.archive_entry("memory", "编辑器新增")
+        check("Windows 重试前识别归档轨外部修订，保留修改与主轨",
+              not result["ok"] and src.read_bytes() == original[0] and no_temps()
+              and bodies("archive-memory") == {"保留": 1, "目标": 1, "归档修订": 1}, result)
 
 
 def main() -> int:
@@ -93,6 +342,10 @@ def main() -> int:
         sys.modules.pop(mod, None)
     import agent_memory as am
 
+    print("[并发] 多进程共享长期记忆、日记和项目表")
+    _parallel_memory(am, tmp)
+    _archive_contention(am, tmp)
+    _windows_path_forms(am, tmp)
     print("[1] 落点解析")
     check("环境变量优先", am.memory_dir() == mem.resolve(), str(am.memory_dir()))
     check("DSH 目录按环境变量", am.dsh_memories() == fake_dsh.resolve(), str(am.dsh_memories()))
@@ -102,6 +355,10 @@ def main() -> int:
     check("首次建出骨架", {"daily/", "projects/", "config.yaml", "MEMORY.md"} <= set(created1), str(created1))
     created2 = am.ensure_layout()
     check("第二次不新建", created2 == [], str(created2))
+    (mem / "projects" / "child").mkdir()
+    check("目录含子目录时仍可初始化和列举（POSIX 目录有多个链接）",
+          am.main(["init"]) == 0 and am._landing("projects") == mem / "projects")
+    (mem / "projects" / "child").rmdir()
     check("归档轨有表头", "归档轨" in (mem / "MEMORY-archive.md").read_text(encoding="utf-8"))
 
     print("[3] 条目格式")
@@ -124,17 +381,43 @@ def main() -> int:
     check("是 - [HH:MM] 形状", "- [" in dtext and "] 每日日志测试" in dtext)
 
     print("[5] 项目作用域")
-    derived_a = am.derive_id(r"D:\some\project")
-    derived_b = am.derive_id(r"d:/some/project/")
-    check("派生 id 稳定（大小写/尾斜杠无关）", derived_a == derived_b, f"{derived_a} vs {derived_b}")
-    pid, why = am.resolve_project(r"D:\bound\project")
-    check("未绑定用派生 id", pid == am.derive_id(r"D:\bound\project"), why)
-    am.load_index  # 存在性
+    primary = r"D:\some\Project" if os.name == "nt" else str(tmp / "some" / "Project")
+    variant = "d:/some/project/" if os.name == "nt" else str(tmp / "some" / "project") + "/"
+    derived_a = am.derive_id(primary)
+    derived_b = am.derive_id(variant)
+    check("派生 id 不受尾斜杠影响", derived_a == am.derive_id(primary + "/"))
+    if os.name == "nt":
+        old = hashlib.md5(r"d:\some\project".encode("utf-8")).hexdigest()[:12]
+        check("Windows 保留旧 id，盘符、大小写、斜杠均归一",
+              derived_a == derived_b == old, (derived_a, derived_b, old))
+    else:
+        check("POSIX 项目目录名区分大小写", derived_a != derived_b, (derived_a, derived_b))
+        old = hashlib.md5(primary.lower().encode("utf-8")).hexdigest()[:12]
+        previous = mem / "projects" / old
+        previous.mkdir()
+        (previous / "KEY.md").write_text("历史记录", encoding="utf-8")
+        hints = io.StringIO()
+        with mock.patch.object(os, "getcwd", return_value=primary), contextlib.redirect_stderr(hints):
+            rc = am.main(["projects"])
+        check("POSIX 旧未绑定目录提示手动关联，不输出路径、不移动或重写",
+              rc == 0 and "bind . --id " + old in hints.getvalue() and primary not in hints.getvalue()
+              and (previous / "KEY.md").read_text(encoding="utf-8") == "历史记录"
+              and not (mem / "projects" / derived_a).exists(), hints.getvalue())
+        shutil.rmtree(previous)
+
+    bound = tmp / "bound" / "Project"
+    bound.mkdir(parents=True)
+    pid, why = am.resolve_project(str(bound))
+    check("未绑定用派生 id", pid == am.derive_id(str(bound)), why)
     data = am.load_index()
-    data.setdefault("projects", {})["deadbeefcafe"] = {"path": r"D:\bound\project"}
+    data.setdefault("projects", {})["deadbeefcafe"] = {"path": str(bound)}
     am.save_index(data)
-    pid2, why2 = am.resolve_project(r"D:\bound\project")
+    pid2, why2 = am.resolve_project(str(bound) + "/")
     check("绑定后按绑定解析", pid2 == "deadbeefcafe", why2)
+    alternate = str(bound.with_name("project"))
+    pid3, why3 = am.resolve_project(alternate)
+    check("按平台区分绑定路径大小写",
+          pid3 == ("deadbeefcafe" if os.name == "nt" else am.derive_id(alternate)), why3)
 
     print("[6] 导入白名单与空占位")
     stats = am.import_from(fake_dsh)
@@ -175,12 +458,45 @@ def main() -> int:
 
     print("[9] 同步开关")
     check("默认关闭", am.sync_enabled() is False, str(am.read_config().get("sync.enabled")))
+    cfg_before = (mem / "config.yaml").read_text(encoding="utf-8")
     am.set_config("sync.enabled", "true")
     check("置 true 后为真", am.sync_enabled() is True)
     am.set_config("sync.enabled", "false")
     check("置 false 后为假", am.sync_enabled() is False)
     cfg_text = (mem / "config.yaml").read_text(encoding="utf-8")
-    check("改开关保留注释", "唯一开关" in cfg_text or "跨端同步" in cfg_text)
+    check("改开关保留原注释和排版，配置只留本机",
+          cfg_text == cfg_before and "本文件只留本机" in cfg_text)
+
+    config = mem / "config.yaml"
+    for malformed in ("sync:\n  enabled: false\n  enabled: true\n",
+                      "sync:\n  enabled: false\nsync:\n  enabled: true\n",
+                      'sync:\n  enabled: "true\n',
+                      "sync:\n  enabled: [true]\n"):
+        config.write_bytes(malformed.encode())
+        check("重复或异常配置不启用同步、不允许覆盖原件",
+              not am.sync_enabled() and not am.set_config("sync.enabled", "true")[0]
+              and config.read_bytes() == malformed.encode())
+    annotated = "sync: # original\n# own comment\n  enabled: false  # per-user\n"
+    config.write_bytes(annotated.encode())
+    check("更新同步开关保留已有注释",
+          am.set_config("sync.enabled", "true")[0] and am.sync_enabled()
+          and config.read_text(encoding="utf-8") == annotated.replace("false", "true"))
+    check("拒绝含换行的配置值",
+          not am.set_config("agents.dsh_agents", "value\nsync:\n  enabled: false")[0] and am.sync_enabled())
+    config.write_bytes(cfg_before.encode())
+    with mock.patch.dict(sys.modules, {"yaml": None}):
+        check("无 PyYAML 时规范记忆配置仍可开关且保留注释",
+              am.set_config("sync.enabled", "true")[0] and am.sync_enabled()
+              and am.set_config("sync.enabled", "false")[0] and not am.sync_enabled()
+              and config.read_text(encoding="utf-8") == cfg_before)
+        for unsupported in ("sync:\n  enabled: false\n  enabled: true\n",
+                            "sync:\n  enabled: false\nsync:\n  enabled: true\n",
+                            "sync: {enabled: true}\n", "sync:\n  enabled: &opt true\n"):
+            config.write_bytes(unsupported.encode())
+            check("无解析器时歧义或扩展配置保持原状且不启用同步",
+                  not am.sync_enabled() and not am.set_config("sync.enabled", "true")[0]
+                  and config.read_bytes() == unsupported.encode())
+        config.write_bytes(cfg_before.encode())
 
     print("[10] 真实记忆层未被污染")
     real_after = sorted(p.name for p in real_dir.iterdir()) if real_dir.is_dir() else None
@@ -190,7 +506,7 @@ def main() -> int:
           f"{len(arch_before)} -> {len(arch_after)}")
 
     print("[11] 推送前快照（pull_from_dsh）")
-    # 这一段守的是「调用即推送」那条链路：sync_private_evolution 在 git add -A 之前
+    # 这一段守的是「调用即推送」那条链路：sync_private_evolution 在检查待提交内容之前
     # 调它，把 DSH 的九类记忆快照进私有层。三个判据各有具体事故对应：
     #   ① 里面写 journal → add 之前就有改动 → did_work 判空失效、并发后到者每轮
     #      凭空产一个纯噪音提交（已实测过 12 个提交的场面）；
@@ -292,8 +608,6 @@ def main() -> int:
 
     # ---- 口径与逃生口补测（独立复查列的覆盖缺口）-----------------------------
     print("\n[口径补测]")
-    import contextlib
-    import io
 
     # 1) journal 的 ok 必须跟着 failed 走：全失败还记 ok=True 等于账本自证成功。
     calls_j = []
@@ -604,7 +918,7 @@ def main() -> int:
     st_old = am.import_from(_src_old, journal=False)
     _after = am.read_entries("memory")
     check("较旧快照只做删除对齐，不抹掉本地新增条目",
-          any("只在本机新增的丙" in e for e in _after)
+          st_old["failed"] == 0 and any("只在本机新增的丙" in e for e in _after)
           and any("旧快照甲" in e for e in _after)
           and not any("旧快照乙" in e for e in _after),
           [e[:12] for e in _after])
@@ -650,6 +964,26 @@ def main() -> int:
             am._tomb_load()
         except OSError:
             raised5 = True
+        good = '\ufeff{"rel":"MEMORY.md","text":"普通\u2028内容\u0085继续"}\r\n'.encode()
+        tomb5.write_bytes(good)
+        slot = am._tomb_load()[am._tomb_key("MEMORY.md")]
+        check("墓碑按 LF 分行，旧 UTF-8 BOM 与文本中的 Unicode 分隔符保留",
+              "普通\u2028内容\u0085继续" in slot["texts"], None)
+        marker = "PRIVATE_TOMBSTONE_FIXTURE"
+        bad_rows = (b'{"rel":"MEMORY.md","text":"PRIVATE_TOMBSTONE_FIXTURE","text":"two"}',
+                    b'{"rel":"MEMORY.md","text":"PRIVATE_TOMBSTONE_FIXTURE","n":1e500}',
+                    b'{"rel":"MEMORY.md","id":42,"text":"PRIVATE_TOMBSTONE_FIXTURE"}',
+                    b'{"rel":"MEMORY.md","text":"PRIVATE_TOMBSTONE_FIXTURE"')
+        refused = []
+        for row in bad_rows:
+            tomb5.write_bytes(good + row)
+            try:
+                am._tomb_load()
+            except OSError as exc:
+                refused.append("第 2 行" in str(exc) and marker not in str(exc)
+                               and tomb5.read_bytes() == good + row)
+        check("墓碑重复键、无穷数、类型错误和残缺行全部拒绝且只报行号",
+              len(refused) == len(bad_rows) and all(refused), None)
     finally:
         if tomb_bak5 is None:
             try:
@@ -806,21 +1140,7 @@ def main() -> int:
     outside3 = tmp / "outside-junc"
     outside3.mkdir(parents=True, exist_ok=True)
     junc3 = mem / "projects" / "juncproj"
-    made3 = False
-    try:
-        made3 = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc3), str(outside3)],
-                               capture_output=True, text=True).returncode == 0
-    except Exception:
-        made3 = False
-    if not made3:
-        # 无 mklink（或非 Windows）时回退 symlink：这段必须在 if made3 之前，
-        # 否则建好链接后不会回头跑下面的导入校验（第 15 轮复查抓到的死代码）。
-        try:
-            os.symlink(str(outside3), str(junc3), target_is_directory=True)
-            made3 = True
-        except Exception:
-            made3 = False
-    if made3:
+    if make_directory_link(junc3, outside3):
         src_j3 = tmp / "dsh-junc"
         (src_j3 / "projects" / "juncproj").mkdir(parents=True, exist_ok=True)
         am.append_entry(src_j3 / "projects" / "juncproj" / "KEY.md", "越界探针J")
@@ -834,14 +1154,14 @@ def main() -> int:
         _rc_app3 = am.main(["append", "key", "--project", "juncproj", "--text", "越界写入X"])
         check("CLI append key 经链接越界被拒、外部无写入",
               _rc_app3 != 0 and not (outside3 / "KEY.md").exists(), _rc_app3)
-        try:
-            if junc3.is_symlink():
-                junc3.unlink()
-            else:
-                os.rmdir(str(junc3))
-        except Exception:
-            pass
+        remove_directory_link(junc3)
     else:
+        # 建不出链接时，下面三条「经链接越界」判据根本没执行 —— 用一条无关的
+        # 普通路径判据替代它们，等于把「没检查」当「通过」（agy 第 41 轮 F06 / codex F005）。
+        for _t3 in ("junction/symlink 预置越界时导入被拒、外部无写入",
+                    "_project_file 对预置链接返回 None（项目作用域落点越界）",
+                    "CLI append key 经链接越界被拒、外部无写入"):
+            skip(_t3, "本机无法创建目录链接 或符号链接，该用例未执行")
         _outside_file3 = outside3 / "KEY.md"
         check("无法创建 junction/symlink 时，_inside_memory 仍判外部路径为层外",
               am._inside_memory(_outside_file3) is False, str(_outside_file3))
@@ -976,19 +1296,15 @@ def main() -> int:
     am.memory_dir = lambda: mem20
     try:
         # (a) 真实越界：daily 换成指向层外的目录 junction（mklink /J 不需要管理员）
-        made = subprocess.run(["cmd", "/c", "mklink", "/J",
-                               str(mem20 / "daily"), str(outside)],
-                              capture_output=True, text=True)
-        if made.returncode == 0:
-            check("daily 被换成层外 junction 时 scope_file 返回 None",
+        if make_directory_link(mem20 / "daily", outside):
+            check("daily 被换成层外目录链接 时 scope_file 返回 None",
                   am.scope_file("daily") is None, None)
             ok_d, _path_d = am.append_daily("越界试探")
             leaked = sorted(q.name for q in outside.glob("*.md"))
-            check("append_daily 对层外 junction 拒绝写入且层外零文件",
+            check("append_daily 对层外目录链接 拒绝写入且层外零文件",
                   ok_d is False and leaked == [], (ok_d, leaked))
         else:
-            check("daily 被换成层外 junction 时 scope_file 返回 None", False,
-                  "mklink 失败: " + (made.stderr or made.stdout).strip())
+            skip("daily 目录链接", "创建目录链接失败")
 
         # (b) 根级六个作用域 + 归档落点必须统一经 _landing（第 20 轮把根级围栏从
         #     `_inside_memory` 升级成「父目录必须正是该轨目录」，收口点随之改名）
@@ -1191,13 +1507,17 @@ def main() -> int:
                 raise PermissionError(13, "simulated")
             return _orig_it2(self)
 
-        Path.iterdir = _boom_it2
-        try:
+        # 不复用前面已经写过 MEMORY.md 的目标。文件系统时间戳相同时正常的
+        # 较新文件保护会跳过复制，使这条枚举判据偶发只测到了时间比较。
+        dest22 = tmp / "dst-enumeration"
+        with mock.patch.object(am, "memory_dir", return_value=dest22), \
+                mock.patch.object(Path, "iterdir", _boom_it2):
             st_enum = am.import_from(src22, journal=False)
-        finally:
-            Path.iterdir = _orig_it2
         check("import_from 遇 projects 枚举 EACCES 仍复制可读文件并计 failed>=1",
-              st_enum.get("failed", 0) >= 1 and st_enum.get("copied", 0) >= 1, st_enum)
+              st_enum.get("failed", 0) >= 1 and st_enum.get("copied", 0) == 1
+              and (dest22 / "MEMORY.md").is_file()
+              and (dest22 / "MEMORY.md").read_text(encoding="utf-8")
+              == (src22 / "MEMORY.md").read_text(encoding="utf-8"), st_enum)
 
         # (l) _backup：exists 之后源被删（FileNotFoundError）不得写出空留档
         old_bk2 = mem20.parent / "archive" / "tag21" / "MEMORY.md"
@@ -1295,24 +1615,21 @@ def main() -> int:
               and (mem20 / "AGENTS.md").read_text(encoding="utf-8") == before_agents,
               (rc_ag, rc_ar))
 
-        # (t) projects/ 被换成层外 junction：写 KEY / 写 index 都必须被拒（第 20 轮实测逃逸）
+        # (t) projects/ 被换成层外目录链接：写 KEY / 写 index 都必须被拒（第 20 轮实测逃逸）
         _base_t = Path(tempfile.mkdtemp(prefix="t20-")); _mem_t = _base_t / "mem"; _out_t = _base_t / "OUT"
         _out_t.mkdir(); _md_orig = am.memory_dir
         am.memory_dir = lambda: _mem_t
         try:
             am.ensure_layout()
             shutil.rmtree(_mem_t / "projects", ignore_errors=True)
-            _mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(_mem_t / "projects"), str(_out_t)],
-                                 capture_output=True, text=True)
-            if _mk.returncode == 0:
+            if make_directory_link(_mem_t / "projects", _out_t):
                 _rc_t = am.main(["append", "key", "--project", "proj123", "--text", "越界T"])
                 _rc_b = am.main(["bind", str(_base_t), "--id", "tb000001"])
                 _leak = sorted(str(p.relative_to(_out_t)) for p in _out_t.rglob("*") if p.is_file())
-                check("projects/ 被换成层外 junction 时 append key 与 bind 都被拒、层外零文件",
+                check("projects/ 被换成层外目录链接 时 append key 与 bind 都被拒、层外零文件",
                       _rc_t != 0 and _rc_b != 0 and _leak == [], (_rc_t, _rc_b, _leak))
             else:
-                check("projects/ 被换成层外 junction 时 append key 与 bind 都被拒、层外零文件",
-                      False, "mklink 失败: " + (_mk.stderr or _mk.stdout).strip())
+                skip("projects/ 目录链接", "创建目录链接失败")
         finally:
             am.memory_dir = _md_orig
             shutil.rmtree(_base_t, ignore_errors=True)
@@ -1323,20 +1640,18 @@ def main() -> int:
         try:
             am.ensure_layout()
             _cross = _mem_u / "projects" / "cross"
-            _mk2 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_cross), str(_mem_u)],
-                                  capture_output=True, text=True)
+            _mk2 = make_directory_link(_cross, _mem_u)
             _src_u = _base_u / "src"; (_src_u / "projects" / "cross").mkdir(parents=True)
             (_src_u / "projects" / "cross" / "MEMORY.md").write_text(
                 "[aaaa1111] [2026-01-01] 跨轨注入\n", encoding="utf-8")
-            if _mk2.returncode == 0:
+            if _mk2:
                 _st_u = am.import_from(_src_u, journal=False)
                 _global_txt = (_mem_u / "MEMORY.md").read_text(encoding="utf-8")
                 check("projects/<id> 指回记忆根时 import 被拒、全局 MEMORY.md 未被覆写",
                       _st_u.get("failed", 0) >= 1 and "跨轨注入" not in _global_txt,
                       (_st_u, _global_txt[:40]))
             else:
-                check("projects/<id> 指回记忆根时 import 被拒、全局 MEMORY.md 未被覆写",
-                      False, "mklink 失败: " + (_mk2.stderr or _mk2.stdout).strip())
+                skip("projects/<id> 指回记忆根", "创建目录链接失败")
 
             # (v) index.json 读失败时 bind 不得清空既有绑定（第 20 轮实测：一条不剩）
             am.save_index({"projects": {"keep0001": {"path": r"D:\keep\one"}}, "ids": {}})
@@ -1450,8 +1765,7 @@ def main() -> int:
                       _rc_ab != 0 and _cfg.read_text(encoding="utf-8") == _cfg_before,
                       (_rc_ab, _cfg.read_text(encoding="utf-8")[:40]))
             else:
-                check("MEMORY.md 被换成同目录 config.yaml 的 symlink 时 append 被拒、配置未被污染",
-                      False, "symlink 建不出来（需开发者模式/管理员），本机未验")
+                skip("ab-同目录 symlink", "当前解释器不能创建符号链接，该分支未执行")
 
             # (ac) NTFS 硬链接：resolve 看不出来，靠 st_nlink>1 拒绝
             _out_hl = _base_b / "OUT"; _out_hl.mkdir()
@@ -1487,9 +1801,7 @@ def main() -> int:
             _pj_b = _mem_b / "projects"
             shutil.rmtree(_pj_b, ignore_errors=True)
             _outj = _base_b / "OUTJ"; _outj.mkdir()
-            _mkj = subprocess.run(["cmd", "/c", "mklink", "/J", str(_pj_b), str(_outj)],
-                                  capture_output=True, text=True)
-            if _mkj.returncode == 0:
+            if make_directory_link(_pj_b, _outj):
                 _buf_ad = io.StringIO()
                 with contextlib.redirect_stdout(_buf_ad):
                     _rc_ad = am.main(["inject", "--project", "p1x", "--branch", "main", "--json"])
@@ -1500,15 +1812,10 @@ def main() -> int:
                 check("落点被拒时 inject --json 仍是合法 JSON 且 errors 非空",
                       _ok_ad, _buf_ad.getvalue()[:60])
             else:
-                check("落点被拒时 inject --json 仍是合法 JSON 且 errors 非空",
-                      False, "mklink 失败")
+                skip("inject --json 目录链接", "创建目录链接失败")
 
             # (ae) index.json 损坏：bind 返回非零且原文件字节不变（此前会清库）
-            if _pj_b.is_symlink() or os.path.isdir(_pj_b):
-                try:
-                    os.rmdir(_pj_b)          # junction 用 rmdir 移除（rmtree 清不掉）
-                except OSError:
-                    shutil.rmtree(_pj_b, ignore_errors=True)
+            remove_directory_link(_pj_b)
             am.ensure_layout()
             _idx = _mem_b / "projects" / "index.json"
             _idx.write_text("{broken json <<<", encoding="utf-8")
@@ -1518,6 +1825,14 @@ def main() -> int:
                   _rc_ae != 0 and _idx.read_bytes() == _idx_before, (_rc_ae, _idx.read_text(encoding="utf-8")[:30]))
 
             # (af) 墓碑不可读：必须抛错（旧代码先 .exists() 就静默当空 → 已删条目复活）
+            for bad_index in (b'{"projects":{"old":"first"},"projects":{"new":"second"}}',
+                              b'{"projects":{},"unknown":{"counter":1e500}}'):
+                _idx.write_bytes(bad_index)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    result = am.main(["bind", str(_mem_b), "--id", "newae002"])
+                check("重复映射或数值溢出的项目索引不会被 bind 覆盖",
+                      result != 0 and _idx.read_bytes() == bad_index, result)
+            _idx.write_bytes(_idx_before)
             _o_rt_af, _o_ex_af = Path.read_text, Path.exists
 
             def _boom_tomb(self, *a, **k):
@@ -1783,14 +2098,23 @@ def main() -> int:
         _cfg_txt = _cfg_c.read_text(encoding="utf-8")
         _lnk_t1 = _mem_c / "MEMORY.md"
         _lnk_t1.unlink()
-        os.symlink(_cfg_c, _lnk_t1)
-        (_out_c / "MEMORY.md").write_text("TARGET_ORIGINAL\n", encoding="utf-8")
-        _st_t1 = am.export_to(_out_c, dry=False)
-        _out_txt = (_out_c / "MEMORY.md").read_text(encoding="utf-8")
-        check("export 不跟着 symlink 把 config.yaml 当记忆导出",
-              _st_t1.get("failed", 0) >= 1 and _out_txt == "TARGET_ORIGINAL\n"
-              and _cfg_txt.strip() not in _out_txt, (_st_t1, _out_txt[:40]))
-        _lnk_t1.unlink()
+        # 裸 os.symlink 会把「本机没权限建链接」变成整份套件崩（Traceback + rc=1），
+        # 那既不是通过也不是受控跳过 —— 改成可识别的 skip，让三态退出码说了算。
+        _t1_linked = False
+        try:
+            os.symlink(_cfg_c, _lnk_t1)
+            _t1_linked = True
+        except OSError:
+            skip("t1-私层 symlink",
+                 "本机无法创建符号链接（需管理员或开发者模式），该分支未执行")
+        if _t1_linked:
+            (_out_c / "MEMORY.md").write_text("TARGET_ORIGINAL\n", encoding="utf-8")
+            _st_t1 = am.export_to(_out_c, dry=False)
+            _out_txt = (_out_c / "MEMORY.md").read_text(encoding="utf-8")
+            check("export 不跟着 symlink 把 config.yaml 当记忆导出",
+                  _st_t1.get("failed", 0) >= 1 and _out_txt == "TARGET_ORIGINAL\n"
+                  and _cfg_txt.strip() not in _out_txt, (_st_t1, _out_txt[:40]))
+            _lnk_t1.unlink()
         am.append_entry(_mem_c / "MEMORY.md", "私有层真条目2")
 
         # (t2) 非 UTF-8：read 必须非零退出 + 错误走 stderr（此前打印「[=] 空」且 rc=0）
@@ -1916,11 +2240,19 @@ def main() -> int:
         _outside10 = _base_c / "outside10"
         _outside10.mkdir()
         am.append_entry(_mem_c / "projects" / "p1" / "KEY.md", "导出越界探针")
-        os.symlink(_outside10, _out10 / "projects" / "p1", target_is_directory=True)
-        _st_t10 = am.export_to(_out10, dry=False)
-        check("export 目标侧是链接时拒绝写入、目录外零文件",
-              _st_t10.get("failed", 0) >= 1
-              and not any(_outside10.rglob("*.md")), _st_t10)
+        _link10 = _out10 / "projects" / "p1"
+        try:
+            os.symlink(_outside10, _link10, target_is_directory=True)
+        except OSError as _ex10:
+            skip("t10-export 目录 symlink", str(_ex10))
+            if os.name == "nt":
+                # 无 symlink 权限时仍使用真实目录联接检查导出行为，原分支记作 SKIP。
+                make_directory_link(_link10, _outside10)
+        if os.path.lexists(_link10):
+            _st_t10 = am.export_to(_out10, dry=False)
+            check("export 目标侧是链接时拒绝写入、目录外零文件",
+                  _st_t10.get("failed", 0) >= 1
+                  and not any(_outside10.rglob("*.md")), _st_t10)
 
         # (t11) daily/<保留名> 也必须是安全段（Win32 设备名）
         _src_t11 = _base_c / "src_daily_con"
@@ -2121,10 +2453,12 @@ def main() -> int:
             "[id:dead5555] [2026-01-01] secret\n§\n", encoding="utf-8")
         _st_t24 = am.import_from(_src_t24, journal=False)
         _txt_t24 = (_mem_c / "projects" / "MyProj" / "KEY.md").read_text(encoding="utf-8")
-        check("墓碑按大小写归一：删过 MyProj 的条目不被 myproj 复活",
+        lower_t24 = (_mem_c / "projects" / "myproj" / "KEY.md").read_text(encoding="utf-8")
+        check("删除记录不复活，POSIX 不误删另一大小写的项目",
               _del_t24.get("ok") is True
               and _st_t24.get("failed", 0) == 0
-              and "dead5555" not in _txt_t24,
+              and "dead5555" not in _txt_t24
+              and ("dead5555" in lower_t24) == (os.name != "nt"),
               (_del_t24.get("ok"), _st_t24, _txt_t24[:40]))
 
         # (t30) 入口归一：`./MEMORY.md` 与尾随空格写法同样要查到归档轨
@@ -2251,7 +2585,7 @@ def main() -> int:
         (_mem_c / "tombstones.jsonl").unlink(missing_ok=True)
         check("墓碑 rel 含 .. 一律拒绝（含反斜杠与中段）", not _t32_bad, _t32_bad)
 
-        # (t33) 轨名大小写不敏感：memory.md / PROJECTS/... / KEY.md 小写写法都要查到墓碑
+        # (t33) Windows 折叠大小写，POSIX 保留不同路径。
         am._tomb_add("projects/MyProj/KEY.md", "[id:cccc0002] [2026-01-01] 已删A")
         am._tomb_add("MEMORY.md", "[id:cccc0003] [2026-01-01] 已删B")
         _t33_bad = []
@@ -2263,9 +2597,10 @@ def main() -> int:
             ("projects\\MyProj\\KEY.md", "[id:cccc0002] [2026-01-01] 已删A\n"),
         ):
             _kept33, _d33 = am.drop_archived(_body, _rel)
-            if _d33 < 1 or am.split_entries(_kept33):
+            same = os.name == "nt" or _rel in ("MEMORY.md ", r"projects\MyProj\KEY.md")
+            if _d33 != int(same) or bool(am.split_entries(_kept33)) == same:
                 _t33_bad.append((_rel, _d33))
-        check("drop_archived 轨名大小写不敏感（5 种写法命中墓碑）", not _t33_bad, _t33_bad)
+        check("drop_archived 墓碑按平台区分大小写，统一分隔符和尾空白", not _t33_bad, _t33_bad)
 
         # (t34) 条目头口径一致：无日期也剥前缀；[git dev] 占日期位仍算分支
         _e_t34a = "## 分组\n[id:aaaa1111] 纯手写无日期"
@@ -2283,12 +2618,16 @@ def main() -> int:
         _lock35 = _mem_c / "tombstones.jsonl.lock"
         _made35 = _base_c / "made_by_lock.txt"
         _lock35.unlink(missing_ok=True)
+        _sym35_done = False
         try:
             os.symlink(str(_made35), str(_lock35))
-            if am._tomb_add("MEMORY.md", "[id:dddd0001] [2026-01-01] x") or _made35.exists():
-                _t35_bad.append("symlink")
+            _sym35_done = True
         except OSError:
-            pass          # 无符号链接权限（非开发者模式）：跳过该分支
+            # 无符号链接权限（非开发者模式）：该分支无法执行，必须记入 SKIPS，
+            # 不能静默 pass —— 否则只要硬链接分支通过，下面那条 check 仍记 [PASS]（agy 第 39 轮 F7）。
+            skip("t35-符号链接", "本机无法创建符号链接（需管理员或开发者模式），该分支未执行")
+        if _sym35_done and (am._tomb_add("MEMORY.md", "[id:dddd0001] [2026-01-01] x") or _made35.exists()):
+            _t35_bad.append("symlink")
         _lock35.unlink(missing_ok=True)
         _h35 = _base_c / "hard35.txt"
         _h35.write_text("KEEP\n", encoding="utf-8")
@@ -2474,18 +2813,19 @@ def main() -> int:
         _t48_bad = []
         try:
             os.symlink(str(_outside48), str(_lock48))
-        except OSError:
-            pass
-        _del48 = am.delete_entry("key", "48484848", "plock48")
-        if _del48.get("ok") is not False:
-            _t48_bad.append(("ok", _del48.get("ok")))
-        if _outside48.exists():
-            _t48_bad.append("outside_created")
-        if "LOCK48" not in (_p48 / "KEY.md").read_text(encoding="utf-8"):
-            _t48_bad.append("entry_lost")
-        _lock48.unlink(missing_ok=True)
-        check("delete_entry 的锁文件是链接时拒绝删除（层外不落文件、条目不动）",
-              not _t48_bad, _t48_bad)
+        except OSError as _ex48:
+            skip("t48-悬空锁 symlink", str(_ex48))
+        else:
+            _del48 = am.delete_entry("key", "48484848", "plock48")
+            if _del48.get("ok") is not False:
+                _t48_bad.append(("ok", _del48.get("ok")))
+            if _outside48.exists():
+                _t48_bad.append("outside_created")
+            if "LOCK48" not in (_p48 / "KEY.md").read_text(encoding="utf-8"):
+                _t48_bad.append("entry_lost")
+            _lock48.unlink(missing_ok=True)
+            check("delete_entry 的锁文件是链接时拒绝删除（层外不落文件、条目不动）",
+                  not _t48_bad, _t48_bad)
 
         # ------------------------------------------------------------------
         # 第 32 轮：agy 30a 留下的 3 个 P2（search --scope / 读失败退出码 /
@@ -2679,39 +3019,23 @@ def main() -> int:
         _lock62 = _mem_d / "LOCK"
         _outside62 = Path(tmp) / "outside_lock_target"
         _outside62.mkdir(parents=True, exist_ok=True)
-        _made62 = False
-        try:
-            import subprocess as _sp62
-            _r62 = _sp62.run(["cmd", "/c", "mklink", "/J", str(_lock62), str(_outside62.resolve())],
-                             capture_output=True, text=True)
-            _made62 = (_r62.returncode == 0) and _lock62.exists() and not _lock62.is_symlink()
-        except Exception:
-            _made62 = False
-        if _made62:
-            check("junction 锁文件被判为不安全（不只看 is_symlink）",
+        if make_directory_link(_lock62, _outside62):
+            check("目录链接占用锁路径时被判为不安全",
                   am._link_unsafe(_lock62) is True)
             try:
-                os.rmdir(_lock62)
+                remove_directory_link(_lock62)
             except OSError:
                 pass
         else:
-            print("  [SKIP] 本机无法创建 junction，junction 锁文件判据未执行")
+            skip("junction-lock", "本机无法创建目录链接，junction 锁文件判据未执行")
 
-        # (t63) 悬空 junction 与悬空 symlink 一样要进 failed（否则 export 报 0 失败却少一份）
+        # (t63) 悬空目录链接 与悬空 symlink 一样要进 failed（否则 export 报 0 失败却少一份）
         _dang63 = Path(tmp) / "dangling_target"
         _dang63.mkdir(parents=True, exist_ok=True)
         _j63 = _mem_d / "USER.md"   # 必须在 GLOBAL_FILES 里才会被 _probe_file 探测
         if _j63.exists():           # 前面的用例可能已经写过它，mklink 会因同名文件失败
             _j63.unlink()
-        _made63 = False
-        try:
-            import subprocess as _sp63
-            _r63 = _sp63.run(["cmd", "/c", "mklink", "/J", str(_j63), str(_dang63.resolve())],
-                             capture_output=True, text=True)
-            _made63 = (_r63.returncode == 0) and _j63.exists() and not _j63.is_symlink()
-        except Exception:
-            _made63 = False
-        if _made63:
+        if make_directory_link(_j63, _dang63):
             _dang63.rmdir()
             _st63 = {"failed": 0}
             try:
@@ -2719,16 +3043,16 @@ def main() -> int:
             except TypeError:
                 _st63 = None
             if _st63 is not None:
-                check("悬空 junction 计入 failed（与悬空 symlink 同口径）",
+                check("悬空目录链接 计入 failed（与悬空 symlink 同口径）",
                       int(_st63.get("failed", 0) or 0) >= 1, _st63)
             try:
-                os.rmdir(_j63)
+                remove_directory_link(_j63)
             except OSError:
                 pass
         else:
-            print("  [SKIP] 本机无法创建 junction，悬空 junction 判据未执行")
+            skip("junction-dangling", "本机无法创建目录链接，悬空目录链接 判据未执行")
 
-        # (t64) 目录位悬空 junction：`daily/`（或 `projects/<id>/`）被预置成悬空链接时
+        # (t64) 目录位悬空目录链接：`daily/`（或 `projects/<id>/`）被预置成悬空链接时
         # `_kind()` 跟随链接得 None → `_probe_dir` 直接 False → 整层静默消失，
         # list/export 仍报 [OK]（agy 第 39 轮 D）。文件位（t63）已过，目录位必须同口径。
         _tgt64 = Path(tmp) / "daily_target64"
@@ -2739,9 +3063,7 @@ def main() -> int:
                 os.rmdir(_j64)
             except OSError:
                 shutil.rmtree(_j64, ignore_errors=True)
-        _r64 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_j64), str(_tgt64)],
-                              capture_output=True, text=True)
-        if (_r64.returncode == 0) and os.path.lexists(_j64):
+        if make_directory_link(_j64, _tgt64):
             _tgt64.rmdir()                       # 目标消失 → junction 变悬空
             _st64 = {"failed": 0}
             try:
@@ -2749,19 +3071,19 @@ def main() -> int:
             except TypeError:
                 _st64 = None
             if _st64 is not None:
-                check("目录位悬空 junction 计入 failed（与文件位同口径）",
+                check("目录位悬空目录链接 计入 failed（与文件位同口径）",
                       int(_st64.get("failed", 0) or 0) >= 1, _st64)
             _lt64 = am.list_tree()
             _rc64, _so64, _se64 = _cap(lambda: am.main(["list"]))
-            check("目录位悬空 junction 进 list errors 且 rc=1",
+            check("目录位悬空目录链接 进 list errors 且 rc=1",
                   bool(_lt64.get("errors")) and _rc64 == 1,
                   (_lt64.get("errors"), _rc64))
             try:
-                os.rmdir(_j64)
+                remove_directory_link(_j64)
             except OSError:
                 pass
         else:
-            print("  [SKIP] 本机无法创建 junction，目录位悬空判据未执行")
+            skip("junction-dir-dangling", "本机无法创建目录链接，目录位悬空判据未执行")
 
         # (t65) 只查 FILE_ATTRIBUTE_REPARSE_POINT 会把**非链接**重解析点（APPEXECLINK
         # 0x8000001b、OneDrive 云端占位 0x9000xxxx）误判成链接，正常记忆文件会被
@@ -2797,7 +3119,7 @@ def main() -> int:
             os.symlink(str(_p65), str(_lnk65))
             _made65 = True
         except OSError:
-            print("  [SKIP] 本机无法创建符号链接，真链接对照未执行")
+            skip("symlink-contrast", "本机无法创建符号链接，真链接对照未执行")
         if _made65:
             check("真 symlink 仍判为链接（对照，防「修过头」）",
                   am._is_link_like(_lnk65) is True)
@@ -2841,20 +3163,18 @@ def main() -> int:
         _pj66 = _pdir66 / "p66"
         _ptgt66 = Path(tmp) / "proj_target66"
         _ptgt66.mkdir(parents=True, exist_ok=True)
-        _r66 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_pj66), str(_ptgt66)],
-                              capture_output=True, text=True)
-        if (_r66.returncode == 0) and os.path.lexists(_pj66):
+        if make_directory_link(_pj66, _ptgt66):
             _ptgt66.rmdir()
             _rc66, _so66, _se66 = _cap(lambda: am.main(["projects"]))
             check("projects 子命令：悬空项目目录记错并非零退出",
                   _rc66 == 1 and "无法探测的项目目录" in (_se66 or ""),
                   (_rc66, (_se66 or "").strip()[:90]))
             try:
-                os.rmdir(_pj66)
+                remove_directory_link(_pj66)
             except OSError:
                 pass
         else:
-            print("  [SKIP] 本机无法创建 junction，projects 悬空判据未执行")
+            skip("projects-dangling", "本机无法创建目录链接，projects 悬空判据未执行")
 
         # (t67) MEMORY.md 被换成自环 symlink：读/写围栏必须拒绝，不得抛 RuntimeError
         # （`_landing` 的 resolve、`_inside_memory` 都只捕 OSError——agy 第 40 轮同类残留）。
@@ -2888,7 +3208,7 @@ def main() -> int:
             if _bak67 is not None:
                 _m67.write_bytes(_bak67)
         else:
-            print("  [SKIP] 本机无法创建符号链接，自环 MEMORY.md 判据未执行")
+            skip("selfloop-memory-md", "本机无法创建符号链接，自环 MEMORY.md 判据未执行")
 
         # (t68) 含 NUL 的落点：`path.resolve()` 抛 ValueError（不是 OSError），
         # 老代码的 `except (OSError, RuntimeError)` 接不住 —— 直调 `_fenced_child` 会崩。
@@ -2908,14 +3228,10 @@ def main() -> int:
         _lx, _ly = tmp / "loop69x", tmp / "loop69y"
         _ly.mkdir(parents=True, exist_ok=True)
         _made69 = False
-        _r69 = subprocess.run(["cmd", "/c", "mklink", "/J", str(_lx), str(_ly)],
-                              capture_output=True, text=True)
-        if _r69.returncode == 0:
+        if make_directory_link(_lx, _ly):
             try:
-                os.rmdir(str(_ly))
-                _r69b = subprocess.run(["cmd", "/c", "mklink", "/J", str(_ly), str(_lx)],
-                                       capture_output=True, text=True)
-                _made69 = _r69b.returncode == 0
+                _ly.rmdir()
+                _made69 = make_directory_link(_ly, _lx)
             except OSError:
                 _made69 = False
         if _made69:
@@ -2947,7 +3263,7 @@ def main() -> int:
                     os.environ[am.MEMORY_ENV] = _env69
                 for _p69 in (_lx, _ly):
                     try:
-                        os.rmdir(str(_p69))
+                        remove_directory_link(_p69)
                     except OSError:
                         pass
             check("记忆根自环：memory_dir 收口为 OSError、export_to 报 failed 不崩",
@@ -2955,7 +3271,176 @@ def main() -> int:
                   and _exp69.get("failed") == 1,
                   "err=%r export=%r" % (_err69, _exp69))
         else:
-            print("  [SKIP] 本机无法创建 junction 环，记忆根自环判据未执行")
+            skip("selfloop-memory-root", "本机无法创建目录链接 环，记忆根自环判据未执行")
+
+        # (t70) junction 判定必须**双向**：层外记错、层内不许误判。
+        # 只测「层外」时，把「所有 junction 都当层外」的实现同样通过——那是死校验
+        # （agy 第 44 轮 C1：旧实现用 `_landing(f"projects/<id>")` 判，而 2 段
+        # `projects/<id>` 在 `_expected_parent` 里恒为 None，层内目录链接 也被判层外）。
+        _pdir70 = _mem_d / "projects"
+        _pdir70.mkdir(parents=True, exist_ok=True)
+        _pj70 = _pdir70 / "p70"
+        _ptgt70 = Path(tmp) / "proj_outside70"
+        _ptgt70.mkdir(parents=True, exist_ok=True)
+        _pj70in = _pdir70 / "pin70"
+        _ptgt70in = _pdir70 / ".inner70"      # 必须在 projects/ 之内：root 就是 projects/
+        _ptgt70in.mkdir(parents=True, exist_ok=True)
+        _made70 = []
+        for _lk70, _tg70 in ((_pj70, _ptgt70), (_pj70in, _ptgt70in)):
+            if os.path.lexists(_lk70):
+                try:
+                    remove_directory_link(_lk70)
+                except OSError:
+                    pass
+            if make_directory_link(_lk70, _tg70):
+                _made70.append(_lk70)
+        try:
+            if len(_made70) == 2:
+                _rc70, _so70, _se70 = _cap(lambda: am.main(["projects"]))
+                _se70 = _se70 or ""
+                _so70 = _so70 or ""
+                # p70（层外）与 pin70（层内）名字不互为子串，可以直接判包含：
+                # 层外那个只许出现在 stderr 的「层外链接」清单里，层内那个只许出现在 stdout 清单里。
+                check("projects：层外目录链接 记错退出 1、层内目录链接 不误判",
+                      _rc70 == 1 and "p70" in _se70 and "pin70" not in _se70
+                      and "pin70" in _so70 and "p70" not in _so70,
+                      (_rc70, _se70.strip()[:100], _so70.strip()[:80]))
+            else:
+                skip("t70", "无法创建目录链接（本机环境不支持，双向判据未执行）")
+        finally:
+            for _lk70 in (_pj70, _pj70in):
+                try:
+                    remove_directory_link(_lk70)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(_ptgt70in)
+            except OSError:
+                pass
+
+        # (t70b) 谓词级判据：不依赖 junction，任何环境都能执行。
+        # 端到端那条在受限沙箱里可能建不出 junction（agy 第 45 轮 C1 即如此），
+        # 而「层内不误判、层外判假」这个判定必须始终有判据盯着。
+        _pred_root70 = _mem_d / "projects"
+        _pred_root70.mkdir(parents=True, exist_ok=True)
+        _pred_in70 = _pred_root70 / "pin70pred"
+        _pred_in70.mkdir(parents=True, exist_ok=True)
+        _pred_out70 = Path(tmp) / "proj_outside70b"
+        _pred_out70.mkdir(parents=True, exist_ok=True)
+        try:
+            _in70 = am._link_stays_inside(_pred_in70, _pred_root70)
+            _out70 = am._link_stays_inside(_pred_out70, _pred_root70)
+            check("层内外判定谓词：projects/ 内为真、外为假（不依赖 junction）",
+                  _in70 is True and _out70 is False, "in=%r out=%r" % (_in70, _out70))
+        finally:
+            for _d70 in (_pred_in70, _pred_out70):
+                try:
+                    os.rmdir(_d70)
+                except OSError:
+                    pass
+
+        # (t71) `inject --project <id>` 的分支探测必须用「已绑定项目的路径」，
+        # 且探测结果要真的驱动 KEY.md 的分支过滤。旧判据只查 `_calls71[0]`，
+        # 还用 `try/except Exception: pass` 吞掉注入异常——探测次数、返回体、
+        # 过滤效果三样都没验（agy 第 44 轮 C2：改坏过滤逻辑照样全绿）。
+        _real71 = Path(tmp) / "bound_real71"
+        _real71.mkdir(parents=True, exist_ok=True)
+        _decoy71 = Path(tmp) / "p71"
+        _decoy71.mkdir(parents=True, exist_ok=True)
+        try:
+            _idx71 = am.load_index()
+            _idx71.setdefault("projects", {})["p71"] = {"path": str(_real71)}
+            am.save_index(_idx71)
+            _key71 = am.scope_file("key", "p71")
+            assert _key71 is not None
+            _key71.parent.mkdir(parents=True, exist_ok=True)
+            _key71.write_text(
+                "# KEY\n\n"
+                "[id:aaaa1111] [git dev] 只在 dev 可见\n"
+                "§\n"
+                "[id:bbbb2222] 无标记条目（任何分支都可见）\n"
+                "§\n"
+                "[id:cccc3333] [git main] 只在 main 可见\n",
+                encoding="utf-8")
+            _calls71 = []
+            _orig_cb71 = am._current_branch
+
+            def _fake_cb71(cwd=None):
+                _calls71.append(str(cwd))
+                return "STUB"
+
+            _cwd71 = os.getcwd()
+            _err71 = ""
+            _res71 = {}
+            try:
+                am._current_branch = _fake_cb71
+                os.chdir(str(tmp))
+                try:
+                    _res71 = am.inject_build(project="p71")
+                except Exception as _e71:      # noqa: BLE001  注入不可用要记成错误而不是吞掉
+                    _err71 = "%s:%s" % (type(_e71).__name__, _e71)
+            finally:
+                am._current_branch = _orig_cb71
+                os.chdir(_cwd71)
+            _first71 = _calls71[0] if _calls71 else ""
+            _sec71 = [s for s in (_res71 or {}).get("sections", [])
+                      if s.get("scope") == "key"]
+            _key_text71 = " ".join(_sec71[0].get("entries", [])) if _sec71 else ""
+            check("inject 探测：只探一次、用绑定路径，且按该分支过滤 KEY.md",
+                  (not _err71) and bool(_first71)
+                  and Path(_first71).resolve() == _real71.resolve()
+                  and len(_calls71) == 1
+                  and (_res71 or {}).get("branch") == "STUB"
+                  and "bbbb2222" in _key_text71
+                  and "aaaa1111" not in _key_text71
+                  and "cccc3333" not in _key_text71,
+                  _err71 or "probe=%r calls=%d branch=%r key=%r"
+                  % (_first71, len(_calls71), (_res71 or {}).get("branch"),
+                     _key_text71[:80]))
+
+            # (t71b) 对照：索引里有绑定、但该路径在本机不存在时，**不许**把 id 当
+            # 相对路径去探 cwd 里的同名目录——那个目录会冒充真实项目、探出错误分支
+            # （agy 第 44 轮 C2：跨机同步 index.json 后 cwd 恰有同名目录）。
+            _idx71b = am.load_index()
+            _idx71b.setdefault("projects", {})["p71b"] = {"path": str(Path(tmp) / "gone71b")}
+            am.save_index(_idx71b)
+            _decoy71b = Path(tmp) / "p71b"
+            _decoy71b.mkdir(parents=True, exist_ok=True)
+            _calls71b = []
+
+            def _fake_cb71b(cwd=None):
+                _calls71b.append(str(cwd))
+                return "STUB"
+
+            _orig_cb71b = am._current_branch
+            _err71b = ""
+            _res71b = {}
+            try:
+                am._current_branch = _fake_cb71b
+                os.chdir(str(tmp))
+                try:
+                    _res71b = am.inject_build(project="p71b")
+                except Exception as _e71b:     # noqa: BLE001
+                    _err71b = "%s:%s" % (type(_e71b).__name__, _e71b)
+            finally:
+                am._current_branch = _orig_cb71b
+                os.chdir(_cwd71)
+            _probe71b = _calls71b[0] if _calls71b else ""
+            check("inject 探测：绑定路径在本机不存在时不得让 cwd 同名目录冒充",
+                  (not _err71b) and bool(_probe71b)
+                  and Path(_probe71b).resolve() != _decoy71b.resolve()
+                  and Path(_probe71b).resolve() == Path(str(tmp)).resolve()
+                  and (_res71b or {}).get("project") == "p71b",
+                  _err71b or "probe=%r project=%r"
+                  % (_probe71b, (_res71b or {}).get("project")))
+        finally:
+            try:
+                _idx71c = am.load_index()
+                for _k71 in ("p71", "p71b"):
+                    _idx71c.get("projects", {}).pop(_k71, None)
+                am.save_index(_idx71c)
+            except Exception:          # noqa: BLE001
+                pass
 
     finally:
         am.memory_dir = _md_orig_c
@@ -2964,10 +3449,25 @@ def main() -> int:
     failed = [r for r in RESULTS if not r[1]]
     print()
     print(f"=== {len(RESULTS) - len(failed)}/{len(RESULTS)} 通过 ===")
+    if SKIPS:
+        # 有 SKIP 就不许出现「全绿」的错觉：逐条列原因，且明确它不是通过。
+        print(f"  SKIP: {len(SKIPS)} 项未执行（环境不支持，不计入通过）")
+        for _tag, _why in SKIPS:
+            print(f"    - {_tag}: {_why}")
     if failed:
         for name, _ok, detail in failed:
             print(f"  FAIL: {name}  {detail}")
         return 1
+    if SKIPS:
+        # 未执行的判据既不算通过、也不能被 ALL PASS 掩盖（agy 第 37 轮 A / 第 38 轮 C1）。
+        # 门禁只看退出码：只换文案仍返回 0，仍会被当成「通过」。
+        # 3 = 有判据未执行（区别于 1 = 有判据失败）；本机确无法建链接时可加 --allow-skip 放行。
+        if "--allow-skip" in sys.argv:
+            print(f"[WARN] {len(SKIPS)} 项判据未执行（--allow-skip 放行，不构成通过）")
+            return 0
+        print(f"NOT PASS: {len(SKIPS)} 项判据未执行，不计入通过"
+              "（本机确无法建链接时可加 --allow-skip 放行）")
+        return 3
     print("ALL PASS")
     return 0
 

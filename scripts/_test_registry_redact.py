@@ -561,7 +561,7 @@ def main():
     case_jsons = [json.loads(p.read_text(encoding="utf-8"))
                   for p in _TMP.rglob("project.json")]
     case_jsons = [d for d in case_jsons
-                  if any("slugcase" in str(x) for x in (d.get("paths") or []))]
+                  if any("slugcase" in str(x) for x in pr._local_binding(d["pid"]).get("paths", []))]
     ck("找到 slugcase 项目", len(case_jsons) == 1, len(case_jsons))
     slugs = [d.get("slug") for d in case_jsons]
     ck("slug 里不含凭据", all("DEMO" not in str(x) for x in slugs), slugs)
@@ -624,7 +624,7 @@ def main():
                 d = json.loads(pj.read_text(encoding="utf-8"))
             except Exception:
                 continue
-            if any(marker in str(x) for x in (d.get("paths") or [])):
+            if any(marker in str(x) for x in pr._local_binding(d["pid"]).get("paths", [])):
                 ev = pj.parent / ("events-%s.jsonl" % pr.host_key())
                 if not ev.exists():
                     return []
@@ -3539,6 +3539,78 @@ def main():
     ck("T49 数值型统计字段与裸开关仍保留",
        all(pr._redact(x) == x for x in _keep49),
        [x[:20] for x in _keep49 if pr._redact(x) != x])
+
+    section("T50 批量登记复用普通字段名判断，保留逐条正文与位置检查")
+    _seen = set()
+    _counts = {}
+    _check_key = pr._is_bare_pass_key_name
+
+    def _count_key(key):
+        _counts[key] = _counts.get(key, 0) + 1
+        return _check_key(key)
+
+    _rows = [{"kind": "note", "entry": {"body": "本轮说明 " + str(i)}} for i in range(64)]
+    _rows += [{"kind": "note", "entry": {"body": ASSIGN, "items": ["保留", SK]}}]
+    _expected = [pr._redact_tree(row) for row in _rows]
+    try:
+        pr._is_bare_pass_key_name = _count_key
+        _actual = [pr._redact_tree(row, _seen=_seen) for row in _rows]
+        _batch_calls = _counts.get("body")
+        pr._redact_tree(_rows[0], _seen=set())
+    finally:
+        pr._is_bare_pass_key_name = _check_key
+    ck("T50 重复字段只在当前批内复用", _batch_calls == 1 and _counts.get("body") == 2)
+    ck("T50 同名字段后续变更仍逐条处理",
+       _actual == _expected and _actual[-1]["entry"] == {"body": W, "items": ["保留", W]}
+       and _actual[:-1] == _rows[:-1] and len(_seen) <= 1024)
+    _lines = ["第一段", "第二段🙂", "é"]
+    for _sep in ("\n", "\r\n\t", "\n  \n\t", "\n\u3000"):
+        _src = _sep.join(_lines)
+        _marks = _sep.replace("\r", "1").replace("\n", "0")
+        _marks = "".join(x if x in "01" else "1" for x in _marks)
+        _bits = _marks.join(("101", "1001", "0"))
+        _sample = ("".join(_lines), "10110010")
+        ck("T50 拼行后标记和正文同步截取 " + repr(_sep),
+           pr._flatten_tracked(_src, _bits) == _sample
+           and pr._flatten_bs_tracked(_src, _bits) == _sample)
+    ck("T50 不需要解码时保留既有位置标记",
+       pr._decode_round_tracked("正文🙂\n", "1010") == ("正文🙂\n", "1010"))
+
+    # 每行时间不同。只有完整、标准且无截断要求的时间字段可省去通用文本扫描。
+    stamps = ("2026-11-02T01:02:03", "2026-11-02T01:02:03.000000",
+              "2026-11-02T01:02:03-07:30", "2026-11-02T01:02:03.123456+08:00")
+    ordinary = ("2025-02-29T00:00:00", "2021-11-30T00:00:01+25:00",
+                "2024-01-01 01:01:01", "2024-11-02T01:02:03\n", "2021-02-03T12:00:00+01:60",
+                "2021-02-03Ｔ12:00:00", "2021-02-03T12:00:00.2",
+                "20240101T00:00:00", "2024-01-01T00:00:00Z", "2024-01-01T00:00:00+00:00:01",
+                stamps[0] + " comment", "前缀 " + stamps[0], stamps[0] + "/monthly")
+    ck("T51 只接受按秒或微秒逐字往返的本工具时间格式",
+       all(pr._standard_event_time(s) for s in stamps)
+       and not any(pr._standard_event_time(s) for s in ordinary))
+    times = [{"ts": s, "nested": {"at": s}} for s in (*stamps, *ordinary)]
+    _seen = set()
+    ck("T51 多条时间字段与逐条完整检查结果一致",
+       [pr._redact_tree(row, _seen=_seen) for row in times] == [pr._redact_tree(row) for row in times])
+    _observed = []
+    _real_text = pr._event_text
+
+    def _track_text(value, limit, seen):
+        if value in stamps or value in ordinary:
+            _observed.append(value)
+        return _real_text(value, limit, seen)
+
+    try:
+        pr._event_text = _track_text
+        pr._redact_tree({"ts": stamps[0], "at": stamps[1]}, _seen=set())
+        _scanned = len(_observed)
+        pr._redact_tree({"at": stamps[2]}, {"at": 8}, _seen=set())
+        pr._redact_tree({"body": stamps[3]}, _seen=set())
+        for _s in ordinary:
+            pr._redact_tree({"ts": _s}, _seen=set())
+    finally:
+        pr._event_text = _real_text
+    ck("T51 有长度限制、其他字段或时间附有内容仍完整检查",
+       _scanned == 0 and _observed == [stamps[2], stamps[3], *ordinary])
 
     # ---------------------------------------------------------------- 汇总
     print("\nRESULT: %s（%d 项断言）" % ("PASS" if not FAILS else "FAIL %s" % FAILS, CHECKS))
